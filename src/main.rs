@@ -117,7 +117,7 @@ use crossterm::{
     },
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::io;
@@ -336,6 +336,11 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let mut picker = Picker::new((8, 16));
     picker.guess_protocol();
+    let on_ghostty = std::env::var("TERM_PROGRAM").is_ok_and(|v| v.eq_ignore_ascii_case("ghostty"))
+        || std::env::var("TERM").is_ok_and(|v| v.contains("ghostty"));
+    if on_ghostty {
+        picker.protocol_type = ProtocolType::Kitty;
+    }
     state.picker = Some(picker);
 
     let (tx, mut rx) = mpsc::channel::<AppMessage>(256);
@@ -566,10 +571,10 @@ async fn main() -> anyhow::Result<()> {
                 state.kitty_flush_needed = false;
                 state.image_cache.clear();
                 state.image_cache_order.clear();
-                let is_kitty = std::env::var("KITTY_WINDOW_ID").is_ok()
-                    || std::env::var("TERM")
-                        .map(|t| t.contains("kitty"))
-                        .unwrap_or(false);
+                let is_kitty = state
+                    .picker
+                    .as_ref()
+                    .is_some_and(|p| p.protocol_type == ProtocolType::Kitty);
                 if is_kitty {
                     let _ = std::io::Write::write_all(&mut out_handle, b"\x1b_Ga=d,d=A\x1b\\");
                 }
@@ -15372,6 +15377,40 @@ async fn handle_login_overlay_key(
                     KeyCode::Char('r') if state.auth_vault.is_authenticated() => {
                         trigger_swr_feed_refreshes(state, pool, tx, client, true);
                         state.show_toast("Refreshing personalized YouTube shelves...");
+                    }
+                    KeyCode::Char('m') if state.auth_vault.is_authenticated() => {
+                        let Some(active_id) = state.auth_vault.active_account_id.clone() else {
+                            return;
+                        };
+                        let next_label = state
+                            .auth_vault
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a.account_id == active_id)
+                            .map(|acct| {
+                                let next = acct.cycle_profile().map(|p| p.name.clone());
+                                (acct.profiles.is_empty(), next)
+                            });
+                        match next_label {
+                            Some((true, _)) => {
+                                state.login_ui.status_banner = Some(
+                                    "No YouTube profiles found on this account — re-sign-in to refresh the list".into(),
+                                );
+                            }
+                            Some((false, Some(name))) => {
+                                persist_auth_vault_and_cookies(state, pool).await;
+                                state.login_ui.status_banner =
+                                    Some(format!("Switched YouTube profile to {name}"));
+                                trigger_swr_feed_refreshes(state, pool, tx, client, true);
+                            }
+                            Some((false, None)) => {
+                                persist_auth_vault_and_cookies(state, pool).await;
+                                state.login_ui.status_banner =
+                                    Some("Switched to the primary YouTube channel".into());
+                                trigger_swr_feed_refreshes(state, pool, tx, client, true);
+                            }
+                            None => {}
+                        }
                     }
                     KeyCode::Up | KeyCode::Char('k') if !state.auth_vault.accounts.is_empty() => {
                         state.login_ui.account_cursor =

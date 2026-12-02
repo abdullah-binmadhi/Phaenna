@@ -72,6 +72,9 @@ pub fn apply_innertube_auth_headers(
         req = req
             .header(AUTHORIZATION, format!("SAPISIDHASH {hash}"))
             .header(COOKIE, cookie_hdr);
+        if let Some(profile) = session.active_profile() {
+            req = req.header("X-Goog-PageId", profile.page_id.as_str());
+        }
     } else if let Some(ref token) = session.access_token {
         req = req.header(AUTHORIZATION, format!("Bearer {token}"));
     }

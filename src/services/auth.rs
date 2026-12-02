@@ -109,6 +109,15 @@ impl AuthCapabilities {
     }
 }
 
+/// A YouTube brand channel ("profile") under one Google login, selected via `X-Goog-PageId`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YoutubeProfile {
+    pub page_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub handle: Option<String>,
+}
+
 /// Persistent Google + YouTube account credentials stored solely inside Phaenna's vault.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GoogleAccountSession {
@@ -134,9 +143,38 @@ pub struct GoogleAccountSession {
     pub netscape_cookies: Option<String>,
     pub added_at: i64,
     pub last_refreshed: i64,
+    #[serde(default)]
+    pub profiles: Vec<YoutubeProfile>,
+    #[serde(default)]
+    pub active_profile_page_id: Option<String>,
 }
 
 impl GoogleAccountSession {
+    /// Brand profile currently selected for this account, if any.
+    pub fn active_profile(&self) -> Option<&YoutubeProfile> {
+        let page_id = self.active_profile_page_id.as_deref()?;
+        self.profiles.iter().find(|p| p.page_id == page_id)
+    }
+
+    /// Advance to the next profile (primary channel → each profile → primary). Returns the new profile.
+    pub fn cycle_profile(&mut self) -> Option<&YoutubeProfile> {
+        if self.profiles.is_empty() {
+            self.active_profile_page_id = None;
+            return None;
+        }
+        let next = match self.active_profile_page_id.as_deref() {
+            None => Some(0),
+            Some(current) => self
+                .profiles
+                .iter()
+                .position(|p| p.page_id == current)
+                .map(|i| i + 1)
+                .filter(|&i| i < self.profiles.len()),
+        };
+        self.active_profile_page_id = next.map(|i| self.profiles[i].page_id.clone());
+        self.active_profile()
+    }
+
     /// True when an OAuth2 access token expires within 90 seconds (or is already expired).
     pub fn is_token_expiring(&self, now_unix: i64) -> bool {
         matches!(self.expires_at, Some(exp) if now_unix >= exp - 90)
@@ -659,6 +697,8 @@ fn build_first_party_session(
         netscape_cookies,
         added_at: now,
         last_refreshed: now,
+        profiles: Vec::new(),
+        active_profile_page_id: None,
     }
 }
 
@@ -2414,6 +2454,8 @@ pub async fn run_oauth_pkce_signin(
         netscape_cookies: None,
         added_at: now,
         last_refreshed: now,
+        profiles: Vec::new(),
+        active_profile_page_id: None,
     })
 }
 
@@ -2482,6 +2524,69 @@ fn extract_menu_text(val: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Find the first `pageIdToken.pageId` under `node`. The web account switcher lists each brand
+/// channel's page ID there (`serviceEndpoint.selectActiveIdentityEndpoint.supportedTokens[]`).
+fn find_page_id_token(node: &serde_json::Value) -> Option<String> {
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(id) = map
+                .get("pageIdToken")
+                .and_then(|t| t.get("pageId"))
+                .and_then(|v| v.as_str())
+            {
+                return Some(id.to_string());
+            }
+            map.values().find_map(find_page_id_token)
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(find_page_id_token),
+        _ => None,
+    }
+}
+
+/// Collect brand profiles from the InnerTube account switcher (`/youtubei/v1/account/accounts_list`).
+/// Each `accountItem` for a brand channel carries `pageIdToken.pageId`. The primary account has no
+/// page ID and is skipped.
+pub fn extract_account_menu_profiles(root: &serde_json::Value) -> Vec<YoutubeProfile> {
+    fn walk(node: &serde_json::Value, out: &mut Vec<YoutubeProfile>) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if let Some(item) = map.get("accountItem") {
+                    let page_id = item
+                        .get("pageId")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| find_page_id_token(item))
+                        .filter(|s| !s.is_empty());
+                    let name = item.get("accountName").and_then(extract_menu_text);
+                    let handle = item.get("channelHandle").and_then(extract_menu_text);
+                    if let (Some(page_id), Some(name)) = (page_id, name) {
+                        if !out.iter().any(|p| p.page_id == page_id) {
+                            out.push(YoutubeProfile {
+                                page_id,
+                                name,
+                                handle,
+                            });
+                        }
+                    }
+                }
+                for val in map.values() {
+                    walk(val, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
 }
 
 /// Extract `(display_name, channel_handle, email)` from InnerTube `account_menu` JSON.
@@ -2565,6 +2670,36 @@ async fn hydrate_innertube_identity(client: &reqwest::Client, session: &mut Goog
     });
 
     if let Ok(resp) = client
+        .post("https://www.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false")
+        .header(USER_AGENT, PHAENNA_USER_AGENT)
+        .header(AUTHORIZATION, format!("SAPISIDHASH {hash}"))
+        .header(COOKIE, cookie_hdr.as_str())
+        .header("Origin", "https://www.youtube.com")
+        .header("X-Origin", "https://www.youtube.com")
+        .header("X-YouTube-Client-Name", "1")
+        .header("X-YouTube-Client-Version", "2.20251015.01.00")
+        .json(&payload)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                let profiles = extract_account_menu_profiles(&val);
+                if !profiles.is_empty() {
+                    if session
+                        .active_profile_page_id
+                        .as_ref()
+                        .is_none_or(|id| !profiles.iter().any(|p| &p.page_id == id))
+                    {
+                        session.active_profile_page_id = None;
+                    }
+                    session.profiles = profiles;
+                }
+            }
+        }
+    }
+
+    if let Ok(resp) = client
         .post("https://www.youtube.com/youtubei/v1/account/account_menu")
         .header(USER_AGENT, PHAENNA_USER_AGENT)
         .header(AUTHORIZATION, format!("SAPISIDHASH {hash}"))
@@ -2637,6 +2772,8 @@ mod tests {
             netscape_cookies: None,
             added_at: 100,
             last_refreshed: 100,
+            profiles: Vec::new(),
+            active_profile_page_id: None,
         });
         vault.upsert_session(GoogleAccountSession {
             account_id: "yt:two@gmail.com".into(),
@@ -2653,6 +2790,8 @@ mod tests {
             netscape_cookies: None,
             added_at: 200,
             last_refreshed: 200,
+            profiles: Vec::new(),
+            active_profile_page_id: None,
         });
 
         vault.save_to_path(&vault_path).unwrap();
@@ -2673,6 +2812,67 @@ mod tests {
 
         assert!(loaded.remove_account("yt:one@gmail.com"));
         assert_eq!(loaded.active_account().unwrap().account_id, "yt:two@gmail.com");
+    }
+
+    #[test]
+    fn test_profile_cycle_and_account_menu_profile_extraction() {
+        let menu = serde_json::json!({
+            "actions": [{
+                "accountItem": {
+                    "accountName": { "simpleText": "Primary" },
+                    "isSelected": true,
+                    "serviceEndpoint": {
+                        "selectActiveIdentityEndpoint": {
+                            "supportedTokens": [{ "accountStateToken": { "hasChannel": true } }]
+                        }
+                    }
+                }
+            }, {
+                "accountItem": {
+                    "accountName": { "simpleText": "Brand One" },
+                    "channelHandle": { "simpleText": "@brandone" },
+                    "serviceEndpoint": {
+                        "selectActiveIdentityEndpoint": {
+                            "supportedTokens": [
+                                { "accountStateToken": { "hasChannel": true } },
+                                { "pageIdToken": { "pageId": "PAGE_A" } }
+                            ]
+                        }
+                    }
+                }
+            }, {
+                "accountItem": {
+                    "accountName": { "simpleText": "Brand Two" },
+                    "serviceEndpoint": {
+                        "selectActiveIdentityEndpoint": {
+                            "supportedTokens": [{ "pageIdToken": { "pageId": "PAGE_B" } }]
+                        }
+                    }
+                }
+            }, {
+                "accountItem": {
+                    "accountName": { "simpleText": "Brand One" },
+                    "serviceEndpoint": {
+                        "selectActiveIdentityEndpoint": {
+                            "supportedTokens": [{ "pageIdToken": { "pageId": "PAGE_A" } }]
+                        }
+                    }
+                }
+            }]
+        });
+        let profiles = extract_account_menu_profiles(&menu);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].page_id, "PAGE_A");
+        assert_eq!(profiles[0].handle.as_deref(), Some("@brandone"));
+        assert_eq!(profiles[1].page_id, "PAGE_B");
+
+        let mut acct = build_first_party_session("p@gmail.com", HashMap::new(), None);
+        acct.profiles = profiles;
+        assert!(acct.active_profile().is_none());
+        assert_eq!(acct.cycle_profile().map(|p| p.page_id.as_str()), Some("PAGE_A"));
+        assert_eq!(acct.cycle_profile().map(|p| p.page_id.as_str()), Some("PAGE_B"));
+        assert!(acct.cycle_profile().is_none());
+        assert!(acct.active_profile_page_id.is_none());
     }
 
     #[test]
@@ -2807,6 +3007,8 @@ mod tests {
             netscape_cookies: None,
             added_at: 1,
             last_refreshed: 1,
+            profiles: Vec::new(),
+            active_profile_page_id: None,
         };
         let caps = cookie_session.capabilities();
         assert!(caps.innertube_cookies);
@@ -2830,6 +3032,8 @@ mod tests {
             netscape_cookies: None,
             added_at: 1,
             last_refreshed: 1,
+            profiles: Vec::new(),
+            active_profile_page_id: None,
         };
         let ocaps = oauth_session.capabilities();
         assert!(!ocaps.innertube_cookies);

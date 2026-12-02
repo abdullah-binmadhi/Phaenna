@@ -273,12 +273,12 @@ fn render_accounts_tab(frame: &mut Frame, area: Rect, state: &AppState) {
     let compact_title = vchunks[1].width < 88;
     let accts_title = if compact_title {
         format!(
-            " LINKED ({}) — [↑/↓] [Enter] Switch · [g] Guest · [+] Add · [x] Remove ",
+            " LINKED ({}) — [↑/↓] [Enter] Switch · [m] Profile · [g] Guest · [+] Add · [x] Remove ",
             state.auth_vault.accounts.len()
         )
     } else {
         format!(
-            " LINKED ACCOUNTS ({}) — [↑/↓] Select · [Enter] Switch · [g] Guest · [+] Sign In · [x] Remove ",
+            " LINKED ACCOUNTS ({}) — [↑/↓] Select · [Enter] Switch · [m] Profile · [g] Guest · [+] Sign In · [x] Remove ",
             state.auth_vault.accounts.len()
         )
     };
@@ -313,14 +313,25 @@ fn render_accounts_tab(frame: &mut Frame, area: Rect, state: &AppState) {
             } else {
                 Style::default().fg(theme.text)
             };
-            acct_lines.push(Line::from(vec![
+            let mut row = vec![
                 Span::styled(format!(" {prefix}{marker} "), st),
                 Span::styled(format!("{} <{}> ", acct.display_name, acct.email), st),
                 Span::styled(
                     format!("[{}]", acct.auth_kind.short_badge()),
                     Style::default().fg(theme.accent),
                 ),
-            ]));
+            ];
+            if !acct.profiles.is_empty() {
+                let profile_label = acct
+                    .active_profile()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Primary".to_string());
+                row.push(Span::styled(
+                    format!(" profile: {profile_label} ({}) ", acct.profiles.len()),
+                    Style::default().fg(theme.secondary),
+                ));
+            }
+            acct_lines.push(Line::from(row));
         }
     }
     frame.render_widget(Paragraph::new(acct_lines).block(accts_blk), vchunks[1]);
@@ -1369,6 +1380,8 @@ mod tests {
             netscape_cookies: None,
             added_at: 1,
             last_refreshed: 1,
+            profiles: Vec::new(),
+            active_profile_page_id: None,
         });
         let signed_txt = render_to_string(&state, 110, 34);
         assert!(signed_txt.contains("Phaenna Captain"));
