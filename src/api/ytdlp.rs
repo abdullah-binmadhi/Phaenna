@@ -309,6 +309,7 @@ pub struct ResolvedAudioVariant {
     pub url: String,
     pub abr_kbps: f64,
     pub acodec: String,
+    pub audio_channels: Option<u8>,
     pub lang: Option<String>,
     pub format_note: String,
     pub language_preference: i64,
@@ -468,11 +469,31 @@ impl ResolvedStreamLadder {
         };
 
         let best_role = self.audio_variants.iter().map(role_score).max().unwrap_or(0);
-        let candidates: Vec<&ResolvedAudioVariant> = self
+        let mut candidates: Vec<&ResolvedAudioVariant> = self
             .audio_variants
             .iter()
             .filter(|a| role_score(a) == best_role)
             .collect();
+
+        // Prefer stereo/mono tracks (<= 2 channels) over 5.1/multi-channel tracks (`ec-3`/`ac-3`)
+        // so stereo listeners never get a muddy/hollow downmix when clean stereo exists.
+        let stereo_candidates: Vec<&ResolvedAudioVariant> = candidates
+            .iter()
+            .copied()
+            .filter(|a| a.audio_channels.is_none_or(|ch| ch <= 2))
+            .collect();
+        if !stereo_candidates.is_empty() {
+            candidates = stereo_candidates;
+        }
+
+        let is_good_opus = |a: &ResolvedAudioVariant, capped: bool| -> u8 {
+            let opus = a.acodec.to_ascii_lowercase().starts_with("opus");
+            if opus && (capped || a.abr_kbps >= 80.0 || a.abr_kbps == 0.0) {
+                1
+            } else {
+                0
+            }
+        };
 
         if let Some(cap) = max_abr_kbps {
             let ceiling = cap as f64 + 10.0;
@@ -482,18 +503,22 @@ impl ResolvedStreamLadder {
                 .filter(|a| a.abr_kbps > 0.0 && a.abr_kbps <= ceiling)
                 .collect();
             if !within_cap.is_empty() {
-                return within_cap
-                    .into_iter()
-                    .max_by(|a, b| a.abr_kbps.total_cmp(&b.abr_kbps));
+                return within_cap.into_iter().max_by(|a, b| {
+                    is_good_opus(a, true)
+                        .cmp(&is_good_opus(b, true))
+                        .then_with(|| a.abr_kbps.total_cmp(&b.abr_kbps))
+                });
             }
             return candidates
                 .into_iter()
                 .min_by(|a, b| a.abr_kbps.total_cmp(&b.abr_kbps));
         }
 
-        candidates
-            .into_iter()
-            .max_by(|a, b| a.abr_kbps.total_cmp(&b.abr_kbps))
+        candidates.into_iter().max_by(|a, b| {
+            is_good_opus(a, false)
+                .cmp(&is_good_opus(b, false))
+                .then_with(|| a.abr_kbps.total_cmp(&b.abr_kbps))
+        })
     }
 
     fn build_pair(&self, v: &ResolvedVideoVariant, audio: Option<&ResolvedAudioVariant>) -> SelectedStreamPair {
@@ -788,11 +813,16 @@ pub fn parse_stream_ladder_from_ytdlp_json(
             let is_original = !is_dubbed
                 && (note_low.contains("original") || language_preference >= 10);
             let is_drc = note_low.contains("drc");
+            let audio_channels = fmt
+                .get("audio_channels")
+                .and_then(Value::as_u64)
+                .and_then(|c| u8::try_from(c).ok());
             audio_variants.push(ResolvedAudioVariant {
                 format_id,
                 url: url.to_string(),
                 abr_kbps,
                 acodec: acodec.to_string(),
+                audio_channels,
                 lang,
                 format_note,
                 language_preference,
@@ -1249,5 +1279,103 @@ Check out the sections below:
                 "en",
             )
             .is_none());
+    }
+
+    #[test]
+    fn test_stream_ladder_prefers_stereo_opus_over_51_surround() {
+        let sample = serde_json::json!({
+            "id": "R6uB4gYzcIs",
+            "is_live": false,
+            "formats": [
+                {
+                    "format_id": "248",
+                    "url": "https://cdn.example.com/v1080.webm?expire=2000000000",
+                    "protocol": "https",
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "height": 1080,
+                    "fps": 30,
+                    "tbr": 2325.0
+                },
+                {
+                    "format_id": "328",
+                    "url": "https://cdn.example.com/a328_ec3_51.m4a?expire=2000000000",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "ec-3",
+                    "audio_channels": 6,
+                    "abr": 384.1,
+                    "language": "ar",
+                    "language_preference": -1,
+                    "format_note": "high"
+                },
+                {
+                    "format_id": "380",
+                    "url": "https://cdn.example.com/a380_ac3_51.m4a?expire=2000000000",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "ac-3",
+                    "audio_channels": 6,
+                    "abr": 384.1,
+                    "language": "ar",
+                    "language_preference": -1,
+                    "format_note": "high"
+                },
+                {
+                    "format_id": "140",
+                    "url": "https://cdn.example.com/a140_aac_2ch.m4a?expire=2000000000",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "audio_channels": 2,
+                    "abr": 129.5,
+                    "language": "ar",
+                    "language_preference": -1,
+                    "format_note": "medium"
+                },
+                {
+                    "format_id": "251",
+                    "url": "https://cdn.example.com/a251_opus_2ch.webm?expire=2000000000",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "audio_channels": 2,
+                    "abr": 118.5,
+                    "language": "ar",
+                    "language_preference": -1,
+                    "format_note": "medium"
+                }
+            ]
+        });
+
+        let ladder =
+            parse_stream_ladder_from_ytdlp_json(&sample, "R6uB4gYzcIs", 1900000000, &[]).unwrap();
+        let best = ladder
+            .select_best_pair(
+                Quality::P1080,
+                NetworkMode::Normal,
+                CodecPriority::Vp9HwFirst,
+                DubPreference::OriginalOnly,
+                "en",
+            )
+            .unwrap();
+        assert_eq!(
+            best.audio_url.as_deref(),
+            Some("https://cdn.example.com/a251_opus_2ch.webm?expire=2000000000")
+        );
+
+        let audio_only = ladder
+            .select_best_pair(
+                Quality::AudioOnly,
+                NetworkMode::Normal,
+                CodecPriority::Vp9HwFirst,
+                DubPreference::OriginalOnly,
+                "en",
+            )
+            .unwrap();
+        assert_eq!(
+            audio_only.primary_url,
+            "https://cdn.example.com/a251_opus_2ch.webm?expire=2000000000"
+        );
     }
 }

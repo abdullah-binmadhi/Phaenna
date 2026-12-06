@@ -936,16 +936,23 @@ mod tests {
         assert!(welcome_text.contains("Start Watching"));
         assert!(!welcome_text.contains("Tip: Re-open"));
 
-        // Tab 2: Shoutouts displays all community contributors including Budget_Confection498
+        // Tab 2: Shoutouts displays community contributors (newest at top, older entries reachable via scroll)
         st.update_modal_tab = 1;
         st.update_modal_scroll = 0;
         term.draw(|f| render_update_modal(f, &mut st)).unwrap();
         let shout_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(shout_text.contains("Community Shoutouts"));
+        assert!(shout_text.contains("@Liferenko"));
+        assert!(shout_text.contains("@its-Du"));
+        assert!(shout_text.contains("@ppaauuoo"));
         assert!(shout_text.contains("@phamTuan207"));
-        assert!(shout_text.contains("pirate-boop"));
-        assert!(shout_text.contains("Ba77yogurt"));
-        assert!(shout_text.contains("Budget_Confection498"));
+
+        st.update_modal_scroll = 12;
+        term.draw(|f| render_update_modal(f, &mut st)).unwrap();
+        let shout_scrolled: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(shout_scrolled.contains("pirate-boop"));
+        assert!(shout_scrolled.contains("Ba77yogurt"));
+        assert!(shout_scrolled.contains("Budget_Confection498"));
 
         // Verify all 4 v2.2.0 showcase slides and gallery pager hitboxes render cleanly.
         st.update_modal_tab = 0;

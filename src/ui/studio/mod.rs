@@ -296,6 +296,7 @@ mod tests {
                     url: "https://cdn.example/a.webm".into(),
                     abr_kbps: 128.0,
                     acodec: "opus".into(),
+                    audio_channels: Some(2),
                     lang: Some("en".into()),
                     format_note: "original".into(),
                     language_preference: 10,

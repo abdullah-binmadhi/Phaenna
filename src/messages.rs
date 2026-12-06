@@ -50,6 +50,10 @@ pub enum AppMessage {
         latency_ms: u64,
         continuation: Option<String>,
     },
+    LocalSearchResults {
+        generation: u64,
+        items: Vec<VideoItem>,
+    },
     MoreSearchResults {
         generation: u64,
         items: Vec<VideoItem>,

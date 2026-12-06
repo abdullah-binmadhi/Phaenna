@@ -141,23 +141,12 @@ impl Quality {
     ) -> String {
         let lang = sanitize_dub_lang(dub_lang);
 
-        let primary_audio = match dub {
-            DubPreference::OriginalOnly => {
-                "(bestaudio[format_note*=original][format_note!*=dubbed][format_note!*=DRC]/bestaudio[format_note*=original][format_note!*=dubbed]/bestaudio[language_preference>=0][format_note!*=dubbed][format_note!*=DRC]/bestaudio[language_preference>=0][format_note!*=dubbed]/bestaudio[format_note!*=dubbed][format_note!*=DRC]/bestaudio[format_note!*=dubbed]/bestaudio)"
-                    .to_string()
-            }
-            DubPreference::PreferDubbed => format!(
-                "(bestaudio[format_note*=dubbed][language^={lang}]/bestaudio[language^={lang}][format_note!*=original]/bestaudio[format_note*=dubbed]/bestaudio[language^={lang}])"
-            ),
-        };
+        let primary_audio = build_primary_audio_selector(dub, &lang, None);
         let alt_audio = match dub {
             DubPreference::OriginalOnly => format!(
-                "(bestaudio[language^={lang}][format_note!*=original]/bestaudio[format_note*=dubbed][language^={lang}]/bestaudio[format_note*=dubbed])"
+                "(bestaudio[audio_channels<=?2][acodec^=opus][language^={lang}][format_note!*=original]/bestaudio[audio_channels<=?2][language^={lang}][format_note!*=original]/bestaudio[audio_channels<=?2][format_note*=dubbed][language^={lang}]/bestaudio[language^={lang}][format_note!*=original]/bestaudio[format_note*=dubbed][language^={lang}]/bestaudio[format_note*=dubbed])"
             ),
-            DubPreference::PreferDubbed => {
-                "(bestaudio[format_note*=original][format_note!*=dubbed]/bestaudio[language_preference>=0][format_note!*=dubbed]/bestaudio[format_note!*=dubbed])"
-                    .to_string()
-            }
+            DubPreference::PreferDubbed => build_primary_audio_selector(DubPreference::OriginalOnly, &lang, None),
         };
 
         if self == Quality::AudioOnly {
@@ -194,14 +183,7 @@ impl Quality {
 
         let lang = sanitize_dub_lang(dub_lang);
         let abr = net.max_audio_abr_kbps().unwrap_or(128);
-        let primary_audio = match dub {
-            DubPreference::OriginalOnly => format!(
-                "(bestaudio[abr<=?{abr}][format_note*=original][format_note!*=dubbed][format_note!*=DRC]/bestaudio[abr<=?{abr}][language_preference>=0][format_note!*=dubbed]/bestaudio[abr<=?{abr}][format_note!*=dubbed]/bestaudio[format_note!*=dubbed]/bestaudio)"
-            ),
-            DubPreference::PreferDubbed => format!(
-                "(bestaudio[abr<=?{abr}][format_note*=dubbed][language^={lang}]/bestaudio[abr<=?{abr}][language^={lang}][format_note!*=original]/bestaudio[format_note*=dubbed]/bestaudio)"
-            ),
-        };
+        let primary_audio = build_primary_audio_selector(dub, &lang, Some(abr));
 
         if self == Quality::AudioOnly {
             return format!("{primary_audio}/best");
@@ -233,9 +215,7 @@ impl Quality {
         };
         let lang = sanitize_dub_lang(dub_lang);
         let primary_audio = match dub {
-            DubPreference::OriginalOnly => {
-                "(bestaudio[format_note*=original][format_note!*=dubbed][format_note!*=DRC]/bestaudio[format_note*=original][format_note!*=dubbed]/bestaudio[language_preference>=0][format_note!*=dubbed][format_note!*=DRC]/bestaudio[format_note!*=dubbed]/bestaudio)"
-            }
+            DubPreference::OriginalOnly => build_primary_audio_selector(DubPreference::OriginalOnly, &lang, None),
             DubPreference::PreferDubbed => return self.ytdl_format_for_network(dub, dub_lang, multistreams, codec, net),
         };
         let h = self.max_height_or_default(4320);
@@ -349,6 +329,53 @@ fn sanitize_dub_lang(dub_lang: &str) -> String {
     } else {
         lang
     }
+}
+
+/// Build a stereo (`audio_channels<=?2`), Opus-first `yt-dlp` audio selector that avoids
+/// 6-channel 5.1 surround tracks (`ec-3`/`ac-3`) hijacking stereo playback while preserving
+/// dubbing/original-language and DRC exclusions.
+fn build_primary_audio_selector(dub: DubPreference, lang: &str, abr_cap: Option<u16>) -> String {
+    let abr = abr_cap.map(|v| format!("[abr<=?{v}]")).unwrap_or_default();
+    let stereo = "[audio_channels<=?2]";
+    let opus = "[acodec^=opus]";
+    let branches: Vec<String> = match dub {
+        DubPreference::OriginalOnly => vec![
+            format!("bestaudio{abr}{stereo}{opus}[format_note*=original][format_note!*=dubbed][format_note!*=DRC]"),
+            format!("bestaudio{abr}{stereo}[format_note*=original][format_note!*=dubbed][format_note!*=DRC]"),
+            format!("bestaudio{abr}{stereo}{opus}[format_note*=original][format_note!*=dubbed]"),
+            format!("bestaudio{abr}{stereo}[format_note*=original][format_note!*=dubbed]"),
+            format!("bestaudio{abr}{stereo}{opus}[language_preference>=0][format_note!*=dubbed][format_note!*=DRC]"),
+            format!("bestaudio{abr}{stereo}[language_preference>=0][format_note!*=dubbed][format_note!*=DRC]"),
+            format!("bestaudio{abr}{stereo}{opus}[language_preference>=0][format_note!*=dubbed]"),
+            format!("bestaudio{abr}{stereo}[language_preference>=0][format_note!*=dubbed]"),
+            format!("bestaudio{abr}{stereo}{opus}[format_note!*=dubbed][format_note!*=DRC]"),
+            format!("bestaudio{abr}{stereo}[format_note!*=dubbed][format_note!*=DRC]"),
+            format!("bestaudio{abr}{stereo}{opus}[format_note!*=dubbed]"),
+            format!("bestaudio{abr}{stereo}[format_note!*=dubbed]"),
+            format!("bestaudio{abr}{stereo}{opus}"),
+            format!("bestaudio{abr}{stereo}"),
+            "bestaudio[format_note!*=dubbed][format_note!*=DRC]".to_string(),
+            "bestaudio[format_note!*=dubbed]".to_string(),
+            "bestaudio".to_string(),
+        ],
+        DubPreference::PreferDubbed => vec![
+            format!("bestaudio{abr}{stereo}{opus}[format_note*=dubbed][language^={lang}]"),
+            format!("bestaudio{abr}{stereo}[format_note*=dubbed][language^={lang}]"),
+            format!("bestaudio{abr}{stereo}{opus}[language^={lang}][format_note!*=original]"),
+            format!("bestaudio{abr}{stereo}[language^={lang}][format_note!*=original]"),
+            format!("bestaudio{abr}{stereo}{opus}[format_note*=dubbed]"),
+            format!("bestaudio{abr}{stereo}[format_note*=dubbed]"),
+            format!("bestaudio{abr}{stereo}{opus}[language^={lang}]"),
+            format!("bestaudio{abr}{stereo}[language^={lang}]"),
+            format!("bestaudio[format_note*=dubbed][language^={lang}]"),
+            format!("bestaudio[language^={lang}][format_note!*=original]"),
+            "bestaudio[format_note*=dubbed]".to_string(),
+            format!("bestaudio[language^={lang}]"),
+            format!("bestaudio{abr}{stereo}"),
+            "bestaudio".to_string(),
+        ],
+    };
+    format!("({})", branches.join("/"))
 }
 
 /// Network bandwidth & shared-Wi-Fi congestion resilience profile.
@@ -2364,10 +2391,14 @@ impl MusicAudioQuality {
     pub const fn ytdl_format(self) -> &'static str {
         match self {
             Self::HiFiOpus => {
-                "bestaudio[abr>=200][acodec^=opus]/bestaudio[acodec^=opus]/bestaudio[abr>=192]/bestaudio/best"
+                "bestaudio[audio_channels<=?2][abr>=200][acodec^=opus]/bestaudio[audio_channels<=?2][acodec^=opus]/bestaudio[audio_channels<=?2][abr>=192]/bestaudio[audio_channels<=?2]/bestaudio[acodec^=opus]/bestaudio/best"
             }
-            Self::AacHigh => "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
-            Self::DataSaver => "bestaudio[abr<=?96]/bestaudio/best",
+            Self::AacHigh => {
+                "bestaudio[audio_channels<=?2][acodec^=mp4a]/bestaudio[acodec^=mp4a]/bestaudio[audio_channels<=?2][ext=m4a]/bestaudio[audio_channels<=?2]/bestaudio/best"
+            }
+            Self::DataSaver => {
+                "bestaudio[audio_channels<=?2][abr<=?96][acodec^=opus]/bestaudio[audio_channels<=?2][abr<=?96]/bestaudio[abr<=?96]/bestaudio[audio_channels<=?2]/bestaudio/best"
+            }
         }
     }
 }
@@ -3216,5 +3247,36 @@ mod tests {
         assert!(!loaded_music.music.gapless_audio);
         assert!(!loaded_music.music.autoplay_mix);
         assert!(loaded_music.music.default_video_mode);
+    }
+
+    #[test]
+    fn test_audio_selectors_prefer_stereo_opus_over_surround() {
+        let vid_fmt = Quality::P1080.ytdl_format_with_dub_and_codec(
+            DubPreference::OriginalOnly,
+            "en",
+            false,
+            CodecPriority::Vp9HwFirst,
+        );
+        let stereo_opus_pos = vid_fmt
+            .find("[audio_channels<=?2][acodec^=opus]")
+            .expect("video selector must prioritize stereo opus");
+        let fallback_pos = vid_fmt
+            .rfind("+bestaudio")
+            .expect("video selector must keep fallback");
+        assert!(stereo_opus_pos < fallback_pos);
+
+        let opus_fmt = MusicAudioQuality::HiFiOpus.ytdl_format();
+        assert!(opus_fmt.starts_with("bestaudio[audio_channels<=?2]"));
+        assert!(opus_fmt.contains("[acodec^=opus]"));
+
+        let aac_fmt = MusicAudioQuality::AacHigh.ytdl_format();
+        let mp4a_pos = aac_fmt
+            .find("[audio_channels<=?2][acodec^=mp4a]")
+            .expect("AacHigh must prefer stereo mp4a before ext=m4a");
+        let m4a_pos = aac_fmt.find("[ext=m4a]").expect("AacHigh keeps m4a fallback");
+        assert!(mp4a_pos < m4a_pos);
+
+        let saver_fmt = MusicAudioQuality::DataSaver.ytdl_format();
+        assert!(saver_fmt.starts_with("bestaudio[audio_channels<=?2][abr<=?96]"));
     }
 }

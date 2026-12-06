@@ -338,6 +338,7 @@ pub struct PlayOptions {
     pub network_mode: NetworkMode,
     pub force_ipv4: bool,
     pub audio_headless: bool,
+    pub music_replaygain: bool,
     pub auto_fullscreen: bool,
     pub auto_pip: bool,
     pub loading_art_dir: Option<String>,
@@ -3202,7 +3203,7 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             format!("force-media-title={}", opts.title),
             "ao=pipewire,pulse,alsa".to_string(),
             "audio-format=float".to_string(),
-            "audio-normalize-downmix=no".to_string(),
+            "audio-normalize-downmix=yes".to_string(),
             "audio-stream-silence=yes".to_string(),
             "vid=no".to_string(),
             "audio-display=no".to_string(),
@@ -3210,7 +3211,11 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             "interpolation=no".to_string(),
             "gapless-audio=yes".to_string(),
             "audio-buffer=0.35".to_string(),
-            "replaygain=track".to_string(),
+            if opts.music_replaygain {
+                "replaygain=track".to_string()
+            } else {
+                "replaygain=no".to_string()
+            },
             "replaygain-preamp=0".to_string(),
             "replaygain-clip=no".to_string(),
             "volume-max=100".to_string(),
@@ -3993,6 +3998,7 @@ mod tests {
             auto_fullscreen: false,
             auto_pip: false,
             audio_headless: false,
+            music_replaygain: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
             loading_channel: String::new(),
@@ -4096,6 +4102,7 @@ mod tests {
             auto_fullscreen: true,
             auto_pip: false,
             audio_headless: false,
+            music_replaygain: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
             loading_channel: String::new(),
@@ -4163,6 +4170,7 @@ mod tests {
             auto_fullscreen: false,
             auto_pip: false,
             audio_headless: false,
+            music_replaygain: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
             loading_channel: String::new(),
@@ -4243,6 +4251,7 @@ mod tests {
             auto_fullscreen: false,
             auto_pip: false,
             audio_headless: false,
+            music_replaygain: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
             loading_channel: String::new(),
@@ -4413,6 +4422,7 @@ mod tests {
             network_mode: NetworkMode::Normal,
             force_ipv4: false,
             audio_headless: false,
+            music_replaygain: false,
             auto_fullscreen: false,
             auto_pip: false,
             loading_art_dir: None,
@@ -4471,6 +4481,7 @@ mod tests {
             auto_fullscreen: false,
             auto_pip: false,
             audio_headless: true,
+            music_replaygain: true,
             loading_art_dir: None,
             loading_variant_idx: 0,
             loading_channel: String::new(),
@@ -4493,6 +4504,7 @@ mod tests {
         assert!(args.iter().any(|a| a == "--gapless-audio=yes"));
         assert!(args.iter().any(|a| a == "--audio-buffer=0.35"));
         assert!(args.iter().any(|a| a == "--replaygain=track"));
+        assert!(args.iter().any(|a| a == "--audio-normalize-downmix=yes"));
         assert!(args.iter().any(|a| a == "--replaygain-preamp=0"));
         assert!(args.iter().any(|a| a == "--replaygain-clip=no"));
         assert!(args.iter().any(|a| a == "--volume-max=100"));
@@ -4506,6 +4518,11 @@ mod tests {
         assert!(!args.iter().any(|a| a.starts_with("--tscale=")));
         assert!(!args.iter().any(|a| a == "--interpolation"));
         assert!(!args.iter().any(|a| a == "--video-sync=display-resample"));
+
+        let mut raw_opts = opts;
+        raw_opts.music_replaygain = false;
+        let raw_args = build_mpv_args(&raw_opts);
+        assert!(raw_args.iter().any(|a| a == "--replaygain=no"));
     }
 
     #[test]
@@ -4643,6 +4660,7 @@ mod tests {
             network_mode: NetworkMode::Normal,
             force_ipv4: false,
             audio_headless: false,
+            music_replaygain: false,
             auto_fullscreen: true,
             auto_pip: false,
             loading_art_dir: None,
@@ -4725,6 +4743,7 @@ mod tests {
             network_mode: NetworkMode::Normal,
             force_ipv4: false,
             audio_headless: false,
+            music_replaygain: false,
             auto_fullscreen: false,
             auto_pip: false,
             loading_art_dir: None,

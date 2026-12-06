@@ -112,8 +112,9 @@ use crate::ui::settings::{filtered_hub_items, HubActionId};
 use clap::{Parser, Subcommand};
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+        EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
     execute,
     terminal::{
@@ -323,7 +324,12 @@ async fn main() -> anyhow::Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let _player_cleanup_guard = OwnedPlayerCleanupGuard;
     #[cfg(unix)]
     {
@@ -344,7 +350,12 @@ async fn main() -> anyhow::Result<()> {
             // lingering or spinning CPU cores.
             tokio::time::sleep(Duration::from_millis(600)).await;
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+            let _ = execute!(
+                io::stdout(),
+                LeaveAlternateScreen,
+                DisableMouseCapture,
+                DisableBracketedPaste
+            );
             std::process::exit(0);
         });
     }
@@ -437,31 +448,61 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Main Event Loop ───────────────────────────────────────────────────────
+    const SEARCH_LOCAL_DEBOUNCE: Duration = Duration::from_millis(120);
+    const SEARCH_SUGGEST_DEBOUNCE: Duration = Duration::from_millis(240);
+    const SEARCH_REMOTE_DEBOUNCE: Duration = Duration::from_millis(350);
     let mut needs_redraw = true;
-    let mut last_suggest_gen: u64 = 0;
     loop {
         if SIGNAL_EXIT_REQUESTED.load(Ordering::Relaxed) {
             break;
         }
-        // Handle 120ms autocomplete suggestions & 350ms InnerTube remote search
-        if state.search_pending_remote {
+        // Handle debounced Search Studio execution:
+        // 120ms async local SQLite search, 240ms autocomplete suggestions, 350ms InnerTube remote search.
+        if state.search_pending_local || state.search_pending_suggest || state.search_pending_remote
+        {
             if let Some(ts) = state.search_last_typed {
+                let elapsed = ts.elapsed();
                 let q = state.search_query.trim().to_string();
-                if !q.is_empty()
-                    && ts.elapsed() >= Duration::from_millis(120)
-                    && last_suggest_gen != state.search_generation
-                {
-                    last_suggest_gen = state.search_generation;
-                    spawn_search_suggestions(&client, q.clone(), state.search_generation, &tx);
+                if state.search_pending_local && elapsed >= SEARCH_LOCAL_DEBOUNCE {
+                    state.search_pending_local = false;
+                    if let Some(prev) = state.search_local_task.take() {
+                        prev.abort();
+                    }
+                    state.search_local_task = Some(spawn_local_search(
+                        &pool,
+                        state.search_query.clone(),
+                        state.search_generation,
+                        &tx,
+                    ));
+                    needs_redraw = true;
                 }
-                if ts.elapsed() >= Duration::from_millis(350) {
+                if state.search_pending_suggest && elapsed >= SEARCH_SUGGEST_DEBOUNCE {
+                    state.search_pending_suggest = false;
+                    if !q.is_empty()
+                        && matches!(state.search_scope, SearchScope::All | SearchScope::LiveYt)
+                    {
+                        if let Some(prev) = state.search_suggest_task.take() {
+                            prev.abort();
+                        }
+                        state.search_suggest_task = Some(spawn_search_suggestions(
+                            &client,
+                            q.clone(),
+                            state.search_generation,
+                            &tx,
+                        ));
+                    }
+                }
+                if state.search_pending_remote && elapsed >= SEARCH_REMOTE_DEBOUNCE {
                     state.search_pending_remote = false;
                     if !q.is_empty()
                         && matches!(state.search_scope, SearchScope::All | SearchScope::LiveYt)
                     {
                         state.push_search_history(&q);
                         state.search_last_executed_query = q.clone();
-                        spawn_remote_search(
+                        if let Some(prev) = state.search_remote_task.take() {
+                            prev.abort();
+                        }
+                        state.search_remote_task = Some(spawn_remote_search(
                             &client,
                             state.auth_vault.active_account().cloned(),
                             &state.config,
@@ -469,7 +510,7 @@ async fn main() -> anyhow::Result<()> {
                             state.search_params_token(),
                             state.search_generation,
                             &tx,
-                        );
+                        ));
                         state.is_searching_remote = true;
                         needs_redraw = true;
                     }
@@ -813,6 +854,8 @@ async fn main() -> anyhow::Result<()> {
             || (state.screen == Screen::Detail && !state.comment_media_cache.is_empty())
             || state.is_searching_remote
             || state.is_loading_channel
+            || state.search_pending_local
+            || state.search_pending_suggest
             || state.search_pending_remote;
         let poll_ms = if is_animating { 8 } else { 45 };
         let has_event = match event::poll(Duration::from_millis(poll_ms)) {
@@ -846,6 +889,21 @@ async fn main() -> anyhow::Result<()> {
                     }
                     if state.should_quit {
                         break;
+                    }
+                }
+                Event::Paste(text) => {
+                    if state.overlay == ActiveOverlay::Search {
+                        let cleaned: String = text
+                            .chars()
+                            .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+                            .filter(|c| !c.is_control())
+                            .collect();
+                        if !cleaned.is_empty() {
+                            state.search_focus = SearchFocus::Query;
+                            state.search_query.push_str(&cleaned);
+                            state.schedule_debounced_search();
+                            needs_redraw = true;
+                        }
                     }
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -893,7 +951,8 @@ async fn main() -> anyhow::Result<()> {
     let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     );
     let _ = terminal.show_cursor();
     drop(terminal);
@@ -1595,6 +1654,24 @@ fn spawn_thumb_loader(
     });
 }
 
+fn spawn_local_search(
+    pool: &SqlitePool,
+    query: String,
+    generation: u64,
+    tx: &mpsc::Sender<AppMessage>,
+) -> tokio::task::JoinHandle<()> {
+    let pool_clone = pool.clone();
+    let tx_clone = tx.clone();
+    tokio::spawn(async move {
+        let items = search_cached_videos(&pool_clone, &query)
+            .await
+            .unwrap_or_default();
+        let _ = tx_clone
+            .send(AppMessage::LocalSearchResults { generation, items })
+            .await;
+    })
+}
+
 fn spawn_remote_search(
     client: &reqwest::Client,
     session: Option<crate::services::auth::GoogleAccountSession>,
@@ -1603,7 +1680,7 @@ fn spawn_remote_search(
     params: Option<String>,
     generation: u64,
     tx: &mpsc::Sender<AppMessage>,
-) {
+) -> tokio::task::JoinHandle<()> {
     let cookies = cfg.cookies_path().ok();
     let tx_clone = tx.clone();
     let client_clone = client.clone();
@@ -1664,7 +1741,7 @@ fn spawn_remote_search(
                 continuation,
             })
             .await;
-    });
+    })
 }
 
 fn spawn_more_search_results(
@@ -1710,7 +1787,7 @@ fn spawn_search_suggestions(
     query: String,
     generation: u64,
     tx: &mpsc::Sender<AppMessage>,
-) {
+) -> tokio::task::JoinHandle<()> {
     let tx_clone = tx.clone();
     let client_clone = client.clone();
     tokio::spawn(async move {
@@ -1721,7 +1798,7 @@ fn spawn_search_suggestions(
                 suggestions,
             })
             .await;
-    });
+    })
 }
 
 fn open_channel_for_video(
@@ -2032,6 +2109,17 @@ async fn handle_app_message(
                 state.search_continuation = continuation;
                 state.search_cursor = 0;
                 state.kitty_flush_needed = true;
+            }
+        }
+        AppMessage::LocalSearchResults { generation, items } => {
+            if generation == state.search_generation {
+                state.search_local_results = items;
+                let total = state.combined_search_items().len();
+                if total == 0 {
+                    state.search_cursor = 0;
+                } else if state.search_cursor >= total {
+                    state.search_cursor = total - 1;
+                }
             }
         }
         AppMessage::MoreSearchResults {
@@ -4652,6 +4740,8 @@ async fn start_nonblocking_playback_with_live_opts(
             state.config.auto_pip
         },
         audio_headless: force_audio_headless,
+        music_replaygain: force_audio_headless
+            && state.config.music.normalization == crate::config::MusicNormMode::ReplayGain,
         loading_art_dir: if eff_quality != Quality::AudioOnly && !force_audio_headless {
             crate::services::loading_art::ensure_y2k_portrait_pack()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -5306,6 +5396,7 @@ async fn play_music_track_at_inner(
             url,
             title: title_str.clone(),
             video_id: track.video_id.clone(),
+            ytdl_format: Some(state.config.music.audio_quality.ytdl_format().to_string()),
         });
         if sent {
             state.active_playback_video_id = Some(track.video_id.clone());
@@ -5490,6 +5581,13 @@ fn apply_music_settings_action(row: usize, dir: i8, state: &mut AppState) {
     let msg: String = match row {
         0 => {
             state.config.music.audio_quality = state.config.music.audio_quality.next();
+            if state.music.active_audio_session_id == Some(state.active_session_id)
+                && state.has_live_ipc()
+            {
+                state.send_player_cmd(PlayerCommand::SetYtdlFormat(
+                    state.config.music.audio_quality.ytdl_format().to_string(),
+                ));
+            }
             format!(
                 "Music Quality (next track): {}",
                 state.config.music.audio_quality.label()
@@ -5498,6 +5596,13 @@ fn apply_music_settings_action(row: usize, dir: i8, state: &mut AppState) {
         1 => {
             state.config.music.normalization = state.config.music.normalization.next();
             audio_dirty = true;
+            if state.music.active_audio_session_id == Some(state.active_session_id)
+                && state.has_live_ipc()
+            {
+                state.send_player_cmd(PlayerCommand::SetReplayGain(
+                    state.config.music.normalization == crate::config::MusicNormMode::ReplayGain,
+                ));
+            }
             format!(
                 "Normalization: {}",
                 state.config.music.normalization.label()
@@ -10562,6 +10667,7 @@ async fn apply_now_playing_hit(
 }
 
 async fn open_search_overlay(state: &mut AppState, pool: &SqlitePool) {
+    state.abort_search_tasks();
     state.overlay = ActiveOverlay::Search;
     state.search_query.clear();
     state.search_results.clear();
@@ -10573,6 +10679,11 @@ async fn open_search_overlay(state: &mut AppState, pool: &SqlitePool) {
     state.search_last_executed_query.clear();
     state.search_suggestions.clear();
     state.search_continuation = None;
+    state.search_pending_local = false;
+    state.search_pending_suggest = false;
+    state.search_pending_remote = false;
+    state.is_searching_remote = false;
+    state.search_last_typed = None;
     state.search_focus = SearchFocus::Query;
     state.return_to_search = false;
     state.kitty_flush_needed = true;
@@ -10587,12 +10698,24 @@ async fn trigger_search_update(
     client: &reqwest::Client,
     remote_now: bool,
 ) {
-    state.search_generation += 1;
+    if !remote_now {
+        state.schedule_debounced_search();
+        return;
+    }
+
+    state.abort_search_tasks();
+    state.search_generation = state.search_generation.wrapping_add(1);
     state.search_continuation = None;
-    state.search_local_results = search_cached_videos(pool, &state.search_query)
-        .await
-        .unwrap_or_default();
     state.search_cursor = 0;
+    state.search_pending_local = false;
+    state.search_pending_suggest = false;
+    state.search_pending_remote = false;
+    state.search_local_task = Some(spawn_local_search(
+        pool,
+        state.search_query.clone(),
+        state.search_generation,
+        tx,
+    ));
 
     let q = state.search_query.trim().to_string();
     if q.is_empty() {
@@ -10604,34 +10727,33 @@ async fn trigger_search_update(
         state.search_latency_ms = None;
         state.search_last_executed_query.clear();
         state.search_suggestions.clear();
-        state.search_pending_remote = false;
         state.is_searching_remote = false;
         state.kitty_flush_needed = true;
         return;
     }
 
-    if remote_now {
-        state.search_pending_remote = false;
-        state.search_last_executed_query = q.clone();
-        spawn_search_suggestions(client, q.clone(), state.search_generation, tx);
-        if matches!(state.search_scope, SearchScope::All | SearchScope::LiveYt) {
-            state.push_search_history(&q);
-            state.is_searching_remote = true;
-            spawn_remote_search(
-                client,
-                state.auth_vault.active_account().cloned(),
-                &state.config,
-                q,
-                state.search_params_token(),
-                state.search_generation,
-                tx,
-            );
-        } else {
-            state.is_searching_remote = false;
-        }
+    state.search_last_executed_query = q.clone();
+    if matches!(state.search_scope, SearchScope::All | SearchScope::LiveYt) {
+        state.search_suggest_task = Some(spawn_search_suggestions(
+            client,
+            q.clone(),
+            state.search_generation,
+            tx,
+        ));
+        state.push_search_history(&q);
+        state.is_searching_remote = true;
+        state.search_remote_task = Some(spawn_remote_search(
+            client,
+            state.auth_vault.active_account().cloned(),
+            &state.config,
+            q,
+            state.search_params_token(),
+            state.search_generation,
+            tx,
+        ));
     } else {
-        state.search_last_typed = Some(Instant::now());
-        state.search_pending_remote = true;
+        state.search_suggestions.clear();
+        state.is_searching_remote = false;
     }
 }
 
@@ -15454,6 +15576,11 @@ async fn handle_overlay_key(
                 if state.search_focus == SearchFocus::Results {
                     state.search_focus = SearchFocus::Query;
                 } else {
+                    state.abort_search_tasks();
+                    state.search_pending_local = false;
+                    state.search_pending_suggest = false;
+                    state.search_pending_remote = false;
+                    state.is_searching_remote = false;
                     state.overlay = ActiveOverlay::None;
                     state.kitty_flush_needed = true;
                 }
@@ -15634,14 +15761,14 @@ async fn handle_overlay_key(
             KeyCode::Backspace => {
                 state.search_focus = SearchFocus::Query;
                 state.search_query.pop();
-                trigger_search_update(state, pool, tx, client, false).await;
+                state.schedule_debounced_search();
             }
             KeyCode::Char(c)
                 if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 state.search_focus = SearchFocus::Query;
                 state.search_query.push(c);
-                trigger_search_update(state, pool, tx, client, false).await;
+                state.schedule_debounced_search();
             }
             _ => {}
         },

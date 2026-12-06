@@ -222,7 +222,7 @@ fn render_query_bar(
 
     let status_suffix = if state.is_searching_remote {
         "  (searching...)"
-    } else if state.search_pending_remote {
+    } else if state.search_pending_local || state.search_pending_remote {
         "  (typing...)"
     } else {
         ""

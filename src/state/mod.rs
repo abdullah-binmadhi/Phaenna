@@ -2045,8 +2045,13 @@ pub struct AppState {
     pub search_cursor: usize,
     pub search_generation: u64,
     pub search_last_typed: Option<Instant>,
+    pub search_pending_local: bool,
+    pub search_pending_suggest: bool,
     pub search_pending_remote: bool,
     pub is_searching_remote: bool,
+    pub search_local_task: Option<tokio::task::JoinHandle<()>>,
+    pub search_suggest_task: Option<tokio::task::JoinHandle<()>>,
+    pub search_remote_task: Option<tokio::task::JoinHandle<()>>,
 
     // Multi-page Playback Studio state
     pub studio: StudioNavState,
@@ -2309,8 +2314,13 @@ impl AppState {
             search_cursor: 0,
             search_generation: 0,
             search_last_typed: None,
+            search_pending_local: false,
+            search_pending_suggest: false,
             search_pending_remote: false,
             is_searching_remote: false,
+            search_local_task: None,
+            search_suggest_task: None,
+            search_remote_task: None,
 
             studio: StudioNavState {
                 active_profile: active_content_profile,
@@ -3171,6 +3181,50 @@ impl AppState {
             Screen::Detail => self.detail_video.clone(),
             Screen::Channel => self.channel_videos.get(self.channel_cursor).cloned(),
             Screen::Home => self.current_home_video(),
+        }
+    }
+
+    pub fn abort_search_tasks(&mut self) {
+        if let Some(h) = self.search_local_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.search_suggest_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.search_remote_task.take() {
+            h.abort();
+        }
+    }
+
+    /// Record a Search Studio text edit without running synchronous SQLite or network work.
+    /// The main event loop executes local cache search (120ms), autocomplete suggestions (240ms),
+    /// and remote InnerTube search (350ms) only after typing pauses.
+    pub fn schedule_debounced_search(&mut self) {
+        self.abort_search_tasks();
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_continuation = None;
+        self.search_cursor = 0;
+        self.search_last_typed = Some(Instant::now());
+        self.search_pending_local = true;
+
+        if self.search_query.trim().is_empty() {
+            self.search_results.clear();
+            self.search_shorts.clear();
+            self.search_channels.clear();
+            self.search_did_you_mean = None;
+            self.search_estimated_results = None;
+            self.search_latency_ms = None;
+            self.search_last_executed_query.clear();
+            self.search_suggestions.clear();
+            self.search_pending_suggest = false;
+            self.search_pending_remote = false;
+            self.is_searching_remote = false;
+            self.kitty_flush_needed = true;
+        } else {
+            let wants_remote = matches!(self.search_scope, SearchScope::All | SearchScope::LiveYt);
+            self.search_pending_suggest = wants_remote;
+            self.search_pending_remote = wants_remote;
+            self.is_searching_remote = false;
         }
     }
 
@@ -5115,5 +5169,39 @@ mod tests {
         assert!(!music.note_track_eof(0.0));
         assert_eq!(music.consecutive_instant_eofs, 0);
         assert!(music.note_track_eof(0.0));
+    }
+
+    #[test]
+    fn test_schedule_debounced_search_respects_scope_and_empty_query() {
+        let mut st = AppState::new(Config::default());
+        st.search_scope = SearchScope::All;
+        st.search_query = "nightcore".to_string();
+        st.schedule_debounced_search();
+        assert_eq!(st.search_generation, 1);
+        assert!(st.search_last_typed.is_some());
+        assert!(st.search_pending_local);
+        assert!(st.search_pending_suggest);
+        assert!(st.search_pending_remote);
+        assert!(!st.is_searching_remote);
+
+        // Cached/Subscribed scopes must never queue remote suggestions or remote search.
+        st.search_scope = SearchScope::Cached;
+        st.search_query.push('!');
+        st.schedule_debounced_search();
+        assert_eq!(st.search_generation, 2);
+        assert!(st.search_pending_local);
+        assert!(!st.search_pending_suggest);
+        assert!(!st.search_pending_remote);
+
+        // Clearing the query clears remote/suggestions and only refreshes local cache after pause.
+        st.search_scope = SearchScope::All;
+        st.search_query.clear();
+        st.search_suggestions = vec!["old".to_string()];
+        st.schedule_debounced_search();
+        assert_eq!(st.search_generation, 3);
+        assert!(st.search_pending_local);
+        assert!(!st.search_pending_suggest);
+        assert!(!st.search_pending_remote);
+        assert!(st.search_suggestions.is_empty());
     }
 }

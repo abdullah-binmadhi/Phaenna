@@ -288,10 +288,13 @@ pub enum PlayerCommand {
     SetLoop(bool),
     JumpToLiveEdge,
     SetNetworkMode(NetworkMode),
+    SetYtdlFormat(String),
+    SetReplayGain(bool),
     SwitchAudioTrack {
         url: String,
         title: String,
         video_id: String,
+        ytdl_format: Option<String>,
     },
     PushOverlayComments {
         payload_json: String,
@@ -757,13 +760,34 @@ impl PlayerCommand {
             Self::ReloadSubtitles => {
                 vec![json!({"command": ["rescan-external-files"]}).to_string()]
             }
-            Self::SwitchAudioTrack { url, title, .. } => {
-                vec![
-                    json!({"command": ["set_property", "start", "none"]}).to_string(),
+            Self::SetYtdlFormat(fmt) => {
+                vec![json!({"command": ["set_property", "ytdl-format", fmt]}).to_string()]
+            }
+            Self::SetReplayGain(enabled) => {
+                let mode = if *enabled { "track" } else { "no" };
+                vec![json!({"command": ["set_property", "replaygain", mode]}).to_string()]
+            }
+            Self::SwitchAudioTrack {
+                url,
+                title,
+                ytdl_format,
+                ..
+            } => {
+                let mut cmds = Vec::with_capacity(5);
+                if let Some(fmt) = ytdl_format {
+                    if !fmt.trim().is_empty() {
+                        cmds.push(
+                            json!({"command": ["set_property", "ytdl-format", fmt]}).to_string(),
+                        );
+                    }
+                }
+                cmds.push(json!({"command": ["set_property", "start", "none"]}).to_string());
+                cmds.push(
                     json!({"command": ["set_property", "force-media-title", title]}).to_string(),
-                    json!({"command": ["loadfile", url, "replace"]}).to_string(),
-                    json!({"command": ["set_property", "pause", false]}).to_string(),
-                ]
+                );
+                cmds.push(json!({"command": ["loadfile", url, "replace"]}).to_string());
+                cmds.push(json!({"command": ["set_property", "pause", false]}).to_string());
+                cmds
             }
             Self::PushOverlayComments { payload_json } => {
                 vec![json!({"command": ["script-message", "phaenna-overlay-comments-data", payload_json]}).to_string()]
@@ -1893,11 +1917,22 @@ mod tests {
             url: "https://www.youtube.com/watch?v=Pgum6OT_VH8".to_string(),
             title: "Starlight".to_string(),
             video_id: "Pgum6OT_VH8".to_string(),
+            ytdl_format: Some("bestaudio[audio_channels<=?2][acodec^=opus]/bestaudio".to_string()),
         }
         .to_mpv_json_commands();
+        assert!(sw_audio[0].contains("\"ytdl-format\""));
         assert!(sw_audio.iter().any(|c| c.contains("\"start\",\"none\"")));
         assert!(sw_audio.iter().any(|c| c.contains("\"pause\",false")));
         assert!(sw_audio.iter().any(|c| c.contains("\"loadfile\",")));
+
+        let ytdl_cmd = PlayerCommand::SetYtdlFormat("bestaudio[acodec^=mp4a]".to_string())
+            .to_mpv_json_commands();
+        assert_eq!(ytdl_cmd.len(), 1);
+        assert!(ytdl_cmd[0].contains("\"set_property\",\"ytdl-format\",\"bestaudio[acodec^=mp4a]\""));
+        let rg_off = PlayerCommand::SetReplayGain(false).to_mpv_json_commands();
+        assert!(rg_off[0].contains("\"set_property\",\"replaygain\",\"no\""));
+        let rg_on = PlayerCommand::SetReplayGain(true).to_mpv_json_commands();
+        assert!(rg_on[0].contains("\"set_property\",\"replaygain\",\"track\""));
 
         let thermal_cmds = PlayerCommand::SetThermalHint {
             on_battery: false,

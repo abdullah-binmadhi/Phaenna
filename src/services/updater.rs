@@ -87,6 +87,8 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[FIXED] Stereo Opus-First Audio Quality & Live Music Settings: Fixed audio quality drops on songs and videos that serve 5.1 surround (ec-3/ac-3) tracks by prioritizing crisp 2-channel stereo Opus across Video, Radio, and direct stream ladders (and stereo AAC for AAC High), plus live IPC syncing so changing Music Audio Quality or Normalization takes effect seamlessly on the next gapless track. Shoutout to @its-Du!",
+    "[IMPROVED] Instant, Debounced Search Studio Typing: Typing or pasting in Search Studio no longer blocks on every keystroke — local cache queries now run asynchronously after a 120ms pause, autocomplete suggestions after 240ms, and remote YouTube search after 350ms, with automatic task cancellation and native bracketed paste support. Shoutout to @Liferenko (PR #7)!",
     "[NEW] Upgraded Live Info HUD & Dynamic Resource Charts: Press [i] in mpv to see your active Mode, Content Profile, GPU Shaders, Picture EQ, and Audio preset side by side with 6 live bar charts for CPU/Decode, GPU Shaders, Picture EQ, Thermal (with real hardware temperature & wattage), Memory, and Overall Load — using clear, plain-English labels (Light, Normal, Smooth, Cool). How to use: Press [i] during any video to peek at the HUD, or [I] to pin live 2Hz updates on screen.",
     "[NEW] 13 Picture Equalizer Presets & Sleek Compact Menus: Expanded Picture Equalizer to 13 calibrated presets — adding Natural Enhance, HDR Pop, Anime Vivid, Studio Crisp, Warm 35mm Film, and Shadow Boost — and redesigned both Picture Presets and Content Profiles into clean, compact dropdown menus that remember your selection across restarts. How to use: Open Studio [m], press [g] in [3] Picture & Color for Picture Presets, or click the Profile button in [2] Quality & GPU.",
     "[IMPROVED] Cooler, Stutter-Free 4K & 60fps Playback: Eliminated mid-playback micro-stutters caused by background shader recompilation and optimized the GPU & decode pipeline for lower temperatures with zero visual loss — including smart 4K downscale chroma gating, lighter 5-tap sharpening, unified Picture EQ sharpness, and faster software decoding on laptops and Apple Silicon Linux.",
@@ -98,6 +100,16 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
 /// Permanent Community Shoutouts & Contributors credited in the Update Modal's Shoutouts tab.
 /// Names here are permanent and never removed across future releases.
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str, &str)] = &[
+    (
+        "@Liferenko",
+        "v2.3",
+        "Identified and proposed debouncing Search Studio query updates (PR #7), inspiring Phaenna's non-blocking async local cache search, debounced suggestions/remote search, and bracketed paste support!",
+    ),
+    (
+        "@its-Du",
+        "v2.3",
+        "Reported the audio quality drop on certain songs/videos compared to YouTube Music, uncovering the 5.1 surround vs stereo Opus selection issue and inspiring stereo Opus-first audio & live Music quality sync!",
+    ),
     (
         "Charming_Cap_5812",
         "v2.1",
