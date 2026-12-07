@@ -889,6 +889,7 @@ fn render_browser_popup_tab(frame: &mut Frame, area: Rect, state: &mut AppState)
                             e.engine,
                             BrowserSignInEngine::ChromiumCdp
                                 | BrowserSignInEngine::GeckoProfile
+                                | BrowserSignInEngine::NativeWebKit
                                 | BrowserSignInEngine::TerminalBrowserCdp
                         ) && e.detected_path.is_some()
                     })

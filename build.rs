@@ -29,6 +29,65 @@ fn main() {
     println!("cargo:rustc-env=PHAENNA_GIT_SHA={}", git_sha.trim());
     println!("cargo:rustc-env=PHAENNA_COMMIT_TS={}", commit_ts);
     println!("cargo:rustc-env=PHAENNA_RECENT_COMMITS={}", recent_commits);
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        compile_macos_webview_auth();
+    }
+}
+
+/// Compile the native macOS `WKWebView` sign-in popup helper (`Cocoa` + `WebKit`) into a static
+/// archive so macOS users (including Safari-only Macs) get an isolated one-step Google Sign-In
+/// popup with zero runtime dependencies and zero impact on Linux/Windows builds.
+fn compile_macos_webview_auth() {
+    let src = Path::new("src/services/macos_webview_auth.m");
+    println!("cargo:rerun-if-changed={}", src.display());
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let obj = out_dir.join("macos_webview_auth.o");
+    let lib = out_dir.join("libphaenna_macos_webview.a");
+
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "x86_64",
+        _ => "arm64",
+    };
+
+    let cc_status = Command::new("clang")
+        .args([
+            "-c",
+            "-fobjc-arc",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-arch",
+            arch,
+            "-mmacosx-version-min=11.0",
+        ])
+        .arg(src)
+        .arg("-o")
+        .arg(&obj)
+        .status()
+        .expect("Failed to invoke clang to compile macos_webview_auth.m");
+    assert!(
+        cc_status.success(),
+        "clang failed compiling src/services/macos_webview_auth.m (exit {cc_status})"
+    );
+
+    let ar_status = Command::new("ar")
+        .arg("rcs")
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .expect("Failed to invoke ar for libphaenna_macos_webview.a");
+    assert!(
+        ar_status.success(),
+        "ar failed archiving libphaenna_macos_webview.a (exit {ar_status})"
+    );
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=phaenna_macos_webview");
+    println!("cargo:rustc-link-lib=framework=Cocoa");
+    println!("cargo:rustc-link-lib=framework=WebKit");
 }
 
 /// Watch `.git/HEAD`, active branch ref, and `packed-refs` so commits rebake metadata.

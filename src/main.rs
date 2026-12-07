@@ -186,6 +186,14 @@ struct Cli {
     /// Disable launching the LAN Mobile Companion Remote server
     #[arg(long)]
     no_remote: bool,
+
+    /// Internal hidden flag: launch native macOS WKWebView Google Sign-In popup and exit
+    #[arg(long, hide = true, value_name = "PATH")]
+    internal_webview_login: Option<PathBuf>,
+
+    /// Internal hidden flag: custom title for the native macOS WKWebView sign-in window
+    #[arg(long, hide = true, default_value = "Phaenna — Sign in with Google")]
+    internal_webview_title: String,
 }
 
 #[derive(Subcommand)]
@@ -206,9 +214,22 @@ pub(crate) fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(ref output_path) = cli.internal_webview_login {
+        let code = crate::services::auth::run_internal_macos_webview_login(
+            output_path,
+            &cli.internal_webview_title,
+        );
+        std::process::exit(code);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let mut cfg = Config::load().unwrap_or_default();
 
     if let Some(ref cpath) = cli.cookies {

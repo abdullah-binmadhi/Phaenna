@@ -526,9 +526,13 @@ pub enum BrowserSignInEngine {
     ChromiumCdp,
     /// Firefox/Gecko-based browser supporting isolated `--no-remote --profile` auto-capture.
     GeckoProfile,
+    /// Native macOS `WKWebView` (Apple WebKit — same engine as Safari) isolated sign-in popup
+    /// with automatic `WKHTTPCookieStore` capture (no Full Disk Access, no manual cookies).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NativeWebKit,
     /// Kitty `terminal-browser` split-pane CDP auto-capture.
     TerminalBrowserCdp,
-    /// Browser without isolated popup capture (Safari, Orion, Ladybird, etc.) — opens YouTube
+    /// Browser without isolated popup capture (Ladybird, GNOME Web, Tor, etc.) — opens YouTube
     /// Sign-In in that browser and guides the user into Tab `[3] Cookie Import`.
     ExternalBrowserHelper,
     /// User-supplied binary name or executable path (for any new Chromium-based browser).
@@ -541,6 +545,7 @@ impl BrowserSignInEngine {
             Self::AutoDetect => "AUTO POPUP",
             Self::ChromiumCdp => "AUTO CDP",
             Self::GeckoProfile => "AUTO POPUP",
+            Self::NativeWebKit => "AUTO POPUP",
             Self::TerminalBrowserCdp => "KITTY CDP",
             Self::ExternalBrowserHelper => "COOKIE FLOW",
             Self::CustomBinary => "CUSTOM CDP",
@@ -871,19 +876,23 @@ async fn cdp_fetch_cookies_and_optionally_close(
     is_dedicated_instance: bool,
 ) -> Option<(HashMap<String, String>, String, Vec<String>)> {
     let version_url = format!("http://127.0.0.1:{cdp_port}/json/version");
-    let ver_val: serde_json::Value = client
+    let browser_ws_url: Option<String> = match client
         .get(&version_url)
         .timeout(Duration::from_secs(2))
         .send()
         .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    let ws_url = ver_val.get("webSocketDebuggerUrl")?.as_str()?;
+    {
+        Ok(resp) => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("webSocketDebuggerUrl").and_then(|u| u.as_str()).map(ToOwned::to_owned)),
+        Err(_) => None,
+    };
 
     let mut target_urls: Vec<String> = Vec::new();
     let mut auth_target_ids: Vec<String> = Vec::new();
+    let mut fallback_page_ws_url: Option<String> = None;
     if let Ok(resp) = client
         .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
         .timeout(Duration::from_secs(2))
@@ -895,9 +904,22 @@ async fn cdp_fetch_cookies_and_optionally_close(
                 if t.get("type").and_then(|v| v.as_str()) == Some("page") {
                     if let Some(u) = t.get("url").and_then(|v| v.as_str()) {
                         target_urls.push(u.to_string());
-                        if u.contains("youtube.com") || u.contains("accounts.google.com") {
+                        let is_auth_page =
+                            u.contains("youtube.com") || u.contains("accounts.google.com");
+                        if is_auth_page {
                             if let Some(tid) = t.get("id").and_then(|v| v.as_str()) {
                                 auth_target_ids.push(tid.to_string());
+                            }
+                            if let Some(pws) =
+                                t.get("webSocketDebuggerUrl").and_then(|v| v.as_str())
+                            {
+                                fallback_page_ws_url = Some(pws.to_string());
+                            }
+                        } else if fallback_page_ws_url.is_none() {
+                            if let Some(pws) =
+                                t.get("webSocketDebuggerUrl").and_then(|v| v.as_str())
+                            {
+                                fallback_page_ws_url = Some(pws.to_string());
                             }
                         }
                     }
@@ -906,9 +928,21 @@ async fn cdp_fetch_cookies_and_optionally_close(
         }
     }
 
-    let (ws, _) = tokio_tungstenite::connect_async(ws_url).await.ok()?;
+    let (ws_url, use_page_network_api) = if let Some(bws) = browser_ws_url {
+        (bws, false)
+    } else if let Some(pws) = fallback_page_ws_url {
+        (pws, true)
+    } else {
+        return None;
+    };
+
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.ok()?;
     let (mut ws_tx, mut ws_rx) = ws.split();
-    let req_json = r#"{"id":1,"method":"Storage.getCookies","params":{}}"#;
+    let req_json = if use_page_network_api {
+        r#"{"id":1,"method":"Network.getAllCookies","params":{}}"#
+    } else {
+        r#"{"id":1,"method":"Storage.getCookies","params":{}}"#
+    };
     ws_tx.send(Message::Text(req_json.into())).await.ok()?;
 
     let cookies_arr = loop {
@@ -1178,10 +1212,16 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         id: "safari",
         name: "Safari",
         family: "WebKit",
+        #[cfg(target_os = "macos")]
+        engine: BrowserSignInEngine::NativeWebKit,
+        #[cfg(not(target_os = "macos"))]
         engine: BrowserSignInEngine::ExternalBrowserHelper,
         ytdlp_hint: Some("safari"),
         bins: &[],
-        mac_paths: &["/Applications/Safari.app/Contents/MacOS/Safari"],
+        mac_paths: &[
+            "/Applications/Safari.app/Contents/MacOS/Safari",
+            "/System/Applications/Safari.app/Contents/MacOS/Safari",
+        ],
         win_paths: &[],
     },
     BrowserSpec {
@@ -1238,6 +1278,9 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         id: "orion",
         name: "Orion",
         family: "WebKit",
+        #[cfg(target_os = "macos")]
+        engine: BrowserSignInEngine::NativeWebKit,
+        #[cfg(not(target_os = "macos"))]
         engine: BrowserSignInEngine::ExternalBrowserHelper,
         ytdlp_hint: Some("safari"),
         bins: &[],
@@ -1268,7 +1311,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         id: "qutebrowser",
         name: "Qutebrowser",
         family: "QtWebEngine",
-        engine: BrowserSignInEngine::ExternalBrowserHelper,
+        engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: None,
         bins: &["qutebrowser"],
         mac_paths: &["/Applications/qutebrowser.app/Contents/MacOS/qutebrowser"],
@@ -1356,6 +1399,7 @@ pub fn build_browser_catalog() -> Vec<BrowserCatalogEntry> {
                 spec.engine,
                 BrowserSignInEngine::ChromiumCdp
                     | BrowserSignInEngine::GeckoProfile
+                    | BrowserSignInEngine::NativeWebKit
                     | BrowserSignInEngine::TerminalBrowserCdp
             ) {
                 installed_cdp.push(entry);
@@ -1410,6 +1454,17 @@ pub fn detect_popup_browser() -> Option<(&'static str, PathBuf)> {
     if let Some((path, label)) = find_gecko_popup_browser() {
         return Some((label, path));
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            return Some(("Safari WebKit", exe));
+        }
+        return Some((
+            "Safari WebKit",
+            PathBuf::from("/Applications/Safari.app/Contents/MacOS/Safari"),
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
@@ -1486,6 +1541,18 @@ pub fn build_chromium_popup_args(port: u16, profile_dir: &Path, url: &str) -> Ve
     ]
 }
 
+/// Build isolated Qutebrowser (QtWebEngine/Chromium) CDP popup launch arguments.
+pub fn build_qutebrowser_popup_args(port: u16, profile_dir: &Path, url: &str) -> Vec<String> {
+    vec![
+        "--basedir".to_string(),
+        profile_dir.to_string_lossy().into_owned(),
+        "--qt-arg".to_string(),
+        "remote-debugging-port".to_string(),
+        port.to_string(),
+        url.to_string(),
+    ]
+}
+
 fn session_ready_from_cdp(
     jar: &HashMap<String, String>,
     urls: &[String],
@@ -1515,7 +1582,11 @@ async fn run_chromium_popup_signin(
     std::fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("Failed creating temporary browser profile: {e}"))?;
 
-    let args = build_chromium_popup_args(port, &profile_dir, GOOGLE_YOUTUBE_SERVICE_LOGIN_URL);
+    let args = if browser_label.eq_ignore_ascii_case("Qutebrowser") {
+        build_qutebrowser_popup_args(port, &profile_dir, GOOGLE_YOUTUBE_SERVICE_LOGIN_URL)
+    } else {
+        build_chromium_popup_args(port, &profile_dir, GOOGLE_YOUTUBE_SERVICE_LOGIN_URL)
+    };
     let child = Command::new(browser_path)
         .args(&args)
         .stdin(Stdio::null())
@@ -1862,6 +1933,146 @@ async fn run_gecko_popup_signin(
     }
 }
 
+/// Entrypoint invoked by the hidden `--internal-webview-login` child process on macOS.
+/// Runs Apple's native `WKWebView` sign-in popup on the child process's main thread and writes
+/// captured YouTube/Google cookies as JSON to `output_path` (`0600`).
+pub fn run_internal_macos_webview_login(output_path: &Path, window_title: &str) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        extern "C" {
+            fn phaenna_macos_webview_login(
+                login_url: *const std::ffi::c_char,
+                output_json_path: *const std::ffi::c_char,
+                window_title: *const std::ffi::c_char,
+            ) -> std::ffi::c_int;
+        }
+        let Ok(url_c) = CString::new(GOOGLE_YOUTUBE_SERVICE_LOGIN_URL) else {
+            return 3;
+        };
+        let Ok(out_c) = CString::new(output_path.to_string_lossy().as_ref()) else {
+            return 3;
+        };
+        let title_c = CString::new(window_title).ok();
+        unsafe {
+            phaenna_macos_webview_login(
+                url_c.as_ptr(),
+                out_c.as_ptr(),
+                title_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            ) as i32
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (output_path, window_title);
+        3
+    }
+}
+
+/// Parse the JSON cookie array emitted by the native macOS `WKWebView` sign-in popup.
+pub fn parse_webkit_cookie_json(
+    raw_json: &str,
+    default_expiry: i64,
+) -> std::result::Result<(HashMap<String, String>, String), String> {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Failed parsing captured WebKit cookies: {e}"))?;
+    let (jar, netscape) = parse_cdp_cookies(&arr, default_expiry);
+    if !has_google_auth_cookies(&jar) || !jar.contains_key("LOGIN_INFO") {
+        return Err("Captured WebKit session is missing YouTube authentication cookies.".to_string());
+    }
+    Ok((jar, netscape))
+}
+
+async fn run_macos_webkit_popup_signin(
+    client: &reqwest::Client,
+    browser_label: &str,
+    mut cancel_rx: watch::Receiver<bool>,
+    on_ready: impl FnOnce(String),
+) -> std::result::Result<GoogleAccountSession, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed locating Phaenna binary for WebKit sign-in: {e}"))?;
+    let nonce: u32 = rand::random();
+    let profile_dir = std::env::temp_dir().join(format!(
+        "phaenna-webkit-auth-{}-{nonce:x}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&profile_dir);
+    std::fs::create_dir_all(&profile_dir)
+        .map_err(|e| format!("Failed creating temporary WebKit auth directory: {e}"))?;
+    let output_path = profile_dir.join("cookies.json");
+    let title = format!("Phaenna — Sign in with Google ({browser_label} WebKit)");
+
+    let child = Command::new(&exe)
+        .args([
+            "--internal-webview-login",
+            &output_path.to_string_lossy(),
+            "--internal-webview-title",
+            &title,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed launching {browser_label} WebKit sign-in popup: {e}"))?;
+
+    let mut guard = PopupBrowserGuard {
+        child: Some(child),
+        profile_dir,
+    };
+
+    on_ready(format!("{browser_label} WebKit popup"));
+
+    let deadline = tokio::time::sleep(Duration::from_secs(300));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                guard.shutdown();
+                return Err("Browser sign-in timed out after 5 minutes".to_string());
+            }
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    guard.shutdown();
+                    return Err("Sign-in cancelled".to_string());
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+
+        if *cancel_rx.borrow() {
+            guard.shutdown();
+            return Err("Sign-in cancelled".to_string());
+        }
+
+        if let Some(ref mut ch) = guard.child {
+            if let Ok(Some(status)) = ch.try_wait() {
+                let code = status.code().unwrap_or(1);
+                let result = if code == 0 {
+                    std::fs::read_to_string(&output_path)
+                        .map_err(|e| format!("Could not read captured WebKit cookies: {e}"))
+                        .and_then(|raw| parse_webkit_cookie_json(&raw, now_unix_secs() + 86_400 * 30))
+                } else if code == 2 {
+                    Err("Browser sign-in window was closed before completing login.".to_string())
+                } else if code == 3 {
+                    Err("Browser sign-in timed out after 5 minutes".to_string())
+                } else {
+                    Err(format!(
+                        "{browser_label} WebKit sign-in exited unexpectedly (code {code})."
+                    ))
+                };
+                guard.shutdown();
+
+                let (jar, netscape) = result?;
+                let mut session =
+                    build_first_party_session("google-account@youtube", jar, Some(netscape));
+                hydrate_innertube_identity(client, &mut session).await;
+                return Ok(session);
+            }
+        }
+    }
+}
+
 /// Launch an isolated Browser Popup using a user-selected browser catalog entry (or custom binary).
 pub async fn run_browser_popup_google_signin_for(
     client: reqwest::Client,
@@ -1891,6 +2102,9 @@ pub async fn run_browser_popup_google_signin_for(
                 ));
             };
             run_gecko_popup_signin(&client, &path, selected.name, cancel_rx, on_ready).await
+        }
+        BrowserSignInEngine::NativeWebKit => {
+            run_macos_webkit_popup_signin(&client, selected.name, cancel_rx, on_ready).await
         }
         BrowserSignInEngine::TerminalBrowserCdp => {
             if find_binary("terminal-browser").is_none() {
@@ -1997,6 +2211,12 @@ pub async fn run_browser_popup_google_signin(
         return run_gecko_popup_signin(&client, &path, label, cancel_rx, on_ready).await;
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        return run_macos_webkit_popup_signin(&client, "Safari", cancel_rx, on_ready).await;
+    }
+
+    #[cfg(not(target_os = "macos"))]
     if find_binary("terminal-browser").is_some() {
         return run_terminal_browser_popup_signin(&client, cancel_rx, on_ready).await;
     }
@@ -3025,6 +3245,36 @@ mod tests {
         assert_eq!(name.as_deref(), Some("Abdullah"));
         assert_eq!(handle.as_deref(), Some("@abdullah_yt"));
         assert_eq!(email.as_deref(), Some("abdullah@gmail.com"));
+    }
+
+    #[test]
+    fn test_webkit_cookie_json_and_qutebrowser_popup_args() {
+        let valid = r#"[
+            {"name":"LOGIN_INFO","value":"login_ok","domain":".youtube.com","path":"/","secure":true,"expires":1900000000},
+            {"name":"SAPISID","value":"sapi_webkit","domain":".youtube.com","path":"/","secure":true,"expires":0},
+            {"name":"__Secure-3PSID","value":"psid_webkit","domain":".google.com","path":"/","secure":true,"expires":1850000000}
+        ]"#;
+        let (jar, netscape) = parse_webkit_cookie_json(valid, 1_950_000_000).unwrap();
+        assert_eq!(jar.get("LOGIN_INFO").map(String::as_str), Some("login_ok"));
+        assert_eq!(jar.get("SAPISID").map(String::as_str), Some("sapi_webkit"));
+        assert!(netscape.contains("SAPISID\tsapi_webkit"));
+        assert!(netscape.contains("__Secure-3PSID\tpsid_webkit"));
+
+        // Missing LOGIN_INFO must be rejected cleanly.
+        let incomplete = r#"[{"name":"SAPISID","value":"only_sapi","domain":".youtube.com","path":"/","secure":true,"expires":0}]"#;
+        assert!(parse_webkit_cookie_json(incomplete, 1_950_000_000).is_err());
+
+        let qargs = build_qutebrowser_popup_args(
+            49155,
+            Path::new("/tmp/phaenna-qb"),
+            GOOGLE_YOUTUBE_SERVICE_LOGIN_URL,
+        );
+        assert_eq!(qargs[0], "--basedir");
+        assert_eq!(qargs[1], "/tmp/phaenna-qb");
+        assert_eq!(qargs[2], "--qt-arg");
+        assert_eq!(qargs[3], "remote-debugging-port");
+        assert_eq!(qargs[4], "49155");
+        assert_eq!(qargs[5], GOOGLE_YOUTUBE_SERVICE_LOGIN_URL);
     }
 
     #[test]
