@@ -8,7 +8,7 @@
 //! - Dedicated YouTube Music Audio & UI Settings Modal (`ActiveOverlay::MusicSettings`)
 
 use crate::api::ytmusic::{YtmItemKind, YtmPage, YtmSearchFilter, YtmShelfItem, YtmTrack};
-use crate::config::{AudioEqPreset, MusicSettingsConfig, EQ_BAND_LABELS};
+use crate::config::{AudioEqPreset, MusicGridSize, MusicSettingsConfig, EQ_BAND_LABELS};
 use crate::db::cache::format_duration_secs;
 use crate::state::{
     AppState, MusicEqHit, MusicHit, MusicSettingsHit, ThumbPriority, YtmAlbumPopupHit,
@@ -112,11 +112,14 @@ pub fn music_layout_dims(total_w: u16, drawer_open: bool) -> MusicLayoutDims {
     }
 }
 
-/// Compute number of cover-grid columns fitting cleanly inside the Spotify main stage.
-pub fn spotify_grid_cols(stage_width: u16) -> usize {
-    let card_w_target: u16 = 22;
+/// Compute number of cover-grid columns fitting cleanly inside the Spotify main stage
+/// for the active `MusicGridSize` density preset without ever overflowing `stage_width`.
+pub fn spotify_grid_cols(stage_width: u16, grid_size: MusicGridSize) -> usize {
     let card_gap: u16 = 1;
-    ((stage_width.saturating_sub(2)) / (card_w_target + card_gap)).clamp(2, 5) as usize
+    let raw = stage_width.saturating_add(card_gap) / (grid_size.target_card_w() + card_gap);
+    let hard_max = stage_width.saturating_add(card_gap) / (grid_size.min_card_w() + card_gap);
+    raw.min(hard_max.max(1))
+        .clamp(1, grid_size.max_cols()) as usize
 }
 
 /// Word-wrap `text` into at most `max_lines` lines of `width` chars without mid-word cuts or concatenation.
@@ -246,7 +249,7 @@ pub fn render_music_workspace(
         return;
     }
 
-    let bar_h: u16 = 5;
+    let bar_h: u16 = 4;
     let root_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(8), Constraint::Length(bar_h)])
@@ -572,7 +575,13 @@ fn render_main_stage(
         .constraints([Constraint::Length(hdr_h), Constraint::Min(4)])
         .split(inner);
 
-    render_stage_header(frame, chunks[0], state, show_search);
+    let page_opt = state.music.current_page().cloned();
+    let is_flat_track_table = page_opt
+        .as_ref()
+        .is_some_and(|p| p.shelves.is_empty() && !p.tracks.is_empty());
+    let show_grid_toggle = !is_flat_track_table && state.music.section != YtmSection::Liked;
+
+    render_stage_header(frame, chunks[0], state, show_search, show_grid_toggle);
 
     let stage = chunks[1];
     if let Some(ref err) = state.music.error {
@@ -585,7 +594,6 @@ fn render_main_stage(
         return;
     }
 
-    let page_opt = state.music.current_page().cloned();
     let Some(page) = page_opt else {
         let msg = if state.music.loading {
             "Loading YouTube Music catalog…"
@@ -639,7 +647,13 @@ pub(crate) fn fit_joined_parts(parts: &[&str], sep: &str, max_w: usize) -> Strin
     }
 }
 
-fn render_stage_header(frame: &mut Frame, area: Rect, state: &mut AppState, show_search: bool) {
+fn render_stage_header(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    show_search: bool,
+    show_grid_toggle: bool,
+) {
     let theme = state.base_theme().clone();
     let top_row = Rect::new(area.x, area.y, area.width, 1);
 
@@ -685,24 +699,35 @@ fn render_stage_header(frame: &mut Frame, area: Rect, state: &mut AppState, show
             " Loading… ",
             Style::default().fg(theme.accent),
         ));
-    } else {
-        let avail_w = (top_row.x + top_row.width).saturating_sub(x + 3) as usize;
-        let hint = fit_joined_parts(
-            &[
-                "[Click] Preview",
-                "[2x Click] Play/Open",
-                "[K] Send Karaoke",
-                "[e] EQ",
-                "[s] Settings",
-                "[d] Drawer",
-            ],
-            " · ",
-            avail_w,
-        );
-        if !hint.is_empty() {
+    } else if show_grid_toggle {
+        let grid_size = state.config.music.grid_size;
+        let cols = spotify_grid_cols(area.width, grid_size);
+        let avail = (top_row.x + top_row.width).saturating_sub(x + 1);
+        let full_lbl = format!("[ ▣ Grid: {} ({}) ]", grid_size.label(), cols);
+        let med_lbl = format!("[ ▣ {} ({}) ]", grid_size.label(), cols);
+        let short_lbl = format!("[▣ {}]", cols);
+        let btn_lbl = if avail >= full_lbl.chars().count() as u16 {
+            Some(full_lbl)
+        } else if avail >= med_lbl.chars().count() as u16 {
+            Some(med_lbl)
+        } else if avail >= short_lbl.chars().count() as u16 {
+            Some(short_lbl)
+        } else {
+            None
+        };
+        if let Some(lbl) = btn_lbl {
+            let bw = lbl.chars().count() as u16;
+            spans.push(Span::raw(" "));
+            x += 1;
+            state
+                .music
+                .hitboxes
+                .push((Rect::new(x, top_row.y, bw, 1), MusicHit::CycleGridSize));
             spans.push(Span::styled(
-                format!(" · {hint}"),
-                Style::default().fg(theme.text_dim),
+                lbl,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             ));
         }
     }
@@ -783,19 +808,26 @@ fn render_cover_shelves_grid(
 ) {
     let theme = *state.base_theme();
     let spotify_green = Color::Rgb(30, 215, 96);
-    let cols = spotify_grid_cols(area.width);
+    let grid_size = state.config.music.grid_size;
+    let cols = spotify_grid_cols(area.width, grid_size);
     let card_gap: u16 = 1;
     let total_gaps = card_gap * (cols.saturating_sub(1) as u16);
-    let card_w = (area.width.saturating_sub(total_gaps) / (cols as u16)).clamp(18, 34);
+    let raw_card_w = area.width.saturating_sub(total_gaps) / (cols.max(1) as u16);
+    let card_w = raw_card_w.min(grid_size.max_card_w()).max(10);
     let row_used = card_w * (cols as u16) + total_gaps;
     let left_pad = area.width.saturating_sub(row_used) / 2;
 
     // Proportional 1:1 card frame filling the stage cleanly: 2 border rows + art + 2 title + 1 subtitle
     let inner_w = card_w.saturating_sub(2);
+    let min_cov_h: u16 = match grid_size {
+        MusicGridSize::Compact => 4,
+        MusicGridSize::Medium => 5,
+        MusicGridSize::Large => 6,
+    };
     let max_cov_h = (area.height.saturating_sub(2) / 2)
         .saturating_sub(5)
-        .clamp(5, 12);
-    let cover_h: u16 = (inner_w / 2).clamp(5, max_cov_h);
+        .clamp(min_cov_h, 12);
+    let cover_h: u16 = (inner_w / 2).clamp(min_cov_h, max_cov_h);
     let card_h: u16 = cover_h + 5;
 
     struct ShelfRowBlock {
@@ -1734,24 +1766,18 @@ fn render_bottom_player_bar(
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(29),
-            Constraint::Length(2),
-            Constraint::Percentage(38),
-            Constraint::Length(2),
-            Constraint::Percentage(31),
+            Constraint::Percentage(26),
+            Constraint::Length(1),
+            Constraint::Percentage(42),
+            Constraint::Length(1),
+            Constraint::Percentage(32),
         ])
         .split(inner);
 
-    // 1. Left section: Enlarged 1:1 cover + Title + Artist + Album + Live Status
+    // 1. Left section: 1:1 mini cover + Track Title/Heart + Artist/Album (2 crisp rows, zero clutter)
     let cur = state.music.current_track().cloned();
     let left_area = cols[0];
-    let cover_w: u16 = if left_area.width >= 24 {
-        (inner.height * 2 + 2).clamp(8, 12)
-    } else if left_area.width >= 18 {
-        8
-    } else {
-        0
-    };
+    let cover_w: u16 = if left_area.width >= 18 { 6 } else { 0 };
     let (mini_cover_rect, meta_rect) = if cover_w > 0 {
         let lsplit = Layout::default()
             .direction(Direction::Horizontal)
@@ -1783,9 +1809,14 @@ fn render_bottom_player_bar(
             .push((c_rect, MusicHit::OpenCurrentAlbum));
     } else if let Some(c_rect) = mini_cover_rect {
         frame.render_widget(
-            Paragraph::new(if c_rect.height >= 3 { "\n◈ YTM" } else { "◈" })
+            Paragraph::new("◈")
                 .alignment(Alignment::Center)
-                .style(Style::default().fg(spotify_green).bg(bar_bg)),
+                .style(
+                    Style::default()
+                        .fg(spotify_green)
+                        .bg(bar_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
             c_rect,
         );
     }
@@ -1793,85 +1824,60 @@ fn render_bottom_player_bar(
     if let Some(ref tr) = cur {
         let liked = state.music.liked_ids.contains(&tr.video_id);
         let heart_lbl = if liked { " ♥" } else { " ♡" };
-        let w = meta_rect.width.saturating_sub(4) as usize;
-        let t_str = marquee_window(&tr.title, w.max(6), state.ticker_step);
+        let w = meta_rect.width.saturating_sub(3).max(4) as usize;
+        let t_str = marquee_window(&tr.title, w, state.ticker_step);
         let artist_str = if tr.artist.is_empty() {
             "YouTube Music".to_string()
         } else {
             tr.artist.clone()
         };
-        let album_str = tr
-            .album
-            .as_deref()
-            .map(|a| format!("{a} [Open]"))
-            .unwrap_or_else(|| "Single / Mix".to_string());
+        let sub_str = match tr.album.as_deref().filter(|a| !a.is_empty()) {
+            Some(alb) => format!("{artist_str} · {alb}"),
+            None => artist_str,
+        };
 
-        let heart_x = meta_rect.x + (t_str.chars().count() as u16 + 1).min(meta_rect.width.saturating_sub(2));
-        state
-            .music
-            .hitboxes
-            .push((Rect::new(heart_x, meta_rect.y, 3, 1), MusicHit::ToggleLike));
+        let heart_x = (meta_rect.x + 1 + t_str.chars().count() as u16)
+            .min(meta_rect.x + meta_rect.width.saturating_sub(2));
+        let heart_w = (meta_rect.x + meta_rect.width).saturating_sub(heart_x).min(2);
+        if heart_w > 0 {
+            state.music.hitboxes.push((
+                Rect::new(heart_x, meta_rect.y, heart_w, 1),
+                MusicHit::ToggleLike,
+            ));
+        }
         if (tr.album_browse_id.is_some() || state.music.last_opened_collection.is_some())
             && meta_rect.height >= 2
         {
-            let album_row = if meta_rect.height >= 3 {
-                meta_rect.y + 2
-            } else {
-                meta_rect.y + 1
-            };
             state.music.hitboxes.push((
-                Rect::new(meta_rect.x, album_row, meta_rect.width, 1),
+                Rect::new(meta_rect.x, meta_rect.y + 1, meta_rect.width, 1),
                 MusicHit::OpenCurrentAlbum,
             ));
         }
 
-        let mut meta_lines = vec![
-            Line::from(vec![
-                Span::styled(
-                    format!(" {t_str}"),
-                    Style::default()
-                        .fg(Color::White)
-                        .bg(bar_bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    heart_lbl,
-                    Style::default()
-                        .fg(if liked {
-                            spotify_green
-                        } else {
-                            theme.text_dim
-                        })
-                        .bg(bar_bg),
-                ),
-            ]),
-            Line::from(Span::styled(
-                format!(" {}", truncate_str(&artist_str, w)),
+        let mut meta_lines = vec![Line::from(vec![
+            Span::styled(
+                format!(" {t_str}"),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(bar_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                heart_lbl,
+                Style::default()
+                    .fg(if liked {
+                        spotify_green
+                    } else {
+                        theme.text_dim
+                    })
+                    .bg(bar_bg),
+            ),
+        ])];
+        if meta_rect.height >= 2 {
+            let sub_w = meta_rect.width.saturating_sub(1) as usize;
+            meta_lines.push(Line::from(Span::styled(
+                format!(" {}", truncate_str(&sub_str, sub_w)),
                 Style::default().fg(theme.text_dim).bg(bar_bg),
-            )),
-        ];
-        if meta_rect.height >= 3 {
-            meta_lines.push(Line::from(Span::styled(
-                format!(" {}", truncate_str(&album_str, w)),
-                Style::default().fg(theme.accent).bg(bar_bg),
-            )));
-        }
-        if meta_rect.height >= 4 {
-            let state_tag = if !state.live_playback.paused && state.has_live_ipc() {
-                "▸ PLAYING"
-            } else if state.has_live_ipc() {
-                "|| PAUSED"
-            } else {
-                "◆ READY"
-            };
-            let q_info = format!(
-                " {state_tag} · Track {}/{}",
-                state.music.queue_index + 1,
-                state.music.queue.len().max(1)
-            );
-            meta_lines.push(Line::from(Span::styled(
-                truncate_str(&q_info, w),
-                Style::default().fg(spotify_green).bg(bar_bg),
             )));
         }
         frame.render_widget(
@@ -1879,8 +1885,9 @@ fn render_bottom_player_bar(
             meta_rect,
         );
     } else {
+        let max_txt = meta_rect.width.saturating_sub(1) as usize;
         let mut idle_lines = vec![Line::from(Span::styled(
-            " ◈ Ready to Listen",
+            format!(" {}", truncate_str("Ready to Listen", max_txt)),
             Style::default()
                 .fg(Color::White)
                 .bg(bar_bg)
@@ -1888,86 +1895,172 @@ fn render_bottom_player_bar(
         ))];
         if meta_rect.height >= 2 {
             idle_lines.push(Line::from(Span::styled(
-                " 1x Click: Inspect · 2x Click: Play",
+                format!(" {}", truncate_str("YouTube Music", max_txt)),
                 Style::default().fg(theme.text_dim).bg(bar_bg),
             )));
         }
-        if meta_rect.height >= 3 {
-            idle_lines.push(Line::from(Span::styled(
-                " Videos open in mpv Window",
-                Style::default().fg(theme.accent).bg(bar_bg),
-            )));
-        }
-        frame.render_widget(Paragraph::new(idle_lines), meta_rect);
+        frame.render_widget(
+            Paragraph::new(idle_lines).style(Style::default().bg(bar_bg)),
+            meta_rect,
+        );
     }
 
-    // 2. Center section: Transport row + Seek bar + Live Audio Spec / Hint rows (Zero Dead Space)
+    // 2. Center section: Enlarged Responsive Transport Deck + Full-Width Seek Bar (Zero Dead Space)
     let center = cols[2];
     let c_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(center);
 
-    let play_lbl = if cur.is_some() && !state.live_playback.paused && state.has_live_ipc() {
-        "[ || ]"
+    let is_playing_live = cur.is_some() && !state.live_playback.paused && state.has_live_ipc();
+    let (btns, btn_gap): (Vec<(&str, MusicHit, Color)>, u16) = if center.width >= 48 {
+        let play_lbl = if is_playing_live {
+            "[ || Pause ]"
+        } else {
+            "[ ▶ Play ]"
+        };
+        let shuf_lbl = if state.music.shuffle {
+            "[ Shuf ]"
+        } else {
+            "[ shuf ]"
+        };
+        let rep_lbl = match state.music.repeat {
+            YtmRepeatMode::Off => "[ rep ]",
+            YtmRepeatMode::All => "[ Rep ]",
+            YtmRepeatMode::One => "[ Rep1 ]",
+        };
+        (
+            vec![
+                (
+                    shuf_lbl,
+                    MusicHit::ToggleShuffle,
+                    if state.music.shuffle {
+                        spotify_green
+                    } else {
+                        theme.text_dim
+                    },
+                ),
+                ("[ |< ]", MusicHit::PrevTrack, Color::White),
+                (play_lbl, MusicHit::TogglePlayPause, spotify_green),
+                ("[ >| ]", MusicHit::NextTrack, Color::White),
+                (
+                    rep_lbl,
+                    MusicHit::CycleRepeat,
+                    if state.music.repeat != YtmRepeatMode::Off {
+                        spotify_green
+                    } else {
+                        theme.text_dim
+                    },
+                ),
+            ],
+            2,
+        )
+    } else if center.width >= 32 {
+        let play_lbl = if is_playing_live { "[ || ]" } else { "[ ▶ ]" };
+        let shuf_lbl = if state.music.shuffle { "[Shuf]" } else { "[shuf]" };
+        let rep_lbl = match state.music.repeat {
+            YtmRepeatMode::Off => "[rep]",
+            YtmRepeatMode::All => "[Rep]",
+            YtmRepeatMode::One => "[Rep1]",
+        };
+        (
+            vec![
+                (
+                    shuf_lbl,
+                    MusicHit::ToggleShuffle,
+                    if state.music.shuffle {
+                        spotify_green
+                    } else {
+                        theme.text_dim
+                    },
+                ),
+                ("[|<]", MusicHit::PrevTrack, Color::White),
+                (play_lbl, MusicHit::TogglePlayPause, spotify_green),
+                ("[>|]", MusicHit::NextTrack, Color::White),
+                (
+                    rep_lbl,
+                    MusicHit::CycleRepeat,
+                    if state.music.repeat != YtmRepeatMode::Off {
+                        spotify_green
+                    } else {
+                        theme.text_dim
+                    },
+                ),
+            ],
+            1,
+        )
     } else {
-        "[ ▶ ]"
+        let play_lbl = if is_playing_live { "[||]" } else { "[▶]" };
+        let shuf_lbl = if state.music.shuffle { "Shuf" } else { "shuf" };
+        let rep_lbl = match state.music.repeat {
+            YtmRepeatMode::Off => "rep",
+            YtmRepeatMode::All => "Rep",
+            YtmRepeatMode::One => "Rep1",
+        };
+        (
+            vec![
+                (
+                    shuf_lbl,
+                    MusicHit::ToggleShuffle,
+                    if state.music.shuffle {
+                        spotify_green
+                    } else {
+                        theme.text_dim
+                    },
+                ),
+                ("|<", MusicHit::PrevTrack, Color::White),
+                (play_lbl, MusicHit::TogglePlayPause, spotify_green),
+                (">|", MusicHit::NextTrack, Color::White),
+                (
+                    rep_lbl,
+                    MusicHit::CycleRepeat,
+                    if state.music.repeat != YtmRepeatMode::Off {
+                        spotify_green
+                    } else {
+                        theme.text_dim
+                    },
+                ),
+            ],
+            1,
+        )
     };
-    let btns: Vec<(&str, MusicHit, Color, Color)> = vec![
-        (
-            if state.music.shuffle { " Shuf " } else { " shuf " },
-            MusicHit::ToggleShuffle,
-            if state.music.shuffle { spotify_green } else { theme.text_dim },
-            bar_bg,
-        ),
-        (" |< ", MusicHit::PrevTrack, Color::White, bar_bg),
-        (play_lbl, MusicHit::TogglePlayPause, spotify_green, bar_bg),
-        (" >| ", MusicHit::NextTrack, Color::White, bar_bg),
-        (
-            match state.music.repeat {
-                YtmRepeatMode::Off => " rep ",
-                YtmRepeatMode::All => " Rep ",
-                YtmRepeatMode::One => " Rep1 ",
-            },
-            MusicHit::CycleRepeat,
-            if state.music.repeat != YtmRepeatMode::Off {
-                spotify_green
-            } else {
-                theme.text_dim
-            },
-            bar_bg,
-        ),
-    ];
-    let total_btn_w: u16 = btns.iter().map(|b| b.0.chars().count() as u16 + 1).sum();
+
+    let total_btn_w: u16 = btns
+        .iter()
+        .map(|b| b.0.chars().count() as u16)
+        .sum::<u16>()
+        + btn_gap * (btns.len().saturating_sub(1) as u16);
     let mut bx = c_rows[0].x + c_rows[0].width.saturating_sub(total_btn_w) / 2;
+    let c_right_bound = c_rows[0].x + c_rows[0].width;
     let mut bspans = Vec::new();
     if bx > c_rows[0].x {
         bspans.push(Span::raw(" ".repeat((bx - c_rows[0].x) as usize)));
     }
-    for (lbl, hit, fg, bg) in btns {
+    for (idx, (lbl, hit, fg)) in btns.iter().enumerate() {
         let w = lbl.chars().count() as u16;
+        if bx + w > c_right_bound {
+            break;
+        }
         state
             .music
             .hitboxes
-            .push((Rect::new(bx, c_rows[0].y, w, 1), hit));
+            .push((Rect::new(bx, c_rows[0].y, w, 1), *hit));
         bspans.push(Span::styled(
-            lbl,
+            *lbl,
             Style::default()
-                .fg(fg)
-                .bg(bg)
+                .fg(*fg)
+                .bg(bar_bg)
                 .add_modifier(Modifier::BOLD),
         ));
-        bspans.push(Span::raw(" "));
-        bx += w + 1;
+        bx += w;
+        if idx + 1 < btns.len() && bx + btn_gap <= c_right_bound {
+            bspans.push(Span::raw(" ".repeat(btn_gap as usize)));
+            bx += btn_gap;
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(bspans)), c_rows[0]);
 
-    // Progress bar row
+    // Progress bar row (strictly bounded inside c_rows[1])
     let dur_secs = if state.active_playback_dur > 0.0 {
         state.active_playback_dur
     } else {
@@ -1977,14 +2070,16 @@ fn render_bottom_player_bar(
             .unwrap_or(0.0)
     };
     let pos_secs = if cur.is_some() {
-        state.active_playback_pos.clamp(0.0, dur_secs.max(state.active_playback_pos))
+        state
+            .active_playback_pos
+            .clamp(0.0, dur_secs.max(state.active_playback_pos))
     } else {
         0.0
     };
     let t_left = format_duration_secs(pos_secs as u64);
     let t_right = format_duration_secs(dur_secs as u64);
-    let bar_space = (c_rows[1].width as usize).saturating_sub(t_left.len() + t_right.len() + 4);
-    if bar_space >= 6 {
+    let bar_space = (c_rows[1].width as usize).saturating_sub(t_left.len() + t_right.len() + 3);
+    if bar_space >= 4 {
         let ratio = if dur_secs > 0.0 {
             (pos_secs / dur_secs).clamp(0.0, 1.0)
         } else {
@@ -2011,41 +2106,21 @@ fn render_bottom_player_bar(
             c_rows[1],
         );
     }
-    if c_rows[2].height >= 1 {
-        let eq_tag = state.config.music.eq_badge_label();
-        let spec_line = if let Some(ref tr) = cur {
-            let mode_s = if tr.kind == YtmItemKind::Video || state.music.video_mode {
-                "Video+Audio"
-            } else {
-                "Opus 48kHz 32f"
-            };
-            format!(
-                "{mode_s} · {} · EQ:{eq_tag}",
-                state.config.music.channel_mode.label()
-            )
-        } else {
-            format!(
-                "PipeWire 32f Float · EQ:{eq_tag} · {}",
-                state.config.music.audio_quality.label()
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(truncate_str(&spec_line, center.width as usize))
-                .alignment(Alignment::Center)
-                .style(Style::default().fg(theme.accent).bg(bar_bg)),
-            c_rows[2],
-        );
-    }
-    // 3. Right section: Balanced 3-row Deck (Controls, Volume/EQ Telemetry, Output Meter)
+
+    // 3. Right section: 2-row Deck (Row 0: Crisp Action Pills, Row 1: Full-Width Clickable Volume Slider)
     let right_area = cols[4];
+    let r_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(right_area);
+    let avail_w = right_area.width.saturating_sub(1);
     let vol_pct = state.live_playback.volume.clamp(0, 100);
     let vol_lbl = if state.live_playback.muted {
         "MUTE".to_string()
     } else {
-        format!("{vol_pct}%")
+        format!("{vol_pct:>3}%")
     };
     let eq_badge = state.config.music.eq_badge_label();
-    let eq_pill_lbl = format!(" [EQ:{eq_badge}] ");
     let eq_pill_col = if !state.config.music.eq_bypass
         && (state.config.music.eq_preset != AudioEqPreset::Flat
             || state.config.music.active_saved_eq.is_some())
@@ -2054,107 +2129,230 @@ fn render_bottom_player_bar(
     } else {
         theme.accent
     };
-    let r_btns: Vec<(String, MusicHit, Color)> = vec![
+    let drawer_col = if state.music.right_drawer_open {
+        spotify_green
+    } else {
+        theme.text_dim
+    };
+    let vid_col = if state.music.video_mode {
+        Color::Rgb(210, 120, 255)
+    } else {
+        spotify_green
+    };
+
+    // Choose the largest action-pill tier that fits strictly within avail_w
+    let tier_spacious: Vec<(String, MusicHit, Color)> = vec![
+        ("[ Drawer ]".to_string(), MusicHit::ToggleRightDrawer, drawer_col),
         (
-            " [Drawer] ".to_string(),
-            MusicHit::ToggleRightDrawer,
-            if state.music.right_drawer_open {
-                spotify_green
-            } else {
-                theme.text_dim
-            },
-        ),
-        (
-            if state.music.video_mode {
-                " [Vid] ".to_string()
-            } else {
-                " [Aud] ".to_string()
-            },
+            if state.music.video_mode { "[ Video ]" } else { "[ Audio ]" }.to_string(),
             MusicHit::ToggleVideoMode,
-            if state.music.video_mode {
-                Color::Rgb(210, 120, 255)
-            } else {
-                spotify_green
-            },
+            vid_col,
         ),
-        (" -".to_string(), MusicHit::VolumeDelta(-5), theme.text_dim),
-        (" Vol".to_string(), MusicHit::ToggleMute, Color::White),
-        ("+ ".to_string(), MusicHit::VolumeDelta(5), theme.text_dim),
-        (eq_pill_lbl, MusicHit::OpenMusicEq, eq_pill_col),
-        (" [#] ".to_string(), MusicHit::OpenMusicSettings, theme.accent),
+        (format!("[ EQ:{eq_badge} ]"), MusicHit::OpenMusicEq, eq_pill_col),
+        ("[ # ]".to_string(), MusicHit::OpenMusicSettings, theme.accent),
     ];
+    let tier_standard: Vec<(String, MusicHit, Color)> = vec![
+        ("[Drawer]".to_string(), MusicHit::ToggleRightDrawer, drawer_col),
+        (
+            if state.music.video_mode { "[Vid]" } else { "[Aud]" }.to_string(),
+            MusicHit::ToggleVideoMode,
+            vid_col,
+        ),
+        (format!("[EQ:{eq_badge}]"), MusicHit::OpenMusicEq, eq_pill_col),
+        ("[#]".to_string(), MusicHit::OpenMusicSettings, theme.accent),
+    ];
+    let tier_compact: Vec<(String, MusicHit, Color)> = vec![
+        ("[Drw]".to_string(), MusicHit::ToggleRightDrawer, drawer_col),
+        (
+            if state.music.video_mode { "[Vid]" } else { "[Aud]" }.to_string(),
+            MusicHit::ToggleVideoMode,
+            vid_col,
+        ),
+        ("[EQ]".to_string(), MusicHit::OpenMusicEq, eq_pill_col),
+        ("[#]".to_string(), MusicHit::OpenMusicSettings, theme.accent),
+    ];
+    let tier_width = |items: &[(String, MusicHit, Color)], gap: u16| -> u16 {
+        items
+            .iter()
+            .map(|(l, _, _)| l.chars().count() as u16)
+            .sum::<u16>()
+            + gap * (items.len().saturating_sub(1) as u16)
+    };
+    let (r_btns, r_gap) = if tier_width(&tier_spacious, 2) <= avail_w {
+        (tier_spacious, 2u16)
+    } else if tier_width(&tier_spacious, 1) <= avail_w {
+        (tier_spacious, 1u16)
+    } else if tier_width(&tier_standard, 1) <= avail_w {
+        (tier_standard, 1u16)
+    } else {
+        (tier_compact, 1u16)
+    };
+
     let mut kept: Vec<(String, MusicHit, Color, u16)> = Vec::new();
-    let max_w = right_area.width.saturating_sub(1);
     let mut actual_w: u16 = 0;
     for (lbl, hit, col) in r_btns {
         let w = lbl.chars().count() as u16;
-        if actual_w + w <= max_w {
-            actual_w += w;
+        let extra = if kept.is_empty() { w } else { r_gap + w };
+        if actual_w + extra <= avail_w {
+            actual_w += extra;
             kept.push((lbl, hit, col, w));
         }
     }
-    let lead_pad = max_w.saturating_sub(actual_w);
-    let mut rx = right_area.x + lead_pad;
+    let lead_pad = avail_w.saturating_sub(actual_w);
+    let mut rx = r_rows[0].x + lead_pad;
     let mut rspans = if lead_pad > 0 {
         vec![Span::raw(" ".repeat(lead_pad as usize))]
     } else {
         Vec::new()
     };
-    for (lbl, hit, col, w) in kept {
+    for (idx, (lbl, hit, col, w)) in kept.iter().enumerate() {
         state
             .music
             .hitboxes
-            .push((Rect::new(rx, right_area.y, w, 1), hit));
+            .push((Rect::new(rx, r_rows[0].y, *w, 1), *hit));
         rspans.push(Span::styled(
-            lbl,
+            lbl.clone(),
             Style::default()
-                .fg(col)
+                .fg(*col)
                 .bg(bar_bg)
                 .add_modifier(Modifier::BOLD),
         ));
-        rx += w;
+        rx += *w;
+        if idx + 1 < kept.len() {
+            rspans.push(Span::raw(" ".repeat(r_gap as usize)));
+            rx += r_gap;
+        }
     }
     frame.render_widget(
         Paragraph::new(Line::from(rspans)),
-        Rect::new(right_area.x, right_area.y, right_area.width.saturating_sub(1), 1),
+        Rect::new(r_rows[0].x, r_rows[0].y, avail_w, 1),
     );
-    if right_area.height >= 2 {
-        let eff_preamp = crate::api::player::effective_music_preamp_db(&state.config.music);
-        let info = format!(
-            "Vol: {vol_lbl} · EQ:{eq_badge} ({:+}dB) · {}",
-            eff_preamp,
-            if state.config.music.anti_clip_limiter {
-                "Lossless Safe"
-            } else {
-                "Direct"
-            }
-        );
-        frame.render_widget(
-            Paragraph::new(truncate_str(&info, right_area.width.saturating_sub(1) as usize))
-                .alignment(Alignment::Right)
-                .style(Style::default().fg(theme.text_dim).bg(bar_bg)),
-            Rect::new(right_area.x, right_area.y + 1, right_area.width.saturating_sub(1), 1),
-        );
-    }
-    if right_area.height >= 3 {
-        let bar_w = 10usize;
+
+    // Row 1: Full-width interactive Volume Deck strictly bounded inside avail_w
+    if r_rows[1].height >= 1 && avail_w >= 15 {
+        let (minus_lbl, vol_tag, plus_lbl) = if avail_w >= 28 {
+            ("[ - ]", " Vol ", " [ + ]")
+        } else if avail_w >= 20 {
+            ("[-]", " Vol ", " [+]")
+        } else {
+            ("[-]", " ", " [+]")
+        };
+        let pct_str = format!(" {vol_lbl}");
+        let fixed_w = (minus_lbl.chars().count()
+            + vol_tag.chars().count()
+            + pct_str.chars().count()
+            + plus_lbl.chars().count()) as u16;
+        let bar_w = avail_w.saturating_sub(fixed_w).min(28) as usize;
+        if bar_w >= 2 {
+        let used_w = fixed_w + bar_w as u16;
+        let v_lead = avail_w.saturating_sub(used_w);
+        let mut vx = r_rows[1].x + v_lead;
+        let mut vspans = Vec::new();
+        if v_lead > 0 {
+            vspans.push(Span::raw(" ".repeat(v_lead as usize)));
+        }
+
+        // [-] button
+        let mw = minus_lbl.chars().count() as u16;
+        state
+            .music
+            .hitboxes
+            .push((Rect::new(vx, r_rows[1].y, mw, 1), MusicHit::VolumeDelta(-5)));
+        vspans.push(Span::styled(
+            minus_lbl,
+            Style::default()
+                .fg(Color::White)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        vx += mw;
+
+        // Vol / Mute toggle
+        let vw = vol_tag.chars().count() as u16;
+        if vw > 1 {
+            state
+                .music
+                .hitboxes
+                .push((Rect::new(vx, r_rows[1].y, vw, 1), MusicHit::ToggleMute));
+        }
+        vspans.push(Span::styled(
+            vol_tag,
+            Style::default()
+                .fg(if state.live_playback.muted {
+                    Color::Rgb(245, 110, 110)
+                } else {
+                    theme.text_dim
+                })
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        vx += vw;
+
+        // Interactive Volume Slider Bar
         let filled_v = if state.live_playback.muted {
             0
         } else {
             ((vol_pct as usize * bar_w) / 100).min(bar_w)
         };
-        let vol_bar = format!(
-            "Output [{}{}] {:>4}",
+        let bar_rect = Rect::new(vx, r_rows[1].y, bar_w as u16, 1);
+        state
+            .music
+            .hitboxes
+            .push((bar_rect, MusicHit::VolumeBar));
+        vspans.push(Span::styled(
             "█".repeat(filled_v),
-            "░".repeat(bar_w - filled_v),
-            vol_lbl
-        );
+            Style::default().fg(spotify_green).bg(bar_bg),
+        ));
+        vspans.push(Span::styled(
+            "░".repeat(bar_w.saturating_sub(filled_v)),
+            Style::default().fg(Color::Rgb(70, 76, 92)).bg(bar_bg),
+        ));
+        vx += bar_w as u16;
+
+        // Percentage readout (also toggles mute on click)
+        let pw = pct_str.chars().count() as u16;
+        state
+            .music
+            .hitboxes
+            .push((Rect::new(vx, r_rows[1].y, pw, 1), MusicHit::ToggleMute));
+        vspans.push(Span::styled(
+            pct_str,
+            Style::default()
+                .fg(if state.live_playback.muted {
+                    Color::Rgb(245, 110, 110)
+                } else {
+                    spotify_green
+                })
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        vx += pw;
+
+        // [+] button
+        let plus_trimmed_lead = if plus_lbl.starts_with(' ') { 1u16 } else { 0u16 };
+        let plw = plus_lbl.chars().count() as u16;
+        state.music.hitboxes.push((
+            Rect::new(
+                vx + plus_trimmed_lead,
+                r_rows[1].y,
+                plw.saturating_sub(plus_trimmed_lead),
+                1,
+            ),
+            MusicHit::VolumeDelta(5),
+        ));
+        vspans.push(Span::styled(
+            plus_lbl,
+            Style::default()
+                .fg(Color::White)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+
         frame.render_widget(
-            Paragraph::new(truncate_str(&vol_bar, right_area.width.saturating_sub(1) as usize))
-                .alignment(Alignment::Right)
-                .style(Style::default().fg(spotify_green).bg(bar_bg)),
-            Rect::new(right_area.x, right_area.y + 2, right_area.width.saturating_sub(1), 1),
+            Paragraph::new(Line::from(vspans)),
+            Rect::new(r_rows[1].x, r_rows[1].y, avail_w, 1),
         );
+        }
     }
 }
 
@@ -4833,12 +5031,50 @@ mod tests {
         assert!(text.contains("Hold you in my arms"));
         assert!(text.contains("Your Library"));
         assert!(text.contains("Music Settings"));
-        assert!(text.contains("[EQ:"));
+        assert!(text.contains("[EQ:") || text.contains("[ EQ:"));
         assert!(text.contains(" Home "));
+        assert!(text.contains("Grid:"));
         assert!(!text.contains("Spotify-Style"));
-        assert!(!text.contains("[e] E "));
-        assert!(!text.contains("[d] Dr..."));
+        assert!(!text.contains("[Click] Preview"));
+        assert!(!text.contains("[2x Click]"));
+        assert!(!text.contains("[K] Send Karaoke"));
+        assert!(!text.contains("1x Click: Inspect"));
+        assert!(!text.contains("PipeWire 32f Float"));
+        assert!(!text.contains("Lossless Sa"));
         assert!(st.music.hitboxes.iter().any(|(_, h)| *h == MusicHit::OpenMusicEq));
+        assert!(st.music.hitboxes.iter().any(|(_, h)| *h == MusicHit::CycleGridSize));
+        assert!(st.music.hitboxes.iter().any(|(_, h)| *h == MusicHit::VolumeBar));
+        assert!(st.music.hitboxes.iter().any(|(_, h)| *h == MusicHit::SeekBar));
+        assert!(st.music.hitboxes.iter().any(|(_, h)| *h == MusicHit::TogglePlayPause));
+        // Every hitbox stays strictly inside the terminal bounds (no controls outside frame)
+        for (rect, hit) in &st.music.hitboxes {
+            assert!(
+                rect.x + rect.width <= 140 && rect.y + rect.height <= 42,
+                "hitbox {:?} overflowed frame: {:?}",
+                hit,
+                rect
+            );
+        }
+        // Bottom player bar borders remain intact on both inner rows across narrow, standard, and wide sizes
+        for (tw, th) in [(92u16, 30u16), (120, 36), (160, 44)] {
+            let b = TestBackend::new(tw, th);
+            let mut t = Terminal::new(b).unwrap();
+            t.draw(|f| crate::ui::home::render_home_screen(f, &mut st, None))
+                .unwrap();
+            let buf = t.backend().buffer();
+            for row in (th - 3)..=(th - 2) {
+                assert_eq!(buf[(0, row)].symbol(), "│", "left border overwritten at {tw}x{th} row {row}");
+                assert_eq!(buf[(tw - 1, row)].symbol(), "│", "right border overwritten at {tw}x{th} row {row}");
+            }
+            for (rect, hit) in &st.music.hitboxes {
+                assert!(
+                    rect.x + rect.width <= tw && rect.y + rect.height <= th,
+                    "hitbox {:?} overflowed {tw}x{th} frame: {:?}",
+                    hit,
+                    rect
+                );
+            }
+        }
         // Transparent background preserved across Music workspace panels (no dark RGB fill slabs)
         assert_eq!(term.backend().buffer()[(40, 8)].bg, Color::Reset);
         assert_eq!(term.backend().buffer()[(10, 15)].bg, Color::Reset);
@@ -4982,21 +5218,31 @@ mod tests {
         assert_eq!(wide.drawer_w, 46);
         assert_eq!(wide.stage_w, 91);
 
+        // Typical laptop width (120 cols) with drawer open: Medium fits 3/row, Large fits 2/row
+        let laptop = music_layout_dims(120, true);
+        let laptop_inner = laptop.stage_w.saturating_sub(2);
+        assert_eq!(spotify_grid_cols(laptop_inner, MusicGridSize::Medium), 3);
+        assert_eq!(spotify_grid_cols(laptop_inner, MusicGridSize::Large), 2);
+        assert!(spotify_grid_cols(laptop_inner, MusicGridSize::Compact) >= 3);
+
+        // 140 cols with drawer open: Medium=3, Compact=4, Large=2
         let std_wide = music_layout_dims(140, true);
         assert_eq!(std_wide.sidebar_w, 23);
         assert_eq!(std_wide.drawer_w, 42);
         assert_eq!(std_wide.stage_w, 75);
-        assert_eq!(spotify_grid_cols(std_wide.stage_w.saturating_sub(2)), 3);
+        let std_inner = std_wide.stage_w.saturating_sub(2);
+        assert_eq!(spotify_grid_cols(std_inner, MusicGridSize::Medium), 3);
+        assert_eq!(spotify_grid_cols(std_inner, MusicGridSize::Compact), 4);
+        assert_eq!(spotify_grid_cols(std_inner, MusicGridSize::Large), 2);
 
-        let med = music_layout_dims(110, true);
-        assert_eq!(med.sidebar_w, 19);
-        assert_eq!(med.drawer_w, 35);
-        assert_eq!(spotify_grid_cols(med.stage_w.saturating_sub(2)), 2);
-
+        // Drawer closed: displays more thumbnails per row (Medium=5, Compact=6, Large=4 at 140w)
         let closed = music_layout_dims(140, false);
         assert_eq!(closed.drawer_w, 0);
         assert_eq!(closed.stage_w, 117);
-        assert_eq!(spotify_grid_cols(closed.stage_w.saturating_sub(2)), 4);
+        let closed_inner = closed.stage_w.saturating_sub(2);
+        assert_eq!(spotify_grid_cols(closed_inner, MusicGridSize::Medium), 5);
+        assert_eq!(spotify_grid_cols(closed_inner, MusicGridSize::Compact), 6);
+        assert_eq!(spotify_grid_cols(closed_inner, MusicGridSize::Large), 4);
     }
 
     #[test]

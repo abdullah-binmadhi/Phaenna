@@ -94,6 +94,10 @@ pub struct DeviceProfile {
 
 #[allow(dead_code)]
 impl DeviceProfile {
+    /// True when the detected host GPU/Media Engine supports at least one hardware video decoder.
+    pub const fn has_any_hw_decode(&self) -> bool {
+        self.hw_vp9_decode || self.hw_hevc_decode || self.hw_av1_decode
+    }
     /// Returns `true` when this device has dedicated silicon AV1 video decoding.
     pub const fn prefers_av1_codec(&self) -> bool {
         self.hw_av1_decode
@@ -166,6 +170,9 @@ pub struct PlayerCapabilities {
     pub has_vulkan: bool,
     pub has_d3d11: bool,
     pub has_opengl: bool,
+    pub has_vd_queue: bool,
+    pub has_swapchain_depth: bool,
+    pub has_wayland_content_type: bool,
 }
 
 #[allow(dead_code)]
@@ -188,6 +195,9 @@ impl PlayerCapabilities {
             has_vulkan: false,
             has_d3d11: cfg!(target_os = "windows"),
             has_opengl: true,
+            has_vd_queue: false,
+            has_swapchain_depth: false,
+            has_wayland_content_type: false,
         }
     }
 
@@ -214,10 +224,12 @@ impl PlayerCapabilities {
         match dev.recommended_gpu_api {
             "d3d11" if self.has_d3d11 => "d3d11",
             "vulkan" if self.has_vulkan => "vulkan",
+            "vulkan" if self.has_opengl => "opengl",
             "auto" => "auto",
             "opengl" if self.has_opengl => "opengl",
             _ if self.has_vulkan => "vulkan",
             _ if self.has_d3d11 => "d3d11",
+            _ if self.has_opengl => "opengl",
             _ => "auto",
         }
     }
@@ -453,7 +465,7 @@ pub fn parse_windows_gpu_profile(
         hw_av1_decode: hw_av1,
         hw_vp9_decode: hw_vp9,
         hw_hevc_decode: hw_hevc,
-        recommended_hwdec: "d3d11va",
+        recommended_hwdec: "d3d11va,vulkan,auto-safe",
         recommended_gpu_api: "d3d11",
         is_laptop_or_handheld: has_battery,
     }
@@ -500,9 +512,16 @@ pub fn parse_linux_profile(
     };
 
     let (hwdec, gpu_api) = match vendor {
-        GpuVendor::Nvidia => ("nvdec", "vulkan"),
-        GpuVendor::Amd | GpuVendor::Intel => ("vaapi", "vulkan"),
-        GpuVendor::Apple => ("auto-safe", "opengl"),
+        GpuVendor::Nvidia => ("nvdec,vulkan,vaapi,auto-safe", "vulkan"),
+        GpuVendor::Amd | GpuVendor::Intel => ("vaapi,vulkan,auto-safe", "vulkan"),
+        GpuVendor::Apple => (
+            if hw_vp9 || hw_hevc {
+                "vaapi,vulkan,auto-safe"
+            } else {
+                "auto-safe"
+            },
+            "vulkan",
+        ),
         GpuVendor::Unknown => ("auto-safe", "auto"),
     };
 
@@ -586,6 +605,9 @@ pub fn parse_mpv_capabilities(
         has_vulkan: has_word(gpu_api_help, "vulkan"),
         has_d3d11: has_word(gpu_api_help, "d3d11"),
         has_opengl: has_word(gpu_api_help, "opengl"),
+        has_vd_queue: has_opt("--vd-queue-enable"),
+        has_swapchain_depth: has_opt("--swapchain-depth"),
+        has_wayland_content_type: has_opt("--wayland-content-type"),
     }
 }
 
@@ -775,7 +797,18 @@ fn probe_device_profile_uncached() -> DeviceProfile {
 
     #[cfg(target_os = "linux")]
     {
-        let vainfo_out = run_cmd_stdout("vainfo", &[]);
+        let mut vainfo_out = run_cmd_stdout("vainfo", &[]);
+        // If a V4L2-Request / Asahi VA-API driver exists on disk but `vainfo` isn't installed,
+        // synthesize VP9/HEVC readiness so Apple AVD hardware decode activates automatically.
+        if vainfo_out.is_none()
+            && (std::path::Path::new("/usr/lib/dri/v4l2_request_drv_video.so").exists()
+                || std::path::Path::new("/usr/lib/dri/asahi_drv_video.so").exists())
+        {
+            vainfo_out = Some(
+                "VAProfileVP9Profile0 : VAEntrypointVLD\nVAProfileHEVCMain : VAEntrypointVLD\n"
+                    .to_string(),
+            );
+        }
         let drm_vendor = (0..4).find_map(|i| {
             std::fs::read_to_string(format!("/sys/class/drm/card{i}/device/vendor")).ok()
         });
@@ -1206,7 +1239,7 @@ mod tests {
         let rtx4070 = parse_windows_gpu_profile("NVIDIA GeForce RTX 4070 Laptop GPU", None, true);
         assert_eq!(rtx4070.gpu_vendor, GpuVendor::Nvidia);
         assert!(rtx4070.hw_av1_decode);
-        assert_eq!(rtx4070.recommended_hwdec, "d3d11va");
+        assert_eq!(rtx4070.recommended_hwdec, "d3d11va,vulkan,auto-safe");
         assert_eq!(rtx4070.recommended_gpu_api, "d3d11");
 
         let rtx2060 = parse_windows_gpu_profile("NVIDIA GeForce RTX 2060", None, false);
@@ -1250,7 +1283,7 @@ mod tests {
         assert_eq!(amd.gpu_vendor, GpuVendor::Amd);
         assert!(amd.hw_av1_decode);
         assert!(amd.hw_vp9_decode);
-        assert_eq!(amd.recommended_hwdec, "vaapi");
+        assert_eq!(amd.recommended_hwdec, "vaapi,vulkan,auto-safe");
         assert_eq!(amd.recommended_gpu_api, "vulkan");
 
         let nv = parse_linux_profile(
@@ -1262,7 +1295,7 @@ mod tests {
             false,
         );
         assert_eq!(nv.display_server, "X11");
-        assert_eq!(nv.recommended_hwdec, "nvdec");
+        assert_eq!(nv.recommended_hwdec, "nvdec,vulkan,vaapi,auto-safe");
         assert!(nv.hw_av1_decode);
 
         let asahi = parse_linux_profile(
@@ -1275,11 +1308,20 @@ mod tests {
         );
         assert_eq!(asahi.gpu_vendor, GpuVendor::Apple);
         assert_eq!(asahi.recommended_hwdec, "auto-safe");
-        assert_eq!(asahi.recommended_gpu_api, "opengl");
+        assert_eq!(asahi.recommended_gpu_api, "vulkan");
+        assert!(!asahi.has_any_hw_decode());
         assert!(!asahi.hw_av1_decode);
         assert!(!asahi.hw_vp9_decode);
         assert!(!asahi.hw_hevc_decode);
         assert!(asahi.is_laptop_or_handheld);
+
+        // Verify graceful fallback: Asahi uses Vulkan when ICD is present, OpenGL when absent.
+        let mut caps_vk = PlayerCapabilities::conservative_fallback();
+        caps_vk.has_vulkan = true;
+        caps_vk.has_opengl = true;
+        assert_eq!(caps_vk.effective_gpu_api(&asahi), "vulkan");
+        caps_vk.has_vulkan = false;
+        assert_eq!(caps_vk.effective_gpu_api(&asahi), "opengl");
     }
 
     #[test]

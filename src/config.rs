@@ -1152,59 +1152,120 @@ impl CodecPriority {
     }
 }
 
-/// `mpv` hardware video decoder selection.
+/// Cross-platform `mpv` video decoding recipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HwdecMode {
     #[default]
     AutoZeroCopy,
-    VideoToolbox,
+    #[serde(alias = "video_toolbox")]
+    FullGpu,
     AutoSafe,
+    CpuSmoothQueue,
     Off,
 }
 
 impl HwdecMode {
+    pub const ALL: [Self; 5] = [
+        Self::AutoZeroCopy,
+        Self::FullGpu,
+        Self::AutoSafe,
+        Self::CpuSmoothQueue,
+        Self::Off,
+    ];
+
     pub const fn next(self) -> Self {
         match self {
-            Self::AutoZeroCopy => Self::VideoToolbox,
-            Self::VideoToolbox => Self::AutoSafe,
-            Self::AutoSafe => Self::Off,
+            Self::AutoZeroCopy => Self::FullGpu,
+            Self::FullGpu => Self::AutoSafe,
+            Self::AutoSafe => Self::CpuSmoothQueue,
+            Self::CpuSmoothQueue => Self::Off,
             Self::Off => Self::AutoZeroCopy,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::AutoZeroCopy => "Auto Zero-Copy HW",
-            Self::VideoToolbox => "VideoToolbox HW",
-            Self::AutoSafe => "Auto-Safe HW",
-            Self::Off => "OFF (Software CPU)",
+            Self::AutoZeroCopy => "Auto Optimal",
+            Self::FullGpu => "Full GPU (Vulkan First)",
+            Self::AutoSafe => "Safe Compatibility",
+            Self::CpuSmoothQueue => "Smooth CPU Queue",
+            Self::Off => "Exact CPU (Reference)",
         }
     }
 
-    pub const fn mpv_value(self) -> &'static str {
-        match self {
-            Self::AutoZeroCopy => "auto-safe",
-            Self::VideoToolbox => {
-                if cfg!(target_os = "macos") {
-                    "videotoolbox"
-                } else {
-                    "auto-safe"
-                }
-            }
-            Self::AutoSafe => "auto-safe",
-            Self::Off => "no",
-        }
-    }
-
-    /// Resolves `AutoZeroCopy` dynamically to the host's native zero-copy decoder.
-    pub fn effective_mpv_value(self) -> &'static str {
+    /// Resolve this decoding recipe against an explicit device profile and player capabilities.
+    pub fn resolve_mpv_hwdec(
+        self,
+        dev: &crate::services::platform::DeviceProfile,
+        caps: &crate::services::platform::PlayerCapabilities,
+    ) -> &'static str {
         match self {
             Self::AutoZeroCopy => {
-                crate::services::platform::detect_device_profile().recommended_hwdec
+                if !dev.has_any_hw_decode() && caps.has_vd_queue {
+                    "no"
+                } else {
+                    dev.recommended_hwdec
+                }
             }
-            other => other.mpv_value(),
+            Self::FullGpu => match dev.os_label.as_str() {
+                "macOS" => "videotoolbox",
+                "Windows" => {
+                    if caps.has_vulkan {
+                        "vulkan,d3d11va,auto-safe"
+                    } else {
+                        "d3d11va,auto-safe"
+                    }
+                }
+                _ => match dev.gpu_vendor {
+                    crate::services::platform::GpuVendor::Nvidia => {
+                        if caps.has_vulkan {
+                            "vulkan,nvdec,vaapi,auto-safe"
+                        } else {
+                            "nvdec,vaapi,auto-safe"
+                        }
+                    }
+                    _ => {
+                        if caps.has_vulkan {
+                            "vulkan,vaapi,auto-safe"
+                        } else {
+                            "vaapi,auto-safe"
+                        }
+                    }
+                },
+            },
+            Self::AutoSafe => "auto-safe",
+            Self::CpuSmoothQueue | Self::Off => "no",
         }
+    }
+
+    /// Strict safety invariant: `vd-queue-enable=yes` is ONLY active when `hwdec` resolves to `"no"`
+    /// AND the user is in `CpuSmoothQueue` or `AutoZeroCopy` on a software-decode-only host.
+    pub fn wants_sw_decode_queue(
+        self,
+        dev: &crate::services::platform::DeviceProfile,
+        caps: &crate::services::platform::PlayerCapabilities,
+    ) -> bool {
+        caps.has_vd_queue
+            && self.resolve_mpv_hwdec(dev, caps) == "no"
+            && matches!(self, Self::CpuSmoothQueue | Self::AutoZeroCopy)
+    }
+
+    /// Whether FFmpeg's fast software decode mode (`--vd-lavc-fast=yes`) should be used.
+    /// Disabled for `Off` (Exact CPU Reference).
+    pub fn wants_fast_sw_decode(self, dev: &crate::services::platform::DeviceProfile) -> bool {
+        match self {
+            Self::Off => false,
+            Self::CpuSmoothQueue => true,
+            _ => !dev.has_any_hw_decode(),
+        }
+    }
+
+    /// Resolves this decoding recipe against the detected host profile & player capabilities.
+    pub fn effective_mpv_value(self) -> &'static str {
+        let dev = crate::services::platform::detect_device_profile();
+        let caps = crate::services::platform::detect_player_capabilities();
+        self.resolve_mpv_hwdec(dev, caps)
     }
 }
 
@@ -2440,6 +2501,66 @@ pub struct SavedMusicEqPreset {
     pub preamp_db: i8,
 }
 
+/// Card density preset for the YouTube Music cover-shelf grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicGridSize {
+    Compact,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl MusicGridSize {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Medium => Self::Compact,
+            Self::Compact => Self::Large,
+            Self::Large => Self::Medium,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn target_card_w(self) -> u16 {
+        match self {
+            Self::Compact => 16,
+            Self::Medium => 20,
+            Self::Large => 28,
+        }
+    }
+
+    pub fn min_card_w(self) -> u16 {
+        match self {
+            Self::Compact => 14,
+            Self::Medium => 17,
+            Self::Large => 22,
+        }
+    }
+
+    pub fn max_card_w(self) -> u16 {
+        match self {
+            Self::Compact => 24,
+            Self::Medium => 30,
+            Self::Large => 36,
+        }
+    }
+
+    pub fn max_cols(self) -> u16 {
+        match self {
+            Self::Compact => 6,
+            Self::Medium => 5,
+            Self::Large => 4,
+        }
+    }
+}
+
 /// Separate configuration profile for the YouTube Music Spotify-style workspace & audio engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicSettingsConfig {
@@ -2471,6 +2592,8 @@ pub struct MusicSettingsConfig {
     pub autoplay_mix: bool,
     #[serde(default)]
     pub default_video_mode: bool,
+    #[serde(default)]
+    pub grid_size: MusicGridSize,
 }
 
 impl Default for MusicSettingsConfig {
@@ -2490,6 +2613,7 @@ impl Default for MusicSettingsConfig {
             gapless_audio: true,
             autoplay_mix: true,
             default_video_mode: false,
+            grid_size: MusicGridSize::default(),
         }
     }
 }
@@ -2769,11 +2893,13 @@ impl Config {
     }
 
     pub fn effective_mastering(&self) -> ManualMasteringConfig {
-        if self.performance_mode == PerformanceMode::Manual {
+        let mut eff = if self.performance_mode == PerformanceMode::Manual {
             self.manual_mastering
         } else {
             ManualMasteringConfig::from_preset(self.performance_mode)
-        }
+        };
+        eff.hwdec = self.manual_mastering.hwdec;
+        eff
     }
 
     pub fn effective_demuxer_max_bytes_num(&self) -> u64 {
@@ -3227,6 +3353,7 @@ mod tests {
                 gapless_audio: false,
                 autoplay_mix: false,
                 default_video_mode: true,
+                grid_size: MusicGridSize::Compact,
             },
             ..Default::default()
         };
@@ -3278,5 +3405,67 @@ mod tests {
 
         let saver_fmt = MusicAudioQuality::DataSaver.ytdl_format();
         assert!(saver_fmt.starts_with("bestaudio[audio_channels<=?2][abr<=?96]"));
+    }
+
+    #[test]
+    fn test_hwdec_recipes_serde_compat_and_sw_queue_safety_invariant() {
+        use crate::services::platform::{
+            parse_linux_profile, parse_macos_chip_profile, parse_windows_gpu_profile,
+            PlayerCapabilities,
+        };
+
+        // Legacy macOS config.toml backward compatibility ("video_toolbox" -> FullGpu)
+        let legacy_toml = "[manual_mastering]\nhwdec = \"video_toolbox\"\n";
+        let parsed: Config = toml::from_str(legacy_toml).expect("legacy video_toolbox alias");
+        assert_eq!(parsed.manual_mastering.hwdec, HwdecMode::FullGpu);
+
+        let mut caps_full = PlayerCapabilities::conservative_fallback();
+        caps_full.has_vulkan = true;
+        caps_full.has_d3d11 = true;
+        caps_full.has_vd_queue = true;
+
+        let mac = parse_macos_chip_profile("Apple M2", Some(16 * 1024 * 1024 * 1024), true);
+        let win = parse_windows_gpu_profile("NVIDIA GeForce RTX 4070", Some(32 * 1024 * 1024 * 1024), false);
+        let linux_amd = parse_linux_profile(
+            None,
+            Some("0x1002"),
+            Some("AMD Radeon 780M"),
+            true,
+            Some(16 * 1024 * 1024 * 1024),
+            true,
+        );
+        let asahi_sw = parse_linux_profile(
+            None,
+            None,
+            Some("Apple MacBook Air (13-inch, M2, 2022) (Asahi AGX)"),
+            true,
+            Some(16 * 1024 * 1024 * 1024),
+            true,
+        );
+
+        // CRITICAL SAFETY INVARIANT: vd-queue-enable is NEVER active when hwdec != "no"
+        for dev in [&mac, &win, &linux_amd, &asahi_sw] {
+            for mode in HwdecMode::ALL {
+                let hw = mode.resolve_mpv_hwdec(dev, &caps_full);
+                let q = mode.wants_sw_decode_queue(dev, &caps_full);
+                if q {
+                    assert_eq!(
+                        hw, "no",
+                        "vd-queue-enable must NEVER mix with active hwdec (mode={mode:?}, hw={hw})"
+                    );
+                }
+            }
+        }
+
+        // Verify per-OS ordered chains & software-host auto-queue
+        assert_eq!(HwdecMode::AutoZeroCopy.resolve_mpv_hwdec(&mac, &caps_full), "videotoolbox");
+        assert!(!HwdecMode::AutoZeroCopy.wants_sw_decode_queue(&mac, &caps_full));
+        assert_eq!(HwdecMode::FullGpu.resolve_mpv_hwdec(&win, &caps_full), "vulkan,d3d11va,auto-safe");
+        assert_eq!(HwdecMode::FullGpu.resolve_mpv_hwdec(&linux_amd, &caps_full), "vulkan,vaapi,auto-safe");
+        assert_eq!(HwdecMode::AutoZeroCopy.resolve_mpv_hwdec(&asahi_sw, &caps_full), "no");
+        assert!(HwdecMode::AutoZeroCopy.wants_sw_decode_queue(&asahi_sw, &caps_full));
+        assert!(HwdecMode::CpuSmoothQueue.wants_sw_decode_queue(&mac, &caps_full));
+        assert!(!HwdecMode::Off.wants_sw_decode_queue(&asahi_sw, &caps_full));
+        assert!(!HwdecMode::Off.wants_fast_sw_decode(&asahi_sw));
     }
 }

@@ -17,7 +17,6 @@ use ratatui::{
 pub enum HubActionId {
     UiModeSwitch,
     QualityPreset,
-    PlayerBackend,
     AutoFullscreen,
     PipMode,
     NetworkMode,
@@ -58,6 +57,110 @@ pub struct HubItem {
     pub description: &'static str,
 }
 
+fn short_quality_badge(q: crate::config::Quality) -> &'static str {
+    use crate::config::Quality;
+    match q {
+        Quality::Best => "Auto (4K)",
+        Quality::P2160 => "4K UHD",
+        Quality::P1440 => "1440p",
+        Quality::P1080 => "1080p",
+        Quality::P720 => "720p",
+        Quality::P480 => "480p",
+        Quality::P360 => "360p",
+        Quality::AudioOnly => "Audio Only",
+    }
+}
+
+fn short_network_badge(n: crate::config::NetworkMode) -> &'static str {
+    use crate::config::NetworkMode;
+    match n {
+        NetworkMode::Normal => "Full Speed",
+        NetworkMode::CongestedWifi => "Slow Wi-Fi",
+        NetworkMode::UltraSaver => "Data Saver",
+    }
+}
+
+fn short_governor_badge(g: crate::config::DynamicGovernorMode) -> &'static str {
+    use crate::config::DynamicGovernorMode;
+    match g {
+        DynamicGovernorMode::Auto => "Auto · Smart",
+        DynamicGovernorMode::CoolGuard => "Cool Guard",
+        DynamicGovernorMode::MaxLocked => "Max Locked",
+        DynamicGovernorMode::Off => "Off",
+    }
+}
+
+fn short_grain_badge(g: crate::config::OrganicGrainTier) -> &'static str {
+    use crate::config::OrganicGrainTier;
+    match g {
+        OrganicGrainTier::Off => "Off",
+        OrganicGrainTier::Subtle => "Subtle",
+        OrganicGrainTier::Cinema => "Cinema",
+    }
+}
+
+fn short_perf_badge(p: crate::config::PerformanceMode) -> &'static str {
+    use crate::config::PerformanceMode;
+    match p {
+        PerformanceMode::Efficient => "Eco",
+        PerformanceMode::Balanced => "Balanced",
+        PerformanceMode::Quality => "Quality",
+        PerformanceMode::Manual => "Custom",
+    }
+}
+
+/// Truncate plain text cleanly on a word boundary (never chopping mid-word).
+fn fit_word_boundary(text: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_w {
+        return text.to_string();
+    }
+    if max_w <= 2 {
+        return text.chars().take(max_w).collect();
+    }
+    let budget = max_w - 1; // reserve 1 col for '…'
+    let prefix: String = text.chars().take(budget).collect();
+    let trimmed = if let Some(sp) = prefix.rfind(' ') {
+        if sp >= budget / 2 {
+            prefix[..sp].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '(' | '/' | '·' | '-'))
+        } else {
+            prefix.trim_end()
+        }
+    } else {
+        prefix.trim_end()
+    };
+    format!("{trimmed}…")
+}
+
+/// Truncate bracketed badges like `[ Foo Bar ▾ ]` while ALWAYS preserving the closing `▾ ]` or `]`.
+fn fit_bracket_badge(badge: &str, max_w: usize) -> String {
+    if badge.chars().count() <= max_w {
+        return badge.to_string();
+    }
+    if max_w < 6 {
+        return crate::ui::bidi::truncate_to_width(badge, max_w);
+    }
+    let (prefix, inner, suffix) = if let Some(rest) = badge.strip_prefix("[ ") {
+        if let Some(mid) = rest.strip_suffix(" ▾ ]") {
+            ("[ ", mid, " ▾ ]")
+        } else if let Some(mid) = rest.strip_suffix(" ]") {
+            ("[ ", mid, " ]")
+        } else {
+            return fit_word_boundary(badge, max_w);
+        }
+    } else {
+        return fit_word_boundary(badge, max_w);
+    };
+    let chrome = prefix.chars().count() + suffix.chars().count();
+    let inner_budget = max_w.saturating_sub(chrome);
+    if inner_budget <= 2 {
+        return crate::ui::bidi::truncate_to_width(badge, max_w);
+    }
+    format!("{prefix}{}{suffix}", fit_word_boundary(inner, inner_budget))
+}
+
 pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
     let cfg = &state.config;
     if cfg.ui_mode.is_lite() {
@@ -65,7 +168,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             HubItem {
                 id: HubActionId::UiModeSwitch,
                 category: "APPEARANCE & MODE",
-                label: "Interface Mode (Sprout / Savage)",
+                label: "Interface Mode",
                 keywords: "sprout savage lite pro simple mode interface beginner advanced",
                 badge: format!("[ {} ▾ ]", cfg.ui_mode.label()),
                 description: "Switch between Sprout (relaxed, clean presets) and Savage (full 5-page studio and all power controls).",
@@ -75,7 +178,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 category: "PLAYBACK",
                 label: "Performance & Heat Preset",
                 keywords: "eco balanced quality battery cool smooth heat preset",
-                badge: format!("[ {} ▾ ]", cfg.performance_mode.label()),
+                badge: format!("[ {} ▾ ]", short_perf_badge(cfg.performance_mode)),
                 description: "Choose Eco (cool & quiet), Balanced (everyday), or Quality (sharpest picture).",
             },
             HubItem {
@@ -83,7 +186,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 category: "PLAYBACK",
                 label: "Default Video Resolution",
                 keywords: "resolution quality 4k 1440p 1080p 720p 480p audio",
-                badge: format!("[ {} ▾ ]", cfg.quality.label()),
+                badge: format!("[ {} ▾ ]", short_quality_badge(cfg.quality)),
                 description: "Pick the maximum video resolution to stream by default.",
             },
             HubItem {
@@ -105,7 +208,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             HubItem {
                 id: HubActionId::VideoDisplayMode,
                 category: "PLAYBACK",
-                label: "Video Display Mode (Window / Terminal Box)",
+                label: "Video Display Mode",
                 keywords: "video display terminal box inline kitty tct halfblock resize window mpv",
                 badge: format!("[ {} ▾ ]", cfg.video_display_mode.short_label()),
                 description: "Play videos in an external GPU window or inside a movable, resizable box right inside Phaenna's terminal interface.",
@@ -131,7 +234,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 category: "APPEARANCE & MODE",
                 label: "Video Grid Size",
                 keywords: "grid size cards thumbnails large compact",
-                badge: format!("[ {} ▾ ]", cfg.grid_card_size.label()),
+                badge: format!("[ {} ▾ ]", cfg.grid_card_size.short_badge()),
                 description: "Switch between larger thumbnails or more videos visible on screen.",
             },
             HubItem {
@@ -187,7 +290,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
         HubItem {
             id: HubActionId::UiModeSwitch,
             category: "▶ PLAYBACK & STREAMING",
-            label: "Interface Mode (Savage / Sprout)",
+            label: "Interface Mode",
             keywords: "sprout savage lite pro simple mode interface beginner advanced",
             badge: format!("[ {} ▾ ]", cfg.ui_mode.label()),
             description: "Switch between Savage (full 5-page studio & all controls) and Sprout (relaxed, clean presets).",
@@ -197,21 +300,13 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             category: "▶ PLAYBACK & STREAMING",
             label: "Default Quality & Codec",
             keywords: "quality 4k 1440p 1080p 720p audio codec format",
-            badge: format!("[ {} ▾ ]", cfg.quality.label()),
+            badge: format!("[ {} ▾ ]", short_quality_badge(cfg.quality)),
             description: "Select preferred stream cap (Best/4K60 down to Audio Only).",
-        },
-        HubItem {
-            id: HubActionId::PlayerBackend,
-            category: "▶ PLAYBACK & STREAMING",
-            label: "Video Player Engine",
-            keywords: "player mpv libmpv hwdec glsl ipc",
-            badge: format!("[ {} ]", cfg.player.label()),
-            description: "Uses standalone mpv with full 4K GLSL mastering, Lua HUD, PiP, and JSON-RPC IPC parity.",
         },
         HubItem {
             id: HubActionId::VideoDisplayMode,
             category: "▶ PLAYBACK & STREAMING",
-            label: "Video Display Mode (Window / Terminal Box)",
+            label: "Video Display Mode",
             keywords: "video display terminal box inline kitty tct halfblock resize window mpv",
             badge: format!("[ {} ▾ ]", cfg.video_display_mode.short_label()),
             description: "Play in a native GPU mpv window or inside a resizable in-terminal box (Kitty Crisp, Retro Mid Pixel, or Universal Half-Block).",
@@ -237,7 +332,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             category: "▶ PLAYBACK & STREAMING",
             label: "Network & Wi-Fi Resilience",
             keywords: "network wifi buffer slow congested saver cache bandwidth",
-            badge: format!("[ {} ▾ ]", cfg.network_mode.label()),
+            badge: format!("[ {} ▾ ]", short_network_badge(cfg.network_mode)),
             description: "Cycle Normal, Congested Wi-Fi (720p30 + 120s readahead + disk cache), or Ultra Saver (480p30).",
         },
         HubItem {
@@ -267,40 +362,40 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
         HubItem {
             id: HubActionId::VideoShaders,
             category: "VIDEO & SUBTITLE MASTERING",
-            label: "GLSL 4K Mastering & Super-Resolution",
-            keywords: "shader glsl sharpen rcas upscale 4k deblock chroma quality video",
-            badge: format!("[ {} ▾ ]", cfg.shader_mode.label()),
+            label: "4K Shaders & Upscaling",
+            keywords: "shader glsl sharpen rcas upscale 4k deblock chroma quality video super resolution mastering",
+            badge: format!("[ {} ▾ ]", cfg.shader_mode.short_label()),
             description: "Cycle Reference 4K Studio (bilateral deblock + 4:4:4 chroma + 2x RCAS), Neural Cinema, or Anime4K.",
         },
         HubItem {
             id: HubActionId::PerformanceMode,
             category: "VIDEO & SUBTITLE MASTERING",
-            label: "Playback Performance Mode (RAM / GPU)",
-            keywords: "performance efficient balanced quality eco ram memory cache battery thermal",
-            badge: format!("[ {} · {} ▾ ]", cfg.performance_mode.label(), cfg.performance_mode.short_badge()),
-            description: "Switch Efficient (Cool Battery), Balanced (4:4:4 Cool), Quality (Adaptive Uncompressed 4K), or Manual.",
+            label: "Playback Performance Mode",
+            keywords: "performance efficient balanced quality eco ram memory cache battery thermal gpu",
+            badge: format!("[ {} ▾ ]", short_perf_badge(cfg.performance_mode)),
+            description: "Switch Efficient (Cool Battery), Balanced (4:4:4 Cool), Quality (Adaptive Uncompressed 4K), or Custom.",
         },
         HubItem {
             id: HubActionId::DynamicGovernor,
             category: "VIDEO & SUBTITLE MASTERING",
-            label: "Dynamic Thermal & BPP Governor",
-            keywords: "governor thermal heat cpu gpu auto cool battery smart cadence bpp",
-            badge: format!("[ {} ▾ ]", cfg.effective_mastering().governor_mode.label()),
+            label: "Thermal & Speed Governor",
+            keywords: "governor thermal heat cpu gpu auto cool battery smart cadence bpp dynamic",
+            badge: format!("[ {} ▾ ]", short_governor_badge(cfg.effective_mastering().governor_mode)),
             description: "Automatically adapts shader deblock, deband, 120Hz cadence & thermal step-down to live stream BPP & device headroom.",
         },
         HubItem {
             id: HubActionId::OrganicGrain,
             category: "VIDEO & SUBTITLE MASTERING",
-            label: "Organic Uncompressed Micro-Grain",
-            keywords: "grain film uncompressed banding texture detail master pts",
-            badge: format!("[ {} ▾ ]", cfg.effective_mastering().organic_grain.label()),
+            label: "Film Micro-Grain",
+            keywords: "grain film uncompressed banding texture detail master pts organic",
+            badge: format!("[ {} ▾ ]", short_grain_badge(cfg.effective_mastering().organic_grain)),
             description: "Cycle PTS-seeded midtone micro-grain (OFF / Subtle Studio / Cinema Film) for uncompressed-grade texture & zero 8-bit banding.",
         },
         HubItem {
             id: HubActionId::InstallArtCnnShaders,
             category: "VIDEO & SUBTITLE MASTERING",
-            label: "Download ArtCNN-C4F16 Light Neural Pack",
-            keywords: "artcnn neural cnn download shader 4k upscale light fast install",
+            label: "Download ArtCNN Light Pack",
+            keywords: "artcnn neural cnn download shader 4k upscale light fast install c4f16",
             badge: if crate::services::shaders::artcnn_shader_installed() {
                 "[ INSTALLED ]".to_string()
             } else {
@@ -311,7 +406,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
         HubItem {
             id: HubActionId::InstallNeuralShaders,
             category: "VIDEO & SUBTITLE MASTERING",
-            label: "Download FSRCNNX 4K Neural CNN Pack",
+            label: "Download FSRCNNX 4K Pack",
             keywords: "fsrcnnx neural cnn download shader 4k upscale install",
             badge: if crate::services::shaders::neural_shader_installed() {
                 "[ INSTALLED ]".to_string()
@@ -363,7 +458,7 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
         HubItem {
             id: HubActionId::ThumbnailStyle,
             category: "VISUALS & THEMING",
-            label: "Thumbnail Quality & Aesthetic Style",
+            label: "Thumbnail Quality & Style",
             keywords: "thumbnail quality style retro pixel mid hd lofi halfblock aesthetic",
             badge: format!("[ {} ▾ ]", cfg.thumbnail_style.label()),
             description: "Choose Full HD, Retro Crisp (Mid ~160px pixel-art), Retro Lo-Fi (~96px), or Classic Half-Block terminal thumbnails.",
@@ -844,8 +939,8 @@ pub fn render_settings_modal(frame: &mut Frame, state: &mut AppState) {
             Style::default().fg(theme.accent)
         };
         let prefix = if is_sel { " ▸ " } else { "   " };
-        let lbl = crate::ui::bidi::truncate_to_width(item.label, label_w);
-        let bdg = crate::ui::bidi::truncate_to_width(&item.badge, badge_w);
+        let lbl = fit_word_boundary(item.label, label_w);
+        let bdg = fit_bracket_badge(&item.badge, badge_w);
         lines.push(Line::from(vec![
             Span::styled(prefix, row_style),
             Span::styled(format!("{:<width$} ", lbl, width = label_w), row_style),
@@ -991,12 +1086,12 @@ fn render_settings_dropdown(
         } else {
             let lbl_col = max_lbl.min((inner.width as usize).saturating_sub(14).max(10));
             let desc_w = (inner.width as usize).saturating_sub(lbl_col + 6).max(8);
-            let lbl_trunc = crate::ui::bidi::truncate_to_width(label, lbl_col);
+            let lbl_trunc = fit_word_boundary(label, lbl_col);
             lines.push(Line::from(vec![
                 Span::styled(marker, style),
                 Span::styled(format!("{lbl_trunc:<lbl_col$}  "), style),
                 Span::styled(
-                    crate::ui::bidi::truncate_to_width(desc, desc_w),
+                    fit_word_boundary(desc, desc_w),
                     Style::default().fg(theme.text_dim),
                 ),
             ]));
@@ -1030,5 +1125,33 @@ mod tests {
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| render_settings_modal(f, &mut st)).unwrap();
         assert!(!st.settings_hitboxes.is_empty());
+
+        // Verify zero PlayerBackend row, zero mid-word cutoffs, and all badges retain closing ']'
+        // in both Savage and Sprout settings across standard terminal widths.
+        for lite in [false, true] {
+            let mut cfg = Config::default();
+            cfg.ui_mode = if lite {
+                crate::config::UiMode::Lite
+            } else {
+                crate::config::UiMode::Pro
+            };
+            let mut s = AppState::new(cfg);
+            let all = get_hub_items(&s);
+            assert!(all.iter().all(|it| it.label != "Video Player Engine"));
+            assert!(all.iter().all(|it| it.label.chars().count() <= 30));
+
+            let mut t = Terminal::new(TestBackend::new(110, 32)).unwrap();
+            t.draw(|f| render_settings_modal(f, &mut s)).unwrap();
+            let rendered: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(!rendered.contains("Termin "));
+            assert!(!rendered.contains("Resolutio "));
+            assert!(!rendered.contains("Cols ·"));
+        }
+
+        // Verify fit_bracket_badge always preserves closing bracket even on very tight widths
+        let tight = fit_bracket_badge("[ Very Long Badge Label ▾ ]", 18);
+        assert!(tight.starts_with("[ "));
+        assert!(tight.ends_with(" ▾ ]"));
+        assert!(tight.chars().count() <= 18);
     }
 }

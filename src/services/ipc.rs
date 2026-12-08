@@ -240,6 +240,7 @@ pub enum PlayerCommand {
     SetShaderMode(VideoShaderMode, VideoMasteringProfile, PerformanceMode),
     SetPerformanceMode(PerformanceMode, VideoShaderMode, VideoMasteringProfile),
     ApplyManualMastering(ManualMasteringConfig, VideoShaderMode, VideoMasteringProfile),
+    SetDecodeRecipe(crate::config::HwdecMode),
     SetMotionMode(MotionMode),
     SetPictureProp { prop: &'static str, value: i64 },
     SetSharpness(i64),
@@ -274,6 +275,7 @@ pub enum PlayerCommand {
         pic_bypass: bool,
         ui_mode: String,
         sub_lbl: String,
+        decode_lbl: String,
     },
     SetAbLoopPoint { is_b: bool, pos_secs: Option<f64> },
     ClearAbLoop,
@@ -331,24 +333,31 @@ fn mastering_ipc_commands(
     perf: PerformanceMode,
     shader: VideoShaderMode,
     manual: ManualMasteringConfig,
+    apply_hwdec: bool,
 ) -> Vec<String> {
-    let eff = if perf == PerformanceMode::Manual {
+    let mut eff = if perf == PerformanceMode::Manual {
         manual
     } else {
         ManualMasteringConfig::from_preset(perf)
     };
+    eff.hwdec = manual.hwdec;
     let (max_b, back_b) = eff.demuxer_cache.limits();
     let mut cmds = vec![
         json!({"command": ["set_property", "demuxer-max-bytes", max_b]}).to_string(),
         json!({"command": ["set_property", "demuxer-max-back-bytes", back_b]}).to_string(),
         json!({"command": ["set_property", "tone-mapping", eff.tone_map.mpv_value()]}).to_string(),
         json!({"command": ["set_property", "hdr-compute-peak", if eff.hdr_compute_peak { "yes" } else { "no" }]}).to_string(),
-        json!({"command": ["set_property", "hwdec", eff.hwdec.effective_mpv_value()]}).to_string(),
         json!({"command": ["set_property", "dscale", "hermite"]}).to_string(),
         json!({"command": ["script-message", "phaenna-set-governor", eff.governor_mode.mpv_opt_value()]}).to_string(),
         json!({"command": ["script-message", "phaenna-set-deband", if eff.deband != DebandTier::Off { "1" } else { "0" }]}).to_string(),
         json!({"command": ["script-message", "phaenna-set-hdr-peak", if eff.hdr_compute_peak { "1" } else { "0" }]}).to_string(),
     ];
+    if apply_hwdec {
+        cmds.push(
+            json!({"command": ["set_property", "hwdec", eff.hwdec.effective_mpv_value()]})
+                .to_string(),
+        );
+    }
 
     if perf == PerformanceMode::Efficient {
         cmds.extend([
@@ -389,7 +398,13 @@ fn mastering_ipc_commands(
                 cmds.push(json!({"command": ["set_property", "temporal-dither", "yes"]}).to_string());
             }
         }
-        cmds.push(json!({"command": ["set_property", "vd-lavc-fast", "no"]}).to_string());
+        let dev = crate::services::platform::detect_device_profile();
+        let fast_sw = if eff.hwdec.wants_fast_sw_decode(dev) {
+            "yes"
+        } else {
+            "no"
+        };
+        cmds.push(json!({"command": ["set_property", "vd-lavc-fast", fast_sw]}).to_string());
     }
 
     if let Some(shaders) = prepare_video_shaders_with_mastering(shader, perf, Some(eff)) {
@@ -486,10 +501,24 @@ impl PlayerCommand {
                 cmds
             }
             Self::SetPerformanceMode(perf, shader, _profile) => {
-                mastering_ipc_commands(*perf, *shader, ManualMasteringConfig::from_preset(*perf))
+                mastering_ipc_commands(*perf, *shader, ManualMasteringConfig::from_preset(*perf), false)
             }
             Self::ApplyManualMastering(manual, shader, _profile) => {
-                mastering_ipc_commands(PerformanceMode::Manual, *shader, *manual)
+                mastering_ipc_commands(PerformanceMode::Manual, *shader, *manual, true)
+            }
+            Self::SetDecodeRecipe(mode) => {
+                let dev = crate::services::platform::detect_device_profile();
+                let caps = crate::services::platform::detect_player_capabilities();
+                let hw_val = mode.resolve_mpv_hwdec(dev, caps);
+                let fast_sw = if mode.wants_fast_sw_decode(dev) {
+                    "yes"
+                } else {
+                    "no"
+                };
+                vec![
+                    json!({"command": ["set_property", "hwdec", hw_val]}).to_string(),
+                    json!({"command": ["set_property", "vd-lavc-fast", fast_sw]}).to_string(),
+                ]
             }
             Self::SetMotionMode(motion) => match motion {
                 MotionMode::Off => vec![
@@ -640,6 +669,7 @@ impl PlayerCommand {
                 pic_bypass,
                 ui_mode,
                 sub_lbl,
+                decode_lbl,
             } => {
                 vec![json!({
                     "command": [
@@ -655,7 +685,8 @@ impl PlayerCommand {
                         mode_lbl,
                         profile_lbl,
                         ui_mode,
-                        sub_lbl
+                        sub_lbl,
+                        decode_lbl
                     ]
                 })
                 .to_string()]
@@ -1966,6 +1997,7 @@ mod tests {
             pic_bypass: false,
             ui_mode: "savage".into(),
             sub_lbl: "English".into(),
+            decode_lbl: "Smooth CPU Queue".into(),
         }
         .to_mpv_json_commands();
         assert_eq!(preset_cmds.len(), 1);
@@ -1975,6 +2007,24 @@ mod tests {
         assert!(preset_cmds[0].contains("Gaming & Fast Motion"));
         assert!(preset_cmds[0].contains("savage"));
         assert!(preset_cmds[0].contains("English"));
+        assert!(preset_cmds[0].contains("Smooth CPU Queue"));
+
+        // Verify SetPerformanceMode preserves user's Decode Recipe (never overwrites hwdec)
+        let perf_cmds = PlayerCommand::SetPerformanceMode(
+            PerformanceMode::Quality,
+            VideoShaderMode::Reference4K,
+            VideoMasteringProfile::StandardHd,
+        )
+        .to_mpv_json_commands();
+        assert!(!perf_cmds.iter().any(|c| c.contains("\"hwdec\"")));
+
+        // Verify SetDecodeRecipe only updates hwdec + vd-lavc-fast without touching shaders or launch-only queue
+        let dec_cmds =
+            PlayerCommand::SetDecodeRecipe(crate::config::HwdecMode::Off).to_mpv_json_commands();
+        assert!(dec_cmds.iter().any(|c| c.contains("\"hwdec\"") && c.contains("\"no\"")));
+        assert!(dec_cmds.iter().any(|c| c.contains("\"vd-lavc-fast\"") && c.contains("\"no\"")));
+        assert!(!dec_cmds.iter().any(|c| c.contains("glsl-shaders")));
+        assert!(!dec_cmds.iter().any(|c| c.contains("vd-queue-enable")));
 
         assert!(matches!(
             parse_live_ipc_event(r#"{"event":"property-change","id":24,"name":"estimated-vf-fps","data":59.94}"#),

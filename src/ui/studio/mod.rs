@@ -744,4 +744,65 @@ mod tests {
             pop_hit.width
         );
     }
+
+    #[test]
+    fn test_decode_dropdown_is_description_free_and_guide_popup_renders_plain_english() {
+        use crate::config::HwdecMode;
+        use crate::state::PlayOptionsHit;
+        use ratatui::{backend::TestBackend, Terminal};
+
+        // 1. Compact, description-free Decode dropdown + [ ! ] guide button hitbox
+        let mut st = seed_rich_live_state();
+        st.studio.page = StudioPage::MasteringGpu;
+        st.studio.hwdec_dropdown_open = true;
+        st.studio.hwdec_dropdown_cursor = 0;
+
+        let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
+        term.draw(|f| render_studio_modal(f, &mut st)).unwrap();
+        let dd_txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(dd_txt.contains("Decoding Recipes"));
+        assert!(dd_txt.contains("Auto Optimal"));
+        assert!(dd_txt.contains("Full GPU (Vulkan First)"));
+        assert!(dd_txt.contains("Smooth CPU Queue"));
+        assert!(dd_txt.contains("[ ! ]"));
+        // Dropdown itself must NOT contain long explanations
+        assert!(!dd_txt.contains("What NOT To Do"));
+        assert!(st
+            .live_playback
+            .play_hitboxes
+            .iter()
+            .any(|(_, h)| matches!(h, PlayOptionsHit::ToggleHwdecGuide)));
+        assert!(st
+            .live_playback
+            .play_hitboxes
+            .iter()
+            .any(|(_, h)| matches!(h, PlayOptionsHit::ApplyHwdecMode(HwdecMode::CpuSmoothQueue))));
+
+        // 2. Plain-English [ ! ] Guide popup
+        st.studio.hwdec_dropdown_open = false;
+        st.studio.hwdec_guide_open = true;
+        term.draw(|f| render_studio_modal(f, &mut st)).unwrap();
+        let guide_txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(guide_txt.contains("Video Decoding Guide"));
+        assert!(guide_txt.contains("What Each Option Does:"));
+        assert!(guide_txt.contains("What NOT To Do"));
+        assert!(guide_txt.contains("[ Close ]"));
+        assert!(st
+            .live_playback
+            .play_hitboxes
+            .iter()
+            .any(|(_, h)| matches!(h, PlayOptionsHit::CloseHwdecGuide)));
+    }
 }

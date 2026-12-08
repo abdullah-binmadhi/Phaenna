@@ -539,10 +539,13 @@ pub fn mpv_mastering_flags_with_manual(
     perf: PerformanceMode,
     manual: Option<ManualMasteringConfig>,
 ) -> Vec<String> {
-    let eff = match (perf, manual) {
+    let mut eff = match (perf, manual) {
         (PerformanceMode::Manual, Some(m)) => m,
         _ => ManualMasteringConfig::from_preset(perf),
     };
+    if let Some(m) = manual {
+        eff.hwdec = m.hwdec;
+    }
     let caps = crate::services::platform::detect_player_capabilities();
     let cache_dir = mpv_shader_cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
@@ -584,7 +587,6 @@ pub fn mpv_mastering_flags_with_manual(
         );
 
     let dev = crate::services::platform::detect_device_profile();
-    let is_sw_decode_host = !dev.hw_vp9_decode && !dev.hw_av1_decode;
     let is_ref_quality = perf == PerformanceMode::Quality;
 
     let mut flags = match eff.gpu_scaler {
@@ -621,8 +623,8 @@ pub fn mpv_mastering_flags_with_manual(
             ),
         ],
     };
-    if is_sw_decode_host {
-        // Software-decode hosts (e.g. Asahi Linux) save ~15-20% CPU wattage with zero visible loss
+    if eff.hwdec.wants_fast_sw_decode(dev) {
+        // Software-decode hosts & Smooth CPU Queue save ~15-20% CPU wattage with zero visible loss
         flags.push("--vd-lavc-fast=yes".to_string());
     }
 

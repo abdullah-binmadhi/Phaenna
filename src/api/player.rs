@@ -409,6 +409,7 @@ pub struct HudPresetLabels {
     pub deband_lbl: String,
     pub ui_mode: String,
     pub sub_lbl: String,
+    pub decode_lbl: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,6 +502,7 @@ pub fn build_hud_preset_labels(
         DebandTier::ThreePassStudio => "Studio",
     }
     .to_string();
+    let decode_lbl = eff_master.hwdec.label().to_string();
     HudPresetLabels {
         pic_preset,
         audio_preset,
@@ -512,6 +514,7 @@ pub fn build_hud_preset_labels(
         deband_lbl,
         ui_mode,
         sub_lbl,
+        decode_lbl,
     }
 }
 
@@ -1319,6 +1322,7 @@ local hud_mode_lbl = mp.get_opt("phaenna_mode_lbl") or "Balanced"
 local hud_profile_lbl = mp.get_opt("phaenna_profile_lbl") or ""
 local hud_ui_mode = mp.get_opt("phaenna_ui_mode") or "savage"
 local hud_sub_lbl = mp.get_opt("phaenna_sub_lbl") or "Off"
+local hud_decode_lbl = mp.get_opt("phaenna_decode_lbl") or "Auto Optimal"
 local hud_font = esc_ass(mp.get_opt("phaenna_hud_font") or "Noto Sans")
 local hud_fn = "\\fn" .. hud_font
 local host_ram_gb = tonumber(mp.get_opt("phaenna_ram_gb") or "8") or 8
@@ -1379,12 +1383,14 @@ local function sync_motion_cadence()
         local c_fps = mp.get_property_number("container-fps", 0) or 0
         if c_fps <= 0 then c_fps = mp.get_property_number("estimated-vf-fps", 0) or 0 end
         local disp_fps = mp.get_property_number("display-fps", 0) or 0
-        local ratio = (disp_fps > 0 and c_fps > 0) and (disp_fps / c_fps) or 1.0
+        local valid_disp = (disp_fps >= 23 and disp_fps <= 240)
+        local ratio = (valid_disp and c_fps > 0) and (disp_fps / c_fps) or 1.0
         local nearest = math.max(1.0, math.floor(ratio + 0.5))
         local is_integer_cadence = (math.abs(ratio - nearest) / nearest) <= 0.018
-        local want_interp = (not is_integer_cadence) and (not pip_active) and (not minimized) and (gov_tier == 0)
+        local active_lock = (not pip_active) and (not minimized) and (gov_tier == 0) and valid_disp
+        local want_interp = (not is_integer_cadence) and active_lock
         live_cadence_on = want_interp
-        local sync_mode = want_interp and "display-resample" or "audio"
+        local sync_mode = active_lock and "display-resample" or "audio"
         prev_sync = set_prop_diff(prev_sync, "video-sync", sync_mode, false)
         prev_interp = set_prop_diff(prev_interp, "interpolation", want_interp, true)
     elseif motion_mode == "smooth120" then
@@ -1639,19 +1645,49 @@ local function meter_color(pct)
     return "&H99D334&"
 end
 
-local function draw_meter(parts, x, y, bar_w, bar_h, pct, col, label, readout)
+local function fit_text(s, max_chars)
+    local str = tostring(s or "")
+    if max_chars <= 3 or #str <= max_chars then return str end
+    return string.sub(str, 1, max_chars - 3) .. "..."
+end
+
+local function clip_tag(x0, y0, x1, y1)
+    return string.format("\\clip(%d,%d,%d,%d)", math.floor(x0), math.floor(y0), math.floor(x1), math.floor(y1))
+end
+
+local function format_decode_status(hwdec_cur, sw_queue_on, recipe_lbl)
+    local hw = tostring(hwdec_cur or ""):lower()
+    if hw ~= "" and hw ~= "no" then
+        if hw:find("videotoolbox") then return "GPU · VideoToolbox", "&H99D334&", "GPU" end
+        if hw:find("vaapi") then return "GPU · VA-API", "&H99D334&", "GPU" end
+        if hw:find("nvdec") or hw:find("cuda") then return "GPU · NVDEC", "&H99D334&", "GPU" end
+        if hw:find("d3d11") then return "GPU · D3D11", "&H99D334&", "GPU" end
+        if hw:find("vulkan") then return "GPU · Vulkan", "&H99D334&", "GPU" end
+        return "Hardware (GPU)", "&H99D334&", "GPU"
+    end
+    if sw_queue_on then
+        return "Smooth CPU Queue", "&HF8BD38&", "CPU Queue"
+    end
+    local rec = tostring(recipe_lbl or ""):lower()
+    if rec:find("exact cpu") then
+        return "Exact CPU (Ref)", "&H24BFFB&", "Exact CPU"
+    end
+    return "CPU Fallback", "&H24BFFB&", "CPU"
+end
+
+local function draw_meter(parts, x, y, label_w, bar_w, bar_h, pct, col, label, readout, clip_right)
     local p = clamp_pct(pct)
     local fill_w = math.floor((bar_w * p) / 100)
     if p > 0 and fill_w < 5 then fill_w = 5 end
     local t1 = math.floor(bar_w * 0.25)
     local t2 = math.floor(bar_w * 0.50)
     local t3 = math.floor(bar_w * 0.75)
-    -- Crisp high-contrast label with uniform font family & sizing
+    local bx = x + label_w
+    -- Crisp high-contrast label clipped strictly before the track bar
     table.insert(parts, string.format(
-        "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs16\\b1\\1c&HFAF4F0&}%s",
-        x, y - 2, hud_fn, label
+        "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&HFAF4F0&}%s",
+        x, y - 2, hud_fn, clip_tag(x, y - 6, bx - 6, y + bar_h + 10), label
     ))
-    local bx = x + 132
     -- Track background
     table.insert(parts, string.format(
         "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
@@ -1675,15 +1711,19 @@ local function draw_meter(parts, x, y, bar_w, bar_h, pct, col, label, readout)
         t2, t2 + 1, t2 + 1, bar_h, t2, bar_h,
         t3, t3 + 1, t3 + 1, bar_h, t3, bar_h
     ))
-    -- Fixed-column bold percentage + plain-English status label (uniform lining digits)
+    -- Fixed-column bold percentage + plain-English status label clipped inside column boundary
+    local pct_x = bx + bar_w + 12
+    local ro_x = pct_x + 54
     table.insert(parts, string.format(
-        "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs17\\b1\\1c%s}%d%%",
-        bx + bar_w + 14, y - 3, hud_fn, col, p
+        "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs17\\b1\\1c%s}%d%%",
+        pct_x, y - 3, hud_fn, clip_tag(pct_x, y - 6, ro_x - 4, y + bar_h + 10), col, p
     ))
-    table.insert(parts, string.format(
-        "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs16\\b0\\1c&HEDE7E2&}%s",
-        bx + bar_w + 76, y - 2, hud_fn, readout
-    ))
+    if ro_x < clip_right - 12 then
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b0\\1c&HEDE7E2&}%s",
+            ro_x, y - 2, hud_fn, clip_tag(ro_x, y - 6, clip_right, y + bar_h + 10), readout
+        ))
+    end
 end
 
 local function measure_vo_passes()
@@ -1783,6 +1823,7 @@ local function render_info_hud()
     local vbit = mp.get_property_number("video-bitrate", 0) or 0
     local hwdec = esc_ass(mp.get_property("hwdec-current", ""))
     local hw_on = (hwdec ~= "" and hwdec ~= "no")
+    local sw_queue_on = mp.get_property_bool("vd-queue-enable", false)
     local drops = (mp.get_property_number("decoder-frame-drop-count", 0) or 0) + (mp.get_property_number("frame-drop-count", 0) or 0)
     local cm = esc_ass(mp.get_property("video-params/colormatrix", "auto"))
 
@@ -1812,8 +1853,7 @@ local function render_info_hud()
     local win_badge = pip_active and "PIP FLOAT" or (mp.get_property_bool("fullscreen", false) and "FULLSCREEN" or "WINDOWED")
     local pin_badge = hud_pinned and "PINNED" or "AUTO-HIDE"
     local gov_badge = governor_tier_badge()
-    local hw_lbl = hw_on and "Hardware (GPU)" or "Software (CPU)"
-    local hw_col = hw_on and "&H99D334&" or "&H5E3FF4&"
+    local hw_lbl, hw_col, cpu_decode_tag = format_decode_status(hwdec, sw_queue_on, hud_decode_lbl)
     local drop_col = (drops > 0) and "&H24BFFB&" or "&H99D334&"
     if drops >= 15 then drop_col = "&H5E3FF4&" end
     local vol_str = muted and "Muted" or string.format("%d%%", math.floor(vol))
@@ -1879,7 +1919,7 @@ local function render_info_hud()
         cpu_pct = clamp_pct(raw_cpu)
     end
     local cpu_word = (cpu_pct >= 79 and "Heavy") or (cpu_pct >= 56 and "Busy") or (cpu_pct >= 25 and "Normal") or "Light"
-    local cpu_readout = string.format("%s (%s)", cpu_word, hw_on and "Hardware" or "Software")
+    local cpu_readout = string.format("%s (%s)", cpu_word, cpu_decode_tag)
 
     -- 2. GPU / Graphics budget (real vo-passes GPU ms vs frame deadline, or analytical fallback)
     local total_ms, shader_ms, _ = measure_vo_passes()
@@ -1970,9 +2010,45 @@ local function render_info_hud()
 
     local buf_health = (c_dur >= 12.0) and "Smooth" or ((c_dur >= 3.0) and "Fair" or "Buffering")
     local buf_col = (c_dur >= 12.0) and "&H99D334&" or ((c_dur >= 3.0) and "&H24BFFB&" or "&H5E3FF4&")
-    local prog_w = math.max(8, math.floor(1140 * math.min(1.0, math.max(0.0, pct / 100.0))))
-    local buf_w = math.max(12, math.floor(780 * math.min(1.0, c_dur / 60.0)))
     local chap_line = (chap ~= "") and chap or "Continuous Playback"
+
+    -- Aspect-ratio locked 1:1 virtual coordinate space so libass fonts never inflate in tiled/portrait windows
+    local osd_w = mp.get_property_number("osd-width", 1280) or 1280
+    local osd_h = mp.get_property_number("osd-height", 720) or 720
+    if osd_w <= 0 or osd_h <= 0 then osd_w, osd_h = 1280, 720 end
+    local aspect = math.max(0.55, math.min(2.40, osd_w / osd_h))
+    local compact = (aspect < 1.35)
+
+    local res_x, res_y, card_w, card_h, card_x, card_y, pad
+    if compact then
+        card_h = 650
+        res_x = 800
+        res_y = math.floor(res_x / aspect + 0.5)
+        if res_y < card_h + 44 then
+            local k = (card_h + 44) / res_y
+            res_x = math.floor(res_x * k + 0.5)
+            res_y = card_h + 44
+        end
+        card_w = math.min(res_x - 32, 768)
+        card_x = math.floor((res_x - card_w) / 2)
+        card_y = 20
+        pad = 22
+    else
+        res_y = 720
+        res_x = math.max(972, math.min(1728, math.floor(res_y * aspect + 0.5)))
+        card_w = math.min(res_x - 48, 1200)
+        card_h = 508
+        card_x = math.floor((res_x - card_w) / 2)
+        card_y = 20
+        pad = 24
+    end
+    hud_ov.res_x = res_x
+    hud_ov.res_y = res_y
+
+    local ix = card_x + pad
+    local iw = card_w - pad * 2
+    local ir = ix + iw
+    local prog_w = math.max(8, math.floor(iw * math.min(1.0, math.max(0.0, pct / 100.0))))
 
     -- Clean, plain-English preset & pipeline rows (distinct for Sprout vs Savage)
     local mode_badge = (is_sprout and "SPROUT · " or "SAVAGE · ") .. string.upper(esc_ass(hud_mode_lbl))
@@ -2029,100 +2105,237 @@ local function render_info_hud()
     end
 
     local parts = {}
-    -- Glass Bento Card at (x: 42..1238, y: 20..524)
-    table.insert(parts, "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H16&\\p1}m 42 20 l 1238 20 l 1238 524 l 42 524{\\p0}")
-    table.insert(parts, "{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&HF8BD38&\\p1}m 42 20 l 1238 20 l 1238 524 l 42 524{\\p0}")
+    local cx0, cy0, cx1, cy1 = card_x, card_y, card_x + card_w, card_y + card_h
+    -- Glass Bento Card
+    table.insert(parts, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H16&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", cx0, cy0, cx1, cy0, cx1, cy1, cx0, cy1))
+    table.insert(parts, string.format("{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&HF8BD38&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", cx0, cy0, cx1, cy0, cx1, cy1, cx0, cy1))
 
-    -- Header & Playback Progress
-    table.insert(parts, string.format(
-        "{\\an7\\pos(66,34)%s\\bord0\\shad0\\fs16\\b1\\1c&HF8BD38&}◈ PHAENNA INFO HUD   " ..
-        "{\\1c&H24BFFB&}[%s]  {\\1c&H99D334&}[%s]  {\\1c&HF8BD38&}[%s]  {\\1c&HFA8BA7&}[%s]  {\\1c%s}[%s]",
-        hud_fn, q_tag, win_badge, mode_badge, pin_badge, gov_col, gov_badge
-    ))
-    table.insert(parts, string.format(
-        "{\\an7\\pos(66,60)%s\\bord0\\shad0\\fs21\\b1\\1c&HFAF4F0&}%s",
-        hud_fn, mtitle
-    ))
-    table.insert(parts, string.format(
-        "{\\an7\\pos(66,90)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}%s / %s (%d%%)  ·  Speed %.2fx  ·  Chapter: {\\1c&HFAF4F0&}%s",
-        hud_fn, fmt_clock(pos), fmt_clock(dur), math.floor(pct), spd, chap_line
-    ))
-    table.insert(parts, "{\\an7\\pos(66,114)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 1140 0 l 1140 6 l 0 6{\\p0}")
-    table.insert(parts, string.format("{\\an7\\pos(66,114)\\bord0\\shad0\\1c&HF8BD38&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}", prog_w, prog_w))
-
-    -- Col 1: Video & Stream (plain English)
-    table.insert(parts, string.format("{\\an7\\pos(66,134)%s\\bord0\\shad0\\fs15\\b1\\1c&HF8BD38&}▶ VIDEO & STREAM", hud_fn))
-    table.insert(parts, string.format("{\\an7\\pos(66,158)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Quality  : {\\1c&HFAF4F0&\\b1}%s{\\b0\\1c&HC8B8A4&} · %dx%d", hud_fn, q_tag, vw, vh))
-    table.insert(parts, string.format("{\\an7\\pos(66,180)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Format   : {\\1c&H24BFFB&}%s · %s", hud_fn, clean_codec, vbit_s))
-    table.insert(parts, string.format("{\\an7\\pos(66,202)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Motion   : {\\1c&H99D334&}%s{\\1c&HC8B8A4&} (%.0fHz display)", hud_fn, fps_str, disp_fps))
-    table.insert(parts, string.format("{\\an7\\pos(66,224)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Playback : {\\1c%s}%s {\\1c&HC8B8A4&}· %s", hud_fn, drop_col, drops_lbl, color_range_lbl))
-
-    -- Col 2: Active Presets (distinct Sprout vs Savage)
-    table.insert(parts, string.format("{\\an7\\pos(446,134)%s\\bord0\\shad0\\fs15\\b1\\1c&HFA8BA7&}◈ ACTIVE PRESETS", hud_fn))
-    table.insert(parts, string.format("{\\an7\\pos(446,158)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Mode     : {\\1c&HFAF4F0&}%s", hud_fn, mode_preset_line))
-    if is_sprout then
-        table.insert(parts, string.format("{\\an7\\pos(446,180)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Visuals  : {\\1c&HF8BD38&}%s", hud_fn, shader_preset_line))
-        table.insert(parts, string.format("{\\an7\\pos(446,202)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Subtitles: {\\1c&H99D334&}%s", hud_fn, live_sub_lbl))
-        table.insert(parts, string.format("{\\an7\\pos(446,224)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Sound    : {\\1c&H24BFFB&}%s", hud_fn, audio_preset_line))
+    -- Header & Playback Progress (clipped inside card inner bounds)
+    local hdr_clip = clip_tag(ix, cy0, ir, cy1)
+    if compact then
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&HF8BD38&}◈ PHAENNA INFO HUD  " ..
+            "{\\1c&H24BFFB&}[%s] {\\1c&H99D334&}[%s] {\\1c&HF8BD38&}[%s] {\\1c%s}[%s]",
+            ix, cy0 + 14, hud_fn, hdr_clip, q_tag, win_badge, mode_badge, gov_col, gov_badge
+        ))
     else
-        table.insert(parts, string.format("{\\an7\\pos(446,180)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Shaders  : {\\1c&HF8BD38&}%s", hud_fn, shader_preset_line))
-        table.insert(parts, string.format("{\\an7\\pos(446,202)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Picture  : {\\1c&H99D334&}%s", hud_fn, pic_preset_line))
-        table.insert(parts, string.format("{\\an7\\pos(446,224)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Sound    : {\\1c&H24BFFB&}%s", hud_fn, audio_preset_line))
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs16\\b1\\1c&HF8BD38&}◈ PHAENNA INFO HUD   " ..
+            "{\\1c&H24BFFB&}[%s]  {\\1c&H99D334&}[%s]  {\\1c&HF8BD38&}[%s]  {\\1c&HFA8BA7&}[%s]  {\\1c%s}[%s]",
+            ix, cy0 + 14, hud_fn, hdr_clip, q_tag, win_badge, mode_badge, pin_badge, gov_col, gov_badge
+        ))
+    end
+    local title_max = compact and 52 or 76
+    table.insert(parts, string.format(
+        "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs%d\\b1\\1c&HFAF4F0&}%s",
+        ix, cy0 + 40, hud_fn, hdr_clip, compact and 19 or 21, fit_text(mtitle, title_max)
+    ))
+    table.insert(parts, string.format(
+        "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}%s / %s (%d%%)  ·  Speed %.2fx  ·  Chapter: {\\1c&HFAF4F0&}%s",
+        ix, cy0 + 68, hud_fn, hdr_clip, fmt_clock(pos), fmt_clock(dur), math.floor(pct), spd, fit_text(chap_line, compact and 24 or 38)
+    ))
+    table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}", ix, cy0 + 92, iw, iw))
+    table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&HF8BD38&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}", ix, cy0 + 92, prog_w, prog_w))
+
+    local function add_kv(x, y, x_right, lbl, val_col, val_txt, max_c)
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}%s: {\\1c%s}%s",
+            x, y, hud_fn, clip_tag(x, y - 4, x_right, y + 22), lbl, val_col, fit_text(val_txt, max_c)
+        ))
     end
 
-    -- Col 3: System & Health (plain English)
-    table.insert(parts, string.format("{\\an7\\pos(866,134)%s\\bord0\\shad0\\fs15\\b1\\1c&H24BFFB&}⚡ SYSTEM & HEALTH", hud_fn))
-    table.insert(parts, string.format("{\\an7\\pos(866,158)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Decoding : {\\1c%s}%s", hud_fn, hw_col, hw_lbl))
-    table.insert(parts, string.format("{\\an7\\pos(866,180)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Auto-Tune: {\\1c%s}%s", hud_fn, gov_col, autotune_detail))
-    table.insert(parts, string.format("{\\an7\\pos(866,202)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Power    : {\\1c&HF8BD38&}%s", hud_fn, host_pwr_lbl))
-    table.insert(parts, string.format("{\\an7\\pos(866,224)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}%s: {\\1c&HFAF4F0&}%s", hud_fn, pipeline_row_lbl, pipeline_row_val))
+    if compact then
+        -- Compact / Tiled Layout: Row 1 = 2 clean columns (Video & Stream | System & Health)
+        local gap = 20
+        local col_w = math.floor((iw - gap) / 2)
+        local lx, lr = ix, ix + col_w
+        local rx, rr = ix + col_w + gap, ir
+        local y1 = cy0 + 112
 
-    -- Divider
-    table.insert(parts, "{\\an7\\pos(66,256)\\bord0\\shad0\\1c&H362E28&\\p1}m 0 0 l 1140 0 l 1140 1 l 0 1{\\p0}")
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&HF8BD38&}▶ VIDEO & STREAM", lx, y1, hud_fn, clip_tag(lx, y1 - 4, lr, y1 + 22)))
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Quality  : {\\1c&HFAF4F0&\\b1}%s{\\b0\\1c&HC8B8A4&} · %dx%d", lx, y1 + 22, hud_fn, clip_tag(lx, y1 + 18, lr, y1 + 44), q_tag, vw, vh))
+        add_kv(lx, y1 + 44, lr, "Format   ", "&H24BFFB&", string.format("%s · %s", clean_codec, vbit_s), 26)
+        add_kv(lx, y1 + 66, lr, "Motion   ", "&H99D334&", string.format("%s (%.0fHz)", fps_str, disp_fps), 26)
+        add_kv(lx, y1 + 88, lr, "Playback ", drop_col, string.format("%s · %s", drops_lbl, color_range_lbl), 26)
 
-    -- Dynamic Resource & Thermal Budget Bar Charts (large, crisp, plain-English)
-    table.insert(parts, string.format(
-        "{\\an7\\pos(66,268)%s\\bord0\\shad0\\fs16\\b1\\1c&H99D334&}▣ LIVE RESOURCE & THERMAL BUDGET   " ..
-        "{\\b0\\fs15\\1c&HC8B8A4&}(%s)",
-        hud_fn, device_lbl
-    ))
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&H24BFFB&}◆ SYSTEM & HEALTH", rx, y1, hud_fn, clip_tag(rx, y1 - 4, rr, y1 + 22)))
+        add_kv(rx, y1 + 22, rr, "Decoding ", hw_col, hw_lbl, 34)
+        add_kv(rx, y1 + 44, rr, "Auto-Tune", gov_col, autotune_detail, 34)
+        add_kv(rx, y1 + 66, rr, "Power    ", "&HF8BD38&", host_pwr_lbl, 36)
+        add_kv(rx, y1 + 88, rr, pipeline_row_lbl, "&HFAF4F0&", pipeline_row_val, 36)
 
-    -- Left column charts (bar_w = 186, bar_h = 14)
-    draw_meter(parts, 66, 306, 186, 14, cpu_pct, meter_color(cpu_pct), "CPU / Decode", cpu_readout)
-    if is_sprout then
-        draw_meter(parts, 66, 344, 186, 14, gpu_pct, meter_color(gpu_pct), "Graphics", gpu_readout)
-        draw_meter(parts, 66, 382, 186, 14, smooth_pct, smooth_col, "Smoothness", smooth_readout)
+        -- Divider 1
+        local div1_y = y1 + 116
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H362E28&\\p1}m 0 0 l %d 0 l %d 1 l 0 1{\\p0}", ix, div1_y, iw, iw))
+
+        -- Row 2 = Active Presets (2x2 clean grid)
+        local y2 = div1_y + 10
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&HFA8BA7&}◈ ACTIVE PRESETS", lx, y2, hud_fn, hdr_clip))
+        add_kv(lx, y2 + 22, lr, "Mode     ", "&HFAF4F0&", mode_preset_line, 34)
+        if is_sprout then
+            add_kv(lx, y2 + 44, lr, "Visuals  ", "&HF8BD38&", shader_preset_line, 34)
+            add_kv(rx, y2 + 22, rr, "Subtitles", "&H99D334&", live_sub_lbl, 34)
+            add_kv(rx, y2 + 44, rr, "Sound    ", "&H24BFFB&", audio_preset_line, 36)
+        else
+            add_kv(lx, y2 + 44, lr, "Shaders  ", "&HF8BD38&", shader_preset_line, 34)
+            add_kv(rx, y2 + 22, rr, "Picture  ", "&H99D334&", pic_preset_line, 34)
+            add_kv(rx, y2 + 44, rr, "Sound    ", "&H24BFFB&", audio_preset_line, 36)
+        end
+
+        -- Divider 2
+        local div2_y = y2 + 74
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H362E28&\\p1}m 0 0 l %d 0 l %d 1 l 0 1{\\p0}", ix, div2_y, iw, iw))
+
+        -- Row 3 = Live Resource & Thermal Budget (dedicated device line + 6 full-width stacked meters)
+        local y3 = div2_y + 10
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&H99D334&}▣ LIVE RESOURCE & THERMAL BUDGET",
+            ix, y3, hud_fn, hdr_clip
+        ))
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs14\\b0\\1c&HC8B8A4&}%s",
+            ix, y3 + 21, hud_fn, hdr_clip, fit_text(device_lbl, 76)
+        ))
+
+        local my = y3 + 48
+        local m_step = 30
+        local m_lbl_w = 136
+        local m_bar_w = math.max(140, iw - m_lbl_w - 260)
+        draw_meter(parts, ix, my, m_lbl_w, m_bar_w, 13, cpu_pct, meter_color(cpu_pct), "CPU / Decode", cpu_readout, ir)
+        if is_sprout then
+            draw_meter(parts, ix, my + m_step, m_lbl_w, m_bar_w, 13, gpu_pct, meter_color(gpu_pct), "Graphics", gpu_readout, ir)
+            draw_meter(parts, ix, my + m_step * 2, m_lbl_w, m_bar_w, 13, smooth_pct, smooth_col, "Smoothness", smooth_readout, ir)
+        else
+            draw_meter(parts, ix, my + m_step, m_lbl_w, m_bar_w, 13, gpu_pct, meter_color(gpu_pct), "GPU Shaders", gpu_readout, ir)
+            draw_meter(parts, ix, my + m_step * 2, m_lbl_w, m_bar_w, 13, piceq_pct, meter_color(piceq_pct), "Picture EQ", piceq_readout, ir)
+        end
+        draw_meter(parts, ix, my + m_step * 3, m_lbl_w, m_bar_w, 13, therm_pct, meter_color(therm_pct), "Thermal", therm_readout, ir)
+        draw_meter(parts, ix, my + m_step * 4, m_lbl_w, m_bar_w, 13, mem_pct, meter_color(mem_pct), "Memory", ram_readout, ir)
+        draw_meter(parts, ix, my + m_step * 5, m_lbl_w, m_bar_w, 13, total_pct, meter_color(total_pct), "Overall Load", total_lbl, ir)
+
+        -- Row 4 = Buffer Ahead Bar (no emoji)
+        local by = my + m_step * 6 + 10
+        local buf_text_w = 264
+        local buf_bx = ix + buf_text_w
+        local buf_track_w = math.max(120, iw - buf_text_w)
+        local buf_w = math.max(12, math.floor(buf_track_w * math.min(1.0, c_dur / 60.0)))
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c%s}▸ Buffer: {\\b0\\1c&HFAF4F0&}%.0fs ready · {\\b1\\1c%s}%s",
+            ix, by, hud_fn, clip_tag(ix, by - 4, buf_bx - 8, by + 22), buf_col, c_dur, buf_col, buf_health
+        ))
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}", buf_bx, by + 4, buf_track_w, buf_track_w))
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}", buf_bx, by + 4, buf_col, buf_w, buf_w))
+
+        -- Footer Divider & Compact Keys
+        local fy = by + 30
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H362E28&\\p1}m 0 0 l %d 0 l %d 1 l 0 1{\\p0}", ix, fy, iw, iw))
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs14\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[i] Hide  [I] Pin  " ..
+            "{\\1c&H99D334&}[p] Float  [P] Corner  {\\1c&H24BFFB&}[g] Tune  [f] Full  {\\1c&HFA8BA7&}[F1] Stats",
+            ix, fy + 10, hud_fn, hdr_clip
+        ))
     else
-        draw_meter(parts, 66, 344, 186, 14, gpu_pct, meter_color(gpu_pct), "GPU Shaders", gpu_readout)
-        draw_meter(parts, 66, 382, 186, 14, piceq_pct, meter_color(piceq_pct), "Picture EQ", piceq_readout)
+        -- Wide Layout: 3 balanced columns + 2x3 meters, all clipped inside card bounds
+        local gap = 16
+        local c1_w = math.floor((iw - gap * 2) * 0.31)
+        local c2_w = math.floor((iw - gap * 2) * 0.35)
+        local c1_x, c1_r = ix, ix + c1_w
+        local c2_x, c2_r = c1_r + gap, c1_r + gap + c2_w
+        local c3_x, c3_r = c2_r + gap, ir
+        local y1 = cy0 + 114
+
+        -- Col 1: Video & Stream
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&HF8BD38&}▶ VIDEO & STREAM", c1_x, y1, hud_fn, clip_tag(c1_x, y1 - 4, c1_r, y1 + 22)))
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Quality  : {\\1c&HFAF4F0&\\b1}%s{\\b0\\1c&HC8B8A4&} · %dx%d", c1_x, y1 + 24, hud_fn, clip_tag(c1_x, y1 + 20, c1_r, y1 + 46), q_tag, vw, vh))
+        add_kv(c1_x, y1 + 46, c1_r, "Format   ", "&H24BFFB&", string.format("%s · %s", clean_codec, vbit_s), 28)
+        add_kv(c1_x, y1 + 68, c1_r, "Motion   ", "&H99D334&", string.format("%s (%.0fHz display)", fps_str, disp_fps), 28)
+        add_kv(c1_x, y1 + 90, c1_r, "Playback ", drop_col, string.format("%s · %s", drops_lbl, color_range_lbl), 28)
+
+        -- Col 2: Active Presets
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&HFA8BA7&}◈ ACTIVE PRESETS", c2_x, y1, hud_fn, clip_tag(c2_x, y1 - 4, c2_r, y1 + 22)))
+        add_kv(c2_x, y1 + 24, c2_r, "Mode     ", "&HFAF4F0&", mode_preset_line, 32)
+        if is_sprout then
+            add_kv(c2_x, y1 + 46, c2_r, "Visuals  ", "&HF8BD38&", shader_preset_line, 32)
+            add_kv(c2_x, y1 + 68, c2_r, "Subtitles", "&H99D334&", live_sub_lbl, 32)
+            add_kv(c2_x, y1 + 90, c2_r, "Sound    ", "&H24BFFB&", audio_preset_line, 32)
+        else
+            add_kv(c2_x, y1 + 46, c2_r, "Shaders  ", "&HF8BD38&", shader_preset_line, 32)
+            add_kv(c2_x, y1 + 68, c2_r, "Picture  ", "&H99D334&", pic_preset_line, 32)
+            add_kv(c2_x, y1 + 90, c2_r, "Sound    ", "&H24BFFB&", audio_preset_line, 32)
+        end
+
+        -- Col 3: System & Health (no lightning emoji)
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\b1\\1c&H24BFFB&}◆ SYSTEM & HEALTH", c3_x, y1, hud_fn, clip_tag(c3_x, y1 - 4, c3_r, y1 + 22)))
+        add_kv(c3_x, y1 + 24, c3_r, "Decoding ", hw_col, hw_lbl, 28)
+        add_kv(c3_x, y1 + 46, c3_r, "Auto-Tune", gov_col, autotune_detail, 28)
+        add_kv(c3_x, y1 + 68, c3_r, "Power    ", "&HF8BD38&", host_pwr_lbl, 28)
+        add_kv(c3_x, y1 + 90, c3_r, pipeline_row_lbl, "&HFAF4F0&", pipeline_row_val, 28)
+
+        -- Divider
+        local div_y = cy0 + 236
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H362E28&\\p1}m 0 0 l %d 0 l %d 1 l 0 1{\\p0}", ix, div_y, iw, iw))
+
+        -- Dynamic Resource & Thermal Budget Bar Charts (single clipped header line, never wraps)
+        local dev_max = math.max(36, math.floor((iw - 340) / 8))
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs16\\b1\\1c&H99D334&}▣ LIVE RESOURCE & THERMAL BUDGET   " ..
+            "{\\b0\\fs14\\1c&HC8B8A4&}(%s)",
+            ix, div_y + 12, hud_fn, clip_tag(ix, div_y + 8, ir, div_y + 34), fit_text(device_lbl, dev_max)
+        ))
+
+        local m_gap = 24
+        local m_col_w = math.floor((iw - m_gap) / 2)
+        local mx1, mr1 = ix, ix + m_col_w
+        local mx2, mr2 = mr1 + m_gap, ir
+        local m_lbl_w = 128
+        local m_bar_w = math.max(96, math.min(180, m_col_w - m_lbl_w - 220))
+        local my = div_y + 50
+
+        draw_meter(parts, mx1, my, m_lbl_w, m_bar_w, 14, cpu_pct, meter_color(cpu_pct), "CPU / Decode", cpu_readout, mr1)
+        if is_sprout then
+            draw_meter(parts, mx1, my + 38, m_lbl_w, m_bar_w, 14, gpu_pct, meter_color(gpu_pct), "Graphics", gpu_readout, mr1)
+            draw_meter(parts, mx1, my + 76, m_lbl_w, m_bar_w, 14, smooth_pct, smooth_col, "Smoothness", smooth_readout, mr1)
+        else
+            draw_meter(parts, mx1, my + 38, m_lbl_w, m_bar_w, 14, gpu_pct, meter_color(gpu_pct), "GPU Shaders", gpu_readout, mr1)
+            draw_meter(parts, mx1, my + 76, m_lbl_w, m_bar_w, 14, piceq_pct, meter_color(piceq_pct), "Picture EQ", piceq_readout, mr1)
+        end
+
+        draw_meter(parts, mx2, my, m_lbl_w, m_bar_w, 14, therm_pct, meter_color(therm_pct), "Thermal", therm_readout, mr2)
+        draw_meter(parts, mx2, my + 38, m_lbl_w, m_bar_w, 14, mem_pct, meter_color(mem_pct), "Memory", ram_readout, mr2)
+        draw_meter(parts, mx2, my + 76, m_lbl_w, m_bar_w, 14, total_pct, meter_color(total_pct), "Overall Load", total_lbl, mr2)
+
+        -- Buffer Ahead Bar (no lightning emoji)
+        local by = my + 120
+        local buf_text_w = 320
+        local buf_bx = ix + buf_text_w
+        local buf_track_w = math.max(160, iw - buf_text_w)
+        local buf_w = math.max(12, math.floor(buf_track_w * math.min(1.0, c_dur / 60.0)))
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs16\\b1\\1c%s}▸ Buffer: {\\b0\\1c&HFAF4F0&}%.0fs ready  ·  {\\b1\\1c%s}%s",
+            ix, by, hud_fn, clip_tag(ix, by - 4, buf_bx - 10, by + 24), buf_col, c_dur, buf_col, buf_health
+        ))
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}", buf_bx, by + 5, buf_track_w, buf_track_w))
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}", buf_bx, by + 5, buf_col, buf_w, buf_w))
+
+        -- Footer Divider & Keys
+        local fy = by + 40
+        table.insert(parts, string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H362E28&\\p1}m 0 0 l %d 0 l %d 1 l 0 1{\\p0}", ix, fy, iw, iw))
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,%d)%s%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[i] Hide  [I] Pin  " ..
+            "{\\1c&H99D334&}[p] Float  [P] Corner  {\\1c&H24BFFB&}[g] Auto-Tune  [f] Fullscreen  {\\1c&HFA8BA7&}[F1] Raw Stats",
+            ix, fy + 16, hud_fn, hdr_clip
+        ))
     end
-
-    -- Right column charts
-    draw_meter(parts, 656, 306, 186, 14, therm_pct, meter_color(therm_pct), "Thermal", therm_readout)
-    draw_meter(parts, 656, 344, 186, 14, mem_pct, meter_color(mem_pct), "Memory", ram_readout)
-    draw_meter(parts, 656, 382, 186, 14, total_pct, meter_color(total_pct), "Overall Load", total_lbl)
-
-    -- Buffer Ahead Bar (clean plain English)
-    table.insert(parts, string.format(
-        "{\\an7\\pos(66,426)%s\\bord0\\shad0\\fs16\\b1\\1c%s}⚡ Buffer: {\\b0\\1c&HFAF4F0&}%.0fs ready  ·  {\\b1\\1c%s}%s",
-        hud_fn, buf_col, c_dur, buf_col, buf_health
-    ))
-    table.insert(parts, "{\\an7\\pos(426,431)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 780 0 l 780 10 l 0 10{\\p0}")
-    table.insert(parts, string.format("{\\an7\\pos(426,431)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}", buf_col, buf_w, buf_w))
-
-    -- Footer Divider & Keys
-    table.insert(parts, "{\\an7\\pos(66,466)\\bord0\\shad0\\1c&H362E28&\\p1}m 0 0 l 1140 0 l 1140 1 l 0 1{\\p0}")
-    table.insert(parts, string.format(
-        "{\\an7\\pos(66,482)%s\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[i] Hide  [I] Pin  " ..
-        "{\\1c&H99D334&}[p] Float  [P] Corner  {\\1c&H24BFFB&}[g] Auto-Tune  [f] Fullscreen  {\\1c&HFA8BA7&}[F1] Raw Stats",
-        hud_fn
-    ))
 
     hud_ov.data = table.concat(parts, "\n")
     hud_ov:update()
 end
 
-mp.register_script_message("phaenna-set-presets", function(pic_p, aud_p, shd_p, prf_b, scl_l, deb_l, byp_s, mode_l, prof_l, ui_m, sub_l)
+mp.observe_property("osd-dimensions", "native", function()
+    if hud_visible then render_info_hud() end
+end)
+
+mp.register_script_message("phaenna-set-presets", function(pic_p, aud_p, shd_p, prf_b, scl_l, deb_l, byp_s, mode_l, prof_l, ui_m, sub_l, dec_l)
     if pic_p and pic_p ~= "" then hud_pic_preset = pic_p end
     if aud_p and aud_p ~= "" then hud_audio_preset = aud_p end
     if shd_p and shd_p ~= "" then hud_shader_preset = shd_p end
@@ -2134,6 +2347,7 @@ mp.register_script_message("phaenna-set-presets", function(pic_p, aud_p, shd_p, 
     if prof_l ~= nil then hud_profile_lbl = prof_l end
     if ui_m and ui_m ~= "" then hud_ui_mode = ui_m end
     if sub_l and sub_l ~= "" then hud_sub_lbl = sub_l end
+    if dec_l and dec_l ~= "" then hud_decode_lbl = dec_l end
     if hud_visible then render_info_hud() end
 end)
 
@@ -3177,21 +3391,32 @@ pub fn youtube_watch_url(video_id: &str) -> String {
     format!("https://www.youtube.com/watch?v={}", clean_id)
 }
 
+/// RAM-aware limits for `mpv`'s software-only decoded-frame lookahead queue (`--vd-queue-enable=yes`).
+/// Caps memory conservatively so low-RAM hosts (e.g. 4 GB Raspberry Pi) never OOM.
+pub fn sw_decode_queue_limits(ram_gb: Option<u32>) -> (&'static str, u32) {
+    match ram_gb {
+        Some(gb) if gb <= 4 => ("64MiB", 6),
+        _ => ("128MiB", 8),
+    }
+}
+
 fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
     let use_live_pipeline = opts.is_live && opts.live_mode != LiveStreamMode::Off;
-    let eff_master = if opts.performance_mode == PerformanceMode::Manual {
+    let mut eff_master = if opts.performance_mode == PerformanceMode::Manual {
         opts.manual_mastering
     } else {
         ManualMasteringConfig::from_preset(opts.performance_mode)
     };
+    eff_master.hwdec = opts.manual_mastering.hwdec;
     let (max_buf, back_buf) = if use_live_pipeline {
         opts.live_mode.demuxer_limits()
     } else {
         eff_master.demuxer_cache.limits()
     };
-    let hwdec_val = eff_master.hwdec.effective_mpv_value();
     let dev = crate::services::platform::detect_device_profile();
     let caps = crate::services::platform::detect_player_capabilities();
+    let hwdec_val = eff_master.hwdec.resolve_mpv_hwdec(dev, caps);
+    let sw_queue_active = eff_master.hwdec.wants_sw_decode_queue(dev, caps);
     let is_terminal_box = !opts.audio_headless && opts.terminal_box.is_piped_terminal();
     let is_gpu_overlay = !opts.audio_headless && opts.terminal_box.is_gpu_overlay();
     let mut flags = if opts.audio_headless {
@@ -3276,6 +3501,20 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             "audio-stream-silence=yes".to_string(),
             format!("force-media-title={}", opts.title),
         ];
+        if sw_queue_active {
+            let (q_bytes, q_samples) = sw_decode_queue_limits(dev.ram_gb);
+            f.push("vd-queue-enable=yes".to_string());
+            f.push(format!("vd-queue-max-bytes={q_bytes}"));
+            f.push(format!("vd-queue-max-samples={q_samples}"));
+        }
+        if dev.os_label == "Linux" && dev.display_server == "Wayland" {
+            if caps.has_swapchain_depth {
+                f.push("swapchain-depth=3".to_string());
+            }
+            if caps.has_wayland_content_type {
+                f.push("wayland-content-type=video".to_string());
+            }
+        }
         if is_gpu_overlay {
             f.push("border=no".to_string());
             f.push("ontop=yes".to_string());
@@ -3445,6 +3684,10 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             script_opt_parts.push(format!(
                 "phaenna_deband_lbl={}",
                 sanitize_script_opt(&hud_lbls.deband_lbl)
+            ));
+            script_opt_parts.push(format!(
+                "phaenna_decode_lbl={}",
+                sanitize_script_opt(&hud_lbls.decode_lbl)
             ));
             if let Some(gb) = dev.ram_gb {
                 script_opt_parts.push(format!("phaenna_ram_gb={gb}"));
@@ -4847,5 +5090,88 @@ mod tests {
         assert!(!sprout_args.iter().any(|a| a.starts_with("--contrast=")));
         assert!(!sprout_args.iter().any(|a| a.starts_with("--saturation=")));
         assert!(!sprout_args.iter().any(|a| a.starts_with("--sharpen=")));
+    }
+
+    #[test]
+    fn test_sw_decode_queue_limits_and_hwdec_queue_safety_in_mpv_args() {
+        assert_eq!(sw_decode_queue_limits(Some(2)), ("64MiB", 6));
+        assert_eq!(sw_decode_queue_limits(Some(4)), ("64MiB", 6));
+        assert_eq!(sw_decode_queue_limits(Some(16)), ("128MiB", 8));
+        assert_eq!(sw_decode_queue_limits(None), ("128MiB", 8));
+
+        // Verify CpuSmoothQueue forces --hwdec=no whenever --vd-queue-enable=yes is emitted
+        let mut manual = ManualMasteringConfig::from_preset(PerformanceMode::Quality);
+        manual.hwdec = crate::config::HwdecMode::CpuSmoothQueue;
+        let mut opts = PlayOptions {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "Test".to_string(),
+            local_file: None,
+            quality_format: "best".to_string(),
+            cookies_path: None,
+            mark_watched: false,
+            terminal_box: TerminalBoxVo::Off,
+            start_pos: None,
+            ipc_socket: None,
+            subtitles_enabled: false,
+            sub_lang: None,
+            sub_url: None,
+            sub_style: SubtitleStyleConfig::default(),
+            shader_mode: VideoShaderMode::Off,
+            mastering_profile: VideoMasteringProfile::StandardHd,
+            performance_mode: PerformanceMode::Quality,
+            manual_mastering: manual,
+            motion_mode: MotionMode::Cadence,
+            dub_preference: DubPreference::OriginalOnly,
+            dub_lang: "en".to_string(),
+            audio_multistreams: false,
+            audio_loudnorm: false,
+            audio_filter_chain: None,
+            is_live: false,
+            live_mode: LiveStreamMode::Off,
+            live_from_start: false,
+            live_auto_catchup: false,
+            network_mode: NetworkMode::Normal,
+            force_ipv4: false,
+            audio_headless: false,
+            music_replaygain: false,
+            auto_fullscreen: false,
+            auto_pip: false,
+            loading_art_dir: None,
+            loading_variant_idx: 0,
+            loading_channel: String::new(),
+            loading_quality: "1080p".to_string(),
+            picture: PictureGrade::default(),
+            picture_preset: PicturePreset::default(),
+            audio_eq_preset: AudioEqPreset::default(),
+            content_profile: None,
+            is_sprout: false,
+            direct_stream: None,
+        };
+        let args = build_mpv_args(&opts);
+        assert!(args.iter().any(|a| a == "--hwdec=no"));
+        if args.iter().any(|a| a == "--vd-queue-enable=yes") {
+            assert!(args.iter().any(|a| a.starts_with("--vd-queue-max-bytes=")));
+            assert!(args.iter().any(|a| a.starts_with("--vd-queue-max-samples=")));
+        }
+
+        // Verify FullGpu NEVER emits --vd-queue-enable=yes
+        opts.manual_mastering.hwdec = crate::config::HwdecMode::FullGpu;
+        let gpu_args = build_mpv_args(&opts);
+        assert!(!gpu_args.iter().any(|a| a == "--vd-queue-enable=yes"));
+        let gpu_so = gpu_args
+            .iter()
+            .find(|a| a.starts_with("--script-opts="))
+            .expect("script-opts");
+        assert!(gpu_so.contains("phaenna_decode_lbl=Full GPU (Vulkan First)"));
+
+        // Verify responsive HUD layout, accurate Decoding status, hard clipping, and zero lightning emoji
+        assert!(PHAENNA_LOADER_LUA.contains("osd-dimensions"));
+        assert!(PHAENNA_LOADER_LUA.contains("format_decode_status"));
+        assert!(PHAENNA_LOADER_LUA.contains("Smooth CPU Queue"));
+        assert!(PHAENNA_LOADER_LUA.contains("GPU · VideoToolbox"));
+        assert!(PHAENNA_LOADER_LUA.contains("GPU · VA-API"));
+        assert!(PHAENNA_LOADER_LUA.contains("local compact = (aspect < 1.35)"));
+        assert!(PHAENNA_LOADER_LUA.contains("\\clip("));
+        assert!(!PHAENNA_LOADER_LUA.contains('⚡'));
     }
 }

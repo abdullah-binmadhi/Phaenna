@@ -5350,7 +5350,7 @@ fn prepare_popup_queue(
 fn music_grid_cols(state: &AppState) -> usize {
     let total_w = crossterm::terminal::size().map(|(w, _)| w).unwrap_or(120);
     let dims = ui::music::music_layout_dims(total_w, state.music.right_drawer_open);
-    ui::music::spotify_grid_cols(dims.stage_w.saturating_sub(2))
+    ui::music::spotify_grid_cols(dims.stage_w.saturating_sub(2), state.config.music.grid_size)
 }
 
 fn go_back_music(state: &mut AppState) {
@@ -6719,6 +6719,12 @@ async fn handle_music_mouse_event(
                         state.music.right_drawer_open = !state.music.right_drawer_open;
                         state.kitty_flush_needed = true;
                     }
+                    MusicHit::CycleGridSize => {
+                        state.config.music.grid_size = state.config.music.grid_size.next();
+                        let _ = state.config.save();
+                        state.music.scroll = 0;
+                        state.kitty_flush_needed = true;
+                    }
                     MusicHit::OpenMusicSettings => {
                         state.music.settings_cursor = 0;
                         state.overlay = ActiveOverlay::MusicSettings;
@@ -6752,6 +6758,23 @@ async fn handle_music_mouse_event(
                             state.send_player_cmd(PlayerCommand::SetVolume(
                                 state.live_playback.volume,
                             ));
+                        }
+                    }
+                    MusicHit::VolumeBar => {
+                        if rect.width > 0 {
+                            let rel = (mouse.column.saturating_sub(rect.x)) as f64
+                                / (rect.width.saturating_sub(1).max(1)) as f64;
+                            let target_vol = (rel * 100.0).round().clamp(0.0, 100.0) as i64;
+                            state.live_playback.volume = target_vol;
+                            if state.live_playback.muted && target_vol > 0 {
+                                state.live_playback.muted = false;
+                                if state.has_live_ipc() {
+                                    state.send_player_cmd(PlayerCommand::ToggleMute);
+                                }
+                            }
+                            if state.has_live_ipc() {
+                                state.send_player_cmd(PlayerCommand::SetVolume(target_vol));
+                            }
                         }
                     }
                     MusicHit::ToggleMute => {
@@ -8223,11 +8246,6 @@ async fn execute_hub_action(
                 .unwrap_or(0);
             let _ = state.config.save();
         }
-        HubActionId::PlayerBackend => {
-            state.config.player = state.config.player.next_for_host();
-            let _ = state.config.save();
-            state.show_toast(format!("Player Engine: {}", state.config.player.label()));
-        }
         HubActionId::AutoFullscreen => {
             state.config.auto_fullscreen = !state.config.auto_fullscreen;
             if state.config.auto_fullscreen && state.config.auto_pip {
@@ -8778,8 +8796,23 @@ fn send_picture_grade_live(state: &AppState, grade: PictureGrade) {
         state.send_player_cmd(PlayerCommand::ApplyPictureGrade(no_native_sharp));
         state.send_player_cmd(PlayerCommand::SetFusedSharpness(sharp));
     } else {
+        state.send_player_cmd(PlayerCommand::SetFusedSharpness(0));
         state.send_player_cmd(PlayerCommand::ApplyPictureGrade(grade));
     }
+}
+
+/// Re-synchronize Picture EQ sharpness cleanly whenever shaders or performance modes change live,
+/// preventing double-sharpening (native + fused RCAS) or dropped sharpness when turning shaders Off.
+fn resync_picture_eq_for_pipeline_change(state: &AppState) {
+    if !state.has_live_ipc() || state.config.ui_mode.is_lite() {
+        return;
+    }
+    let grade = if state.live_playback.picture_bypass {
+        PictureGrade::default()
+    } else {
+        state.config.picture.active_grade()
+    };
+    send_picture_grade_live(state, grade);
 }
 
 fn send_picture_sharpness_live(state: &AppState, sharpness: i64) {
@@ -8858,6 +8891,7 @@ fn sync_live_hud_presets(state: &AppState) {
         pic_bypass: !is_sprout && state.live_playback.picture_bypass,
         ui_mode: lbls.ui_mode,
         sub_lbl: lbls.sub_lbl,
+        decode_lbl: lbls.decode_lbl,
     });
 }
 
@@ -8881,6 +8915,7 @@ fn apply_shader_mode(state: &mut AppState, mode: VideoShaderMode) {
                 state.config.performance_mode,
             ));
         }
+        resync_picture_eq_for_pipeline_change(state);
         sync_live_hud_presets(state);
         state.show_toast(format!("Live 4K Shader: {}", mode.short_label()));
     } else {
@@ -8909,6 +8944,7 @@ fn apply_performance_mode(state: &mut AppState, mode: PerformanceMode) {
                 prof,
             ));
         }
+        resync_picture_eq_for_pipeline_change(state);
         sync_live_hud_presets(state);
         state.show_toast(format!("Live Mode: {} ({})", mode.label(), mode.summary()));
     } else {
@@ -8918,7 +8954,9 @@ fn apply_performance_mode(state: &mut AppState, mode: PerformanceMode) {
 }
 
 fn seed_manual_from(state: &mut AppState, preset: PerformanceMode) {
+    let saved_hwdec = state.config.manual_mastering.hwdec;
     state.config.manual_mastering = ManualMasteringConfig::from_preset(preset);
+    state.config.manual_mastering.hwdec = saved_hwdec;
     state.config.performance_mode = PerformanceMode::Manual;
     let _ = state.config.save();
     if state.has_live_ipc() {
@@ -8928,6 +8966,7 @@ fn seed_manual_from(state: &mut AppState, preset: PerformanceMode) {
             state.config.shader_mode,
             prof,
         ));
+        resync_picture_eq_for_pipeline_change(state);
         sync_live_hud_presets(state);
     }
     state.show_toast(format!(
@@ -8950,10 +8989,10 @@ fn apply_manual_toggle(state: &mut AppState, toggle: ManualToggle) {
     }
 
     let m = &mut state.config.manual_mastering;
-    // Keep overkill / low-benefit internals locked to their optimal cool defaults.
+    // Keep overkill / low-benefit internals locked to their optimal cool defaults
+    // (preserve user's chosen Decoding Recipe `m.hwdec`).
     m.hdr_compute_peak = false;
     m.gpu_scaler = crate::config::GpuScalerMode::Spline36;
-    m.hwdec = crate::config::HwdecMode::AutoZeroCopy;
     m.codec_priority = crate::config::CodecPriority::AutoSilicon;
     let desc = match toggle {
         ManualToggle::SuperRes => {
@@ -9034,6 +9073,7 @@ fn apply_manual_toggle(state: &mut AppState, toggle: ManualToggle) {
             state.config.shader_mode,
             prof,
         ));
+        resync_picture_eq_for_pipeline_change(state);
         sync_live_hud_presets(state);
         if toggle == ManualToggle::CodecPriority {
             state.show_toast(format!("Manual | {desc} (press Enter to reload codec)"));
@@ -9433,9 +9473,12 @@ fn apply_network_mode_exact(state: &mut AppState, next: crate::config::NetworkMo
 fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
     use crate::config::{
         CodecPriority, DebandTier, DemuxerCachePreset, DynamicGovernorMode, GlslStageMode,
-        GpuScalerMode, HwdecMode, OrganicGrainTier, SuperResMode, ToneMapMode,
+        GpuScalerMode, OrganicGrainTier, SuperResMode, ToneMapMode,
     };
+    let saved_hwdec = state.config.manual_mastering.hwdec;
     state.studio.profile_dropdown_open = false;
+    state.studio.hwdec_dropdown_open = false;
+    state.studio.hwdec_guide_open = false;
     state.studio.active_profile = Some(profile);
     state.config.active_content_profile = Some(profile);
     match profile {
@@ -9451,7 +9494,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
             state.config.manual_mastering = ManualMasteringConfig {
                 super_res: SuperResMode::Off,
                 codec_priority: CodecPriority::AutoSilicon,
-                hwdec: HwdecMode::AutoZeroCopy,
+                hwdec: saved_hwdec,
                 hdr_compute_peak: false,
                 tone_map: ToneMapMode::Spline,
                 glsl_stage: GlslStageMode::Guided444,
@@ -9469,7 +9512,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
             state.config.manual_mastering = ManualMasteringConfig {
                 super_res: SuperResMode::Auto1080p,
                 codec_priority: CodecPriority::AutoSilicon,
-                hwdec: HwdecMode::AutoZeroCopy,
+                hwdec: saved_hwdec,
                 hdr_compute_peak: false,
                 tone_map: ToneMapMode::Spline,
                 glsl_stage: GlslStageMode::FullMastering,
@@ -9487,7 +9530,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
             state.config.manual_mastering = ManualMasteringConfig {
                 super_res: SuperResMode::Off,
                 codec_priority: CodecPriority::AutoSilicon,
-                hwdec: HwdecMode::AutoZeroCopy,
+                hwdec: saved_hwdec,
                 hdr_compute_peak: false,
                 tone_map: ToneMapMode::Spline,
                 glsl_stage: GlslStageMode::LightCas,
@@ -9505,7 +9548,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
             state.config.manual_mastering = ManualMasteringConfig {
                 super_res: SuperResMode::Off,
                 codec_priority: CodecPriority::AutoSilicon,
-                hwdec: HwdecMode::AutoZeroCopy,
+                hwdec: saved_hwdec,
                 hdr_compute_peak: false,
                 tone_map: ToneMapMode::Spline,
                 glsl_stage: GlslStageMode::Guided444,
@@ -9528,7 +9571,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
             state.config.manual_mastering = ManualMasteringConfig {
                 super_res: SuperResMode::Auto1080p,
                 codec_priority: CodecPriority::AutoSilicon,
-                hwdec: HwdecMode::AutoZeroCopy,
+                hwdec: saved_hwdec,
                 hdr_compute_peak: false,
                 tone_map: ToneMapMode::Bt2446a,
                 glsl_stage: GlslStageMode::FullMastering,
@@ -9562,10 +9605,29 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
             ));
         }
         state.send_player_cmd(PlayerCommand::SetMotionMode(state.config.motion_mode));
+        resync_picture_eq_for_pipeline_change(state);
         sync_live_hud_presets(state);
     }
     state.log_studio_event("MODE", format!("Profile -> {}", profile.short_label()));
     state.show_toast(format!("Content Profile: {}", profile.label()));
+}
+
+fn apply_hwdec_recipe(state: &mut AppState, mode: crate::config::HwdecMode) {
+    state.studio.hwdec_dropdown_open = false;
+    state.studio.hwdec_guide_open = false;
+    state.config.manual_mastering.hwdec = mode;
+    let _ = state.config.save();
+    let live = state.has_live_ipc();
+    if live {
+        state.send_player_cmd(PlayerCommand::SetDecodeRecipe(mode));
+        sync_live_hud_presets(state);
+    }
+    state.log_studio_event("DECODE", format!("Recipe -> {}", mode.label()));
+    if live && mode == crate::config::HwdecMode::CpuSmoothQueue {
+        state.show_toast("Decode: Smooth CPU Queue (pre-load buffer starts on next video)");
+    } else {
+        state.show_toast(format!("Decode Recipe: {}", mode.label()));
+    }
 }
 
 async fn apply_play_options_hit(
@@ -9584,6 +9646,8 @@ async fn apply_play_options_hit(
             state.studio.picture_dropdown_open = false;
             state.studio.eq_dropdown_open = false;
             state.studio.profile_dropdown_open = false;
+            state.studio.hwdec_dropdown_open = false;
+            state.studio.hwdec_guide_open = false;
             state.studio.sub_lang_dropdown_open = false;
         }
         PlayOptionsHit::FocusPane(pane) => {
@@ -9914,6 +9978,8 @@ async fn apply_play_options_hit(
         PlayOptionsHit::ToggleProfileDropdown => {
             state.studio.profile_dropdown_open = !state.studio.profile_dropdown_open;
             if state.studio.profile_dropdown_open {
+                state.studio.hwdec_dropdown_open = false;
+                state.studio.hwdec_guide_open = false;
                 state.studio.profile_dropdown_cursor = state
                     .studio
                     .active_profile
@@ -9923,6 +9989,34 @@ async fn apply_play_options_hit(
         }
         PlayOptionsHit::CloseProfileDropdown => {
             state.studio.profile_dropdown_open = false;
+        }
+        PlayOptionsHit::ToggleHwdecDropdown => {
+            state.studio.hwdec_dropdown_open = !state.studio.hwdec_dropdown_open;
+            if state.studio.hwdec_dropdown_open {
+                state.studio.profile_dropdown_open = false;
+                state.studio.hwdec_guide_open = false;
+                let cur = state.config.effective_mastering().hwdec;
+                state.studio.hwdec_dropdown_cursor = crate::config::HwdecMode::ALL
+                    .iter()
+                    .position(|&m| m == cur)
+                    .unwrap_or(0);
+            }
+        }
+        PlayOptionsHit::CloseHwdecDropdown => {
+            state.studio.hwdec_dropdown_open = false;
+        }
+        PlayOptionsHit::ApplyHwdecMode(mode) => {
+            apply_hwdec_recipe(state, mode);
+        }
+        PlayOptionsHit::ToggleHwdecGuide => {
+            state.studio.hwdec_guide_open = !state.studio.hwdec_guide_open;
+            if state.studio.hwdec_guide_open {
+                state.studio.hwdec_dropdown_open = false;
+                state.studio.profile_dropdown_open = false;
+            }
+        }
+        PlayOptionsHit::CloseHwdecGuide => {
+            state.studio.hwdec_guide_open = false;
         }
         PlayOptionsHit::TogglePictureDropdown => {
             state.studio.picture_dropdown_open = !state.studio.picture_dropdown_open;
@@ -11954,7 +12048,26 @@ async fn handle_mouse_event(
                     && mouse.row < r.y + r.height
             };
             if matches!(mouse.kind, MouseEventKind::Moved) {
-                if state.studio.profile_dropdown_open {
+                if state.studio.hwdec_dropdown_open {
+                    if let Some((_, PlayOptionsHit::ApplyHwdecMode(mode))) = state
+                        .live_playback
+                        .play_hitboxes
+                        .iter()
+                        .rev()
+                        .find(|(r, h)| {
+                            in_rect(*r) && matches!(h, PlayOptionsHit::ApplyHwdecMode(_))
+                        })
+                    {
+                        if let Some(idx) =
+                            crate::config::HwdecMode::ALL.iter().position(|m| m == mode)
+                        {
+                            if state.studio.hwdec_dropdown_cursor != idx {
+                                state.studio.hwdec_dropdown_cursor = idx;
+                                return true;
+                            }
+                        }
+                    }
+                } else if state.studio.profile_dropdown_open {
                     if let Some((_, PlayOptionsHit::ApplyContentProfile(prof))) = state
                         .live_playback
                         .play_hitboxes
@@ -12076,6 +12189,17 @@ async fn handle_mouse_event(
                 } else {
                     -1
                 };
+                if state.studio.hwdec_dropdown_open {
+                    let len = crate::config::HwdecMode::ALL.len();
+                    if len > 0 {
+                        state.studio.hwdec_dropdown_cursor = if delta > 0 {
+                            (state.studio.hwdec_dropdown_cursor + 1).min(len - 1)
+                        } else {
+                            state.studio.hwdec_dropdown_cursor.saturating_sub(1)
+                        };
+                    }
+                    return true;
+                }
                 if state.studio.profile_dropdown_open {
                     let len = ContentProfile::ALL.len();
                     if len > 0 {
@@ -15177,6 +15301,38 @@ async fn handle_overlay_key(
                 }
                 return;
             }
+            if state.studio.page == StudioPage::MasteringGpu && state.studio.hwdec_guide_open {
+                match code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q') => {
+                        state.studio.hwdec_guide_open = false;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if state.studio.page == StudioPage::MasteringGpu && state.studio.hwdec_dropdown_open {
+                let recipes = crate::config::HwdecMode::ALL;
+                match code {
+                    KeyCode::Esc => {
+                        state.studio.hwdec_dropdown_open = false;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        state.studio.hwdec_dropdown_cursor =
+                            state.studio.hwdec_dropdown_cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        state.studio.hwdec_dropdown_cursor =
+                            (state.studio.hwdec_dropdown_cursor + 1).min(recipes.len() - 1);
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        let picked = recipes
+                            [state.studio.hwdec_dropdown_cursor.min(recipes.len() - 1)];
+                        apply_hwdec_recipe(state, picked);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if state.studio.page == StudioPage::MasteringGpu && state.studio.profile_dropdown_open {
                 let profiles = ContentProfile::ALL;
                 match code {
@@ -15204,6 +15360,8 @@ async fn handle_overlay_key(
             KeyCode::Esc | KeyCode::Char('p') => {
                 state.studio.sub_lang_dropdown_open = false;
                 state.studio.profile_dropdown_open = false;
+                state.studio.hwdec_dropdown_open = false;
+                state.studio.hwdec_guide_open = false;
                 state.studio.picture_dropdown_open = false;
                 state.studio.eq_dropdown_open = false;
                 state.overlay = ActiveOverlay::None;
@@ -16522,10 +16680,12 @@ async fn handle_overlay_key(
             if state.update_modal_tab == 0 {
                 let count = crate::ui::update_modal::UPDATE_MODAL_PREVIEW_COUNT;
                 let target_preview = match code {
-                    KeyCode::Char('1') => Some(0),
-                    KeyCode::Char('2') => Some(1),
-                    KeyCode::Char('3') => Some(2),
-                    KeyCode::Char('4') => Some(3),
+                    KeyCode::Char('1') if count >= 1 => Some(0),
+                    KeyCode::Char('2') if count >= 2 => Some(1),
+                    KeyCode::Char('3') if count >= 3 => Some(2),
+                    KeyCode::Char('4') if count >= 4 => Some(3),
+                    KeyCode::Char('5') if count >= 5 => Some(4),
+                    KeyCode::Char('6') if count >= 6 => Some(5),
                     KeyCode::Left => Some((state.update_modal_preview_idx + count - 1) % count),
                     KeyCode::Right => Some((state.update_modal_preview_idx + 1) % count),
                     _ => None,

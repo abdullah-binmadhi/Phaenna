@@ -86,14 +86,19 @@ pub fn estimate_mastering_impact(cfg: &Config) -> StudioImpactEstimate {
     if cfg.audio_multistreams && cfg.performance_mode != PerformanceMode::Efficient {
         ram_mb += 90;
     }
+    if eff.hwdec == HwdecMode::CpuSmoothQueue {
+        ram_mb += 128;
+    }
 
     let mut therm: u16 = ((gpu_pct as u16) * 65) / 100;
     therm += match eff.codec_priority.resolve_for_host() {
         CodecPriority::Vp9HwFirst | CodecPriority::AutoSilicon => 4,
         CodecPriority::Av1First => 12,
     };
-    if eff.hwdec == HwdecMode::Off {
-        therm += 24;
+    match eff.hwdec {
+        HwdecMode::Off => therm += 24,
+        HwdecMode::CpuSmoothQueue => therm += 14,
+        _ => {}
     }
     if eff.hdr_compute_peak {
         therm += 8;
@@ -145,6 +150,12 @@ pub fn render_mastering_page(frame: &mut Frame, area: Rect, state: &mut AppState
     if state.studio.profile_dropdown_open {
         render_profile_dropdown(frame, area, cols[0], state);
     }
+    if state.studio.hwdec_dropdown_open {
+        render_hwdec_dropdown(frame, area, cols[0], state);
+    }
+    if state.studio.hwdec_guide_open {
+        render_hwdec_guide_popup(frame, area, state);
+    }
 }
 
 fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -166,13 +177,15 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // 0: Target Resolution (moved from deleted Stream & Net)
+            Constraint::Length(2), // 0: Target Resolution
             Constraint::Length(1), // 1: Spacer
             Constraint::Length(1), // 2: Mode pills (Eco / Balanced / Quality / Custom)
-            Constraint::Length(2), // 3: Profiles Dropdown trigger
-            Constraint::Length(4), // 4: Stretched symmetrical Resource & Thermal Budget
+            Constraint::Length(1), // 3: Profiles Dropdown trigger
+            Constraint::Length(1), // 4: Decode Recipe Dropdown + [ ! ] Guide button
             Constraint::Length(1), // 5: Spacer
-            Constraint::Min(6),    // 6: Picture Enhancement (Shaders)
+            Constraint::Length(4), // 6: Stretched symmetrical Resource & Thermal Budget
+            Constraint::Length(1), // 7: Spacer
+            Constraint::Min(5),    // 8: Picture Enhancement (Shaders)
         ])
         .split(inner);
 
@@ -270,7 +283,34 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
         hits,
     );
 
-    // 4: Stretched Symmetrical Resource & Thermal Budget
+    // 4: Decode Recipe Dropdown + [ ! ] Plain-English Guide button
+    let active_hwdec = state.config.effective_mastering().hwdec;
+    let dec_arrow = if state.studio.hwdec_dropdown_open { "▴" } else { "▾" };
+    let dec_pills = [
+        (
+            format!("[ {} {dec_arrow} ]", active_hwdec.label()),
+            Style::default()
+                .fg(if state.studio.hwdec_dropdown_open { emerald } else { cyan })
+                .add_modifier(Modifier::BOLD),
+            PlayOptionsHit::ToggleHwdecDropdown,
+        ),
+        (
+            "[ ! ]".to_string(),
+            Style::default()
+                .fg(if state.studio.hwdec_guide_open { emerald } else { amber })
+                .add_modifier(Modifier::BOLD),
+            PlayOptionsHit::ToggleHwdecGuide,
+        ),
+    ];
+    render_inline_pills(
+        frame,
+        rows[4],
+        Some((" Decode:  ", Style::default().fg(theme.text_dim))),
+        &dec_pills,
+        hits,
+    );
+
+    // 6: Stretched Symmetrical Resource & Thermal Budget
     let impact = estimate_mastering_impact(&state.config);
     let b_rows = Layout::default()
         .direction(Direction::Vertical)
@@ -280,7 +320,7 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
             Constraint::Length(1),
             Constraint::Length(1),
         ])
-        .split(rows[4]);
+        .split(rows[6]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             " Resource & Thermal Budget",
@@ -288,7 +328,7 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
         ))),
         b_rows[0],
     );
-    let bar_w = (rows[4].width as usize).saturating_sub(33).max(10);
+    let bar_w = (rows[6].width as usize).saturating_sub(33).max(10);
     let gpu_col = if impact.gpu_pct >= 75 {
         coral
     } else if impact.gpu_pct >= 45 {
@@ -339,11 +379,11 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
         b_rows[3],
     );
 
-    // 6: Picture Enhancement (Shaders)
+    // 8: Picture Enhancement (Shaders)
     let sh_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(5)])
-        .split(rows[6]);
+        .constraints([Constraint::Length(1), Constraint::Min(4)])
+        .split(rows[8]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             " Picture Enhancement (Live)",
@@ -554,7 +594,10 @@ fn render_tuning_matrix_pane(frame: &mut Frame, area: Rect, state: &mut AppState
         )),
         Line::from(""),
         Line::from(Span::styled(
-            " Hardware decoding & fast Spline36 scaling stay automatically optimized under the hood.",
+            format!(
+                " Active Decoding: {} — click [ ! ] next to Decode for a plain-English guide.",
+                eff.hwdec.label()
+            ),
             Style::default().fg(theme.text_dim),
         )),
     ];
@@ -644,4 +687,203 @@ fn render_profile_dropdown(frame: &mut Frame, canvas: Rect, pane: Rect, state: &
         ]));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_hwdec_dropdown(frame: &mut Frame, canvas: Rect, pane: Rect, state: &mut AppState) {
+    let theme = *state.base_theme();
+    let recipes = HwdecMode::ALL;
+    let active_mode = state.config.effective_mastering().hwdec;
+    let pop_w = 30u16.min(pane.width.saturating_sub(2)).max(24);
+    let pop_h = (recipes.len() as u16 + 2)
+        .min(canvas.height.saturating_sub(2))
+        .max(5);
+    let max_x = canvas.x + canvas.width.saturating_sub(pop_w);
+    let max_y = canvas.y + canvas.height.saturating_sub(pop_h);
+    let pop_x = (pane.x + 10).min(max_x);
+    let pop_y = (pane.y + 7).min(max_y);
+    let pop_rect = Rect::new(pop_x, pop_y, pop_w, pop_h);
+
+    frame.render_widget(Clear, pop_rect);
+    let blk = Block::default()
+        .title(Span::styled(
+            " ◈ Decoding Recipes ",
+            Style::default()
+                .fg(Color::Rgb(56, 189, 248))
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Rgb(56, 189, 248)));
+    let inner = blk.inner(pop_rect);
+    frame.render_widget(blk, pop_rect);
+
+    state
+        .live_playback
+        .play_hitboxes
+        .push((canvas, PlayOptionsHit::CloseHwdecDropdown));
+    state
+        .live_playback
+        .play_hitboxes
+        .push((pop_rect, PlayOptionsHit::SubLangDropdownNoop));
+
+    let visible = inner.height as usize;
+    let cur = state.studio.hwdec_dropdown_cursor.min(recipes.len().saturating_sub(1));
+    let mut lines = Vec::new();
+    for (vis_idx, (i, mode)) in recipes.iter().enumerate().take(visible).enumerate() {
+        let is_cur = i == cur;
+        let is_active = active_mode == *mode;
+        let marker = if is_cur {
+            " ▸ "
+        } else if is_active {
+            " ● "
+        } else {
+            "   "
+        };
+        let style = if is_cur {
+            Style::default()
+                .fg(Color::Rgb(52, 211, 153))
+                .add_modifier(Modifier::BOLD)
+        } else if is_active {
+            Style::default()
+                .fg(Color::Rgb(56, 189, 248))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let row_y = inner.y + vis_idx as u16;
+        state.live_playback.play_hitboxes.push((
+            Rect::new(inner.x, row_y, inner.width, 1),
+            PlayOptionsHit::ApplyHwdecMode(*mode),
+        ));
+        lines.push(Line::from(vec![
+            Span::styled(marker, style),
+            Span::styled(mode.label(), style),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_hwdec_guide_popup(frame: &mut Frame, canvas: Rect, state: &mut AppState) {
+    let theme = *state.base_theme();
+    let emerald = Color::Rgb(52, 211, 153);
+    let amber = Color::Rgb(251, 191, 36);
+    let coral = Color::Rgb(248, 113, 113);
+    let cyan = Color::Rgb(56, 189, 248);
+
+    let pop_w = 72u16.min(canvas.width.saturating_sub(4)).max(36);
+    let pop_h = 24u16.min(canvas.height.saturating_sub(2)).max(12);
+    let pop_x = canvas.x + canvas.width.saturating_sub(pop_w) / 2;
+    let pop_y = canvas.y + canvas.height.saturating_sub(pop_h) / 2;
+    let pop_rect = Rect::new(pop_x, pop_y, pop_w, pop_h);
+
+    frame.render_widget(Clear, pop_rect);
+    let blk = Block::default()
+        .title(Span::styled(
+            " ! Video Decoding Guide ",
+            Style::default().fg(amber).add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(amber));
+    let inner = blk.inner(pop_rect);
+    frame.render_widget(blk, pop_rect);
+
+    state
+        .live_playback
+        .play_hitboxes
+        .push((canvas, PlayOptionsHit::CloseHwdecGuide));
+    state
+        .live_playback
+        .play_hitboxes
+        .push((pop_rect, PlayOptionsHit::SubLangDropdownNoop));
+
+    let body_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(1)])
+        .split(inner);
+
+    let guide_lines = vec![
+        Line::from(Span::styled(
+            " What Each Option Does:",
+            Style::default().fg(cyan).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled("  • Auto Optimal: ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Best for almost everyone. Picks your built-in video chip for cool battery life, or a smooth pre-load buffer if your computer plays video on its main processor.",
+                Style::default().fg(theme.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  • Full GPU (Vulkan First): ", Style::default().fg(cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Tries your graphics card's newest video engine first. Great on modern desktop PCs; safely falls back if not supported.",
+                Style::default().fg(theme.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  • Safe Compatibility: ", Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Uses a strict, well-tested safe mode. Pick this if you ever see green flashes, black screens, or glitches.",
+                Style::default().fg(theme.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  • Smooth CPU Queue: ", Style::default().fg(amber).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Plays video on your main processor while quietly preparing a few frames ahead so busy scenes do not stutter.",
+                Style::default().fg(theme.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  • Exact CPU (Reference): ", Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Zero-shortcut processor playback for exact reference viewing. Uses the most battery and heat.",
+                Style::default().fg(theme.text),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(Span::styled(
+            " What NOT To Do (Prevent Problems):",
+            Style::default().fg(coral).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  ✗ Don't leave Exact CPU on while on battery — 4K videos will warm up fans and drain battery faster.",
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled(
+            "  ✗ Don't keep Full GPU on if a video flickers or turns green — switch back to Auto Optimal or Safe Compatibility.",
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled(
+            "  ✗ If Auto Optimal already plays smoothly, leave it alone — it adjusts automatically to your computer.",
+            Style::default().fg(theme.text),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(guide_lines).wrap(Wrap { trim: false }),
+        body_rows[0],
+    );
+
+    let close_rect = body_rows[1];
+    state
+        .live_playback
+        .play_hitboxes
+        .push((close_rect, PlayOptionsHit::CloseHwdecGuide));
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "[ Close ]",
+                Style::default().fg(amber).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  Press Esc or click anywhere outside to dismiss",
+                Style::default().fg(theme.text_dim),
+            ),
+        ]))
+        .alignment(Alignment::Center),
+        close_rect,
+    );
 }
