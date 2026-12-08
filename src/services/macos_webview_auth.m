@@ -16,6 +16,14 @@
 @property (nonatomic, assign) int readyTicks;
 @end
 
+static BOOL phaenna_is_youtube_domain(NSString *domain) {
+    if (!domain) return NO;
+    NSString *d = [[domain lowercaseString] stringByTrimmingCharactersInSet:
+                   [NSCharacterSet characterSetWithCharactersInString:@"."]];
+    return [d isEqualToString:@"youtube.com"]
+        || [d hasSuffix:@".youtube.com"];
+}
+
 static BOOL phaenna_is_google_or_yt_domain(NSString *domain) {
     if (!domain) return NO;
     NSString *d = [[domain lowercaseString] stringByTrimmingCharactersInSet:
@@ -179,22 +187,30 @@ static BOOL phaenna_is_google_or_yt_domain(NSString *domain) {
     [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
         if (self.finished) return;
 
-        BOOL hasLoginInfo = NO;
-        BOOL hasSapisid = NO;
+        BOOL hasYtLoginInfo = NO;
+        BOOL hasYtSapisid = NO;
+        BOOL hasYtSid = NO;
         NSMutableArray<NSDictionary *> *exported = [NSMutableArray array];
 
         for (NSHTTPCookie *c in cookies) {
             if (!phaenna_is_google_or_yt_domain(c.domain)) continue;
+            if (c.expiresDate && [c.expiresDate timeIntervalSinceNow] <= 0) continue;
             NSString *name = c.name ?: @"";
             NSString *value = c.value ?: @"";
             if (name.length == 0 || value.length == 0) continue;
 
-            if ([name isEqualToString:@"LOGIN_INFO"]) {
-                hasLoginInfo = YES;
-            } else if ([name isEqualToString:@"SAPISID"]
-                       || [name isEqualToString:@"__Secure-3PAPISID"]
-                       || [name isEqualToString:@"__Secure-1PAPISID"]) {
-                hasSapisid = YES;
+            if (phaenna_is_youtube_domain(c.domain)) {
+                if ([name isEqualToString:@"LOGIN_INFO"]) {
+                    hasYtLoginInfo = YES;
+                } else if ([name isEqualToString:@"SAPISID"]
+                           || [name isEqualToString:@"__Secure-3PAPISID"]
+                           || [name isEqualToString:@"__Secure-1PAPISID"]) {
+                    hasYtSapisid = YES;
+                } else if ([name isEqualToString:@"SID"]
+                           || [name isEqualToString:@"__Secure-3PSID"]
+                           || [name isEqualToString:@"__Secure-1PSID"]) {
+                    hasYtSid = YES;
+                }
             }
 
             double expires = c.expiresDate ? [c.expiresDate timeIntervalSince1970] : 0.0;
@@ -208,14 +224,15 @@ static BOOL phaenna_is_google_or_yt_domain(NSString *domain) {
             }];
         }
 
-        if (!hasLoginInfo || !hasSapisid) {
+        if (!hasYtLoginInfo || !hasYtSapisid || !hasYtSid) {
             self.readyTicks = 0;
             self.capturing = NO;
             return;
         }
 
-        // Wait one settle tick (~750ms) so trailing YouTube cookies flush before export.
-        if (self.readyTicks < 1) {
+        // Wait for YouTube page load + 2 settle ticks (~1.5s) so trailing YouTube cookies
+        // (SIDCC, __Secure-3PSIDTS, etc.) flush before export; cap wait at 4 ticks if background XHRs keep isLoading=YES.
+        if ((self.webView.isLoading && self.readyTicks < 4) || self.readyTicks < 2) {
             self.readyTicks += 1;
             self.capturing = NO;
             return;

@@ -3,7 +3,7 @@
 
 use crate::db::cache::{is_valid_yt_video_id, normalize_thumb_url, Thumbnail, VideoChapter, VideoItem};
 use crate::error::{AppError, Result};
-use crate::services::auth::{compute_sapisidhash, now_unix_secs, GoogleAccountSession, PHAENNA_USER_AGENT};
+use crate::services::auth::{now_unix_secs, GoogleAccountSession, PHAENNA_USER_AGENT};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
 use std::collections::HashSet;
@@ -67,11 +67,14 @@ pub fn apply_innertube_auth_headers(
         .header("X-YouTube-Client-Name", "1")
         .header("X-YouTube-Client-Version", INNERTUBE_CLIENT_VERSION);
 
-    if let (Some(sapisid), Some(cookie_hdr)) = (session.sapisid(), session.cookie_header()) {
-        let hash = compute_sapisidhash(sapisid, "https://www.youtube.com", now_unix_secs());
+    if let (Some(auth_hdr), Some(cookie_hdr)) = (
+        session.sapisid_authorization("https://www.youtube.com", now_unix_secs()),
+        session.cookie_header(),
+    ) {
         req = req
-            .header(AUTHORIZATION, format!("SAPISIDHASH {hash}"))
-            .header(COOKIE, cookie_hdr);
+            .header(AUTHORIZATION, auth_hdr)
+            .header(COOKIE, cookie_hdr)
+            .header("X-Goog-AuthUser", "0");
         if let Some(profile) = session.active_profile() {
             req = req.header("X-Goog-PageId", &profile.page_id);
         }
@@ -122,6 +125,81 @@ pub async fn fetch_innertube_shelf(
         .map_err(|e| AppError::Parse(format!("Invalid InnerTube JSON: {e}")))?;
 
     Ok(parse_innertube_browse_json(&root))
+}
+
+/// Fetch an unauthenticated public YouTube browse page (no cookies / no `SAPISIDHASH`).
+async fn fetch_public_innertube_browse(
+    client: &reqwest::Client,
+    browse_id: Option<&str>,
+    continuation: Option<&str>,
+) -> Result<InnerTubeShelfPage> {
+    let mut payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": INNERTUBE_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+
+    if let Some(cont) = continuation.filter(|c| !c.is_empty()) {
+        payload["continuation"] = serde_json::Value::String(cont.to_string());
+    } else if let Some(bid) = browse_id {
+        payload["browseId"] = serde_json::Value::String(bid.to_string());
+    }
+
+    let resp = client
+        .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(12))
+        .header(USER_AGENT, PHAENNA_USER_AGENT)
+        .header(CONTENT_TYPE, "application/json")
+        .header("Origin", "https://www.youtube.com")
+        .header("X-Origin", "https://www.youtube.com")
+        .header("X-YouTube-Client-Name", "1")
+        .header("X-YouTube-Client-Version", INNERTUBE_CLIENT_VERSION)
+        .json(&payload)
+        .send()
+        .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(AppError::Http(format!("Public InnerTube browse HTTP {status}")));
+    }
+
+    let root: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Parse(format!("Invalid public InnerTube JSON: {e}")))?;
+
+    Ok(parse_innertube_browse_json(&root))
+}
+
+/// Fetch a clean, unlogged-in public YouTube Home/Explore feed for Guest Mode.
+/// Never sends user cookies or account auth headers.
+pub async fn fetch_public_guest_home_feed(
+    client: &reqwest::Client,
+    continuation: Option<&str>,
+) -> Result<InnerTubeShelfPage> {
+    if let Some(tok) = continuation.filter(|c| !c.is_empty()) {
+        return fetch_public_innertube_browse(client, None, Some(tok)).await;
+    }
+
+    let mut last_err = None;
+    for browse_id in ["FEwhat_to_watch", "FEexplore", "FEtrending"] {
+        match fetch_public_innertube_browse(client, Some(browse_id), None).await {
+            Ok(page) if !page.videos.is_empty() => return Ok(page),
+            Ok(_) => continue,
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(InnerTubeShelfPage::default())
+    }
 }
 
 /// Sync a video to/from the user's real YouTube Watch Later playlist (`VLWL`).
@@ -203,14 +281,128 @@ pub async fn innertube_edit_watch_later(
 pub fn parse_innertube_browse_json(root: &serde_json::Value) -> InnerTubeShelfPage {
     let mut page = InnerTubeShelfPage::default();
     let mut seen = HashSet::new();
+    let mut fallback_continuation = None;
     collect_innertube_nodes(
         root,
         &mut page.videos,
         &mut page.watched_progress,
         &mut seen,
-        &mut page.continuation,
+        &mut fallback_continuation,
     );
+    page.continuation = extract_primary_browse_continuation(root).or(fallback_continuation);
     page
+}
+
+fn extract_continuation_item_token(cont_item: &serde_json::Value) -> Option<String> {
+    if let Some(tok) = cont_item
+        .pointer("/continuationEndpoint/continuationCommand/token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok.to_string());
+    }
+    if let Some(cmds) = cont_item
+        .pointer("/continuationEndpoint/commandExecutorCommand/commands")
+        .and_then(|v| v.as_array())
+    {
+        for cmd in cmds {
+            if let Some(tok) = cmd
+                .pointer("/continuationCommand/token")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_last_continuation_from_array(arr: &[serde_json::Value]) -> Option<String> {
+    for item in arr.iter().rev() {
+        if let Some(cont_item) = item.get("continuationItemRenderer") {
+            if let Some(tok) = extract_continuation_item_token(cont_item) {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+/// Prefer the main feed's continuation token (at the tail of `appendContinuationItemsAction`,
+/// `richGridRenderer`, `sectionListRenderer`, `itemSectionRenderer`, or `playlistVideoListRenderer`)
+/// instead of a nested shelf's continuation token that may appear earlier in the JSON tree.
+fn extract_primary_browse_continuation(root: &serde_json::Value) -> Option<String> {
+    if let Some(actions) = root
+        .get("onResponseReceivedActions")
+        .and_then(|v| v.as_array())
+    {
+        for act in actions.iter().rev() {
+            if let Some(items) = act
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .and_then(|v| v.as_array())
+            {
+                if let Some(tok) = extract_last_continuation_from_array(items) {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+
+    if let Some(tabs) = root
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+        .and_then(|v| v.as_array())
+    {
+        let selected_tab = tabs
+            .iter()
+            .find(|t| {
+                t.pointer("/tabRenderer/selected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .or_else(|| tabs.first());
+
+        if let Some(tab) = selected_tab {
+            if let Some(contents) = tab
+                .pointer("/tabRenderer/content/richGridRenderer/contents")
+                .and_then(|v| v.as_array())
+            {
+                if let Some(tok) = extract_last_continuation_from_array(contents) {
+                    return Some(tok);
+                }
+            }
+            if let Some(sections) = tab
+                .pointer("/tabRenderer/content/sectionListRenderer/contents")
+                .and_then(|v| v.as_array())
+            {
+                if let Some(tok) = extract_last_continuation_from_array(sections) {
+                    return Some(tok);
+                }
+                for sec in sections.iter().rev() {
+                    if let Some(items) = sec
+                        .pointer("/itemSectionRenderer/contents")
+                        .and_then(|v| v.as_array())
+                    {
+                        if let Some(tok) = extract_last_continuation_from_array(items) {
+                            return Some(tok);
+                        }
+                        for inner in items.iter().rev() {
+                            if let Some(pl) = inner
+                                .pointer("/playlistVideoListRenderer/contents")
+                                .and_then(|v| v.as_array())
+                            {
+                                if let Some(tok) = extract_last_continuation_from_array(pl) {
+                                    return Some(tok);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn extract_renderer_watched_pct(renderer: &serde_json::Value) -> Option<u8> {
@@ -300,14 +492,19 @@ fn collect_innertube_nodes(
                 }
             }
 
+            if let Some(cont_item) = map.get("continuationItemRenderer") {
+                if let Some(tok) = extract_continuation_item_token(cont_item) {
+                    *continuation = Some(tok);
+                }
+            }
             if continuation.is_none() {
-                if let Some(cont_item) = map.get("continuationItemRenderer") {
-                    if let Some(tok) = cont_item
-                        .pointer("/continuationEndpoint/continuationCommand/token")
-                        .and_then(|v| v.as_str())
-                    {
-                        *continuation = Some(tok.to_string());
-                    }
+                if let Some(tok) = map
+                    .get("nextContinuationData")
+                    .and_then(|v| v.get("continuation"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    *continuation = Some(tok.to_string());
                 }
             }
 
@@ -4133,5 +4330,50 @@ mod tests {
         assert!(fin.contains("state=paused"));
         assert!(fin.contains("final=1"));
         assert!(fin.contains("et=600.0&cmt=600.0"));
+    }
+
+    #[test]
+    fn test_parse_innertube_browse_prefers_primary_grid_continuation_over_nested_shelf() {
+        let payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "selected": true,
+                            "content": {
+                                "richGridRenderer": {
+                                    "contents": [
+                                        {
+                                            "richSectionRenderer": {
+                                                "content": {
+                                                    "continuationItemRenderer": {
+                                                        "continuationEndpoint": {
+                                                            "continuationCommand": { "token": "NESTED_SHELF_TOKEN" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "continuationItemRenderer": {
+                                                "continuationEndpoint": {
+                                                    "commandExecutorCommand": {
+                                                        "commands": [
+                                                            { "continuationCommand": { "token": "MAIN_GRID_TOKEN" } }
+                                                        ]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let page = parse_innertube_browse_json(&payload);
+        assert_eq!(page.continuation.as_deref(), Some("MAIN_GRID_TOKEN"));
     }
 }

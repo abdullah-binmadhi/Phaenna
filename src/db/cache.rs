@@ -529,6 +529,26 @@ pub async fn batch_upsert_feed(
     Ok(())
 }
 
+/// Remove cached feed slices and sync timestamps for the given feed keys (e.g. on sign-out or account switch).
+pub async fn clear_feed_cache(pool: &SqlitePool, feed_keys: &[&str]) -> Result<()> {
+    if feed_keys.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for key in feed_keys {
+        sqlx::query("DELETE FROM feed_entries WHERE feed_key = ?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sync_meta WHERE key = ?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub(crate) fn row_to_video(row: &sqlx::sqlite::SqliteRow) -> VideoItem {
     let id: String = row.try_get("id").unwrap_or_default();
     let channel_id: Option<String> = row.try_get("channel_id").unwrap_or(None);
@@ -831,5 +851,22 @@ mod tests {
         let urls = build_thumb_candidate_urls("dQw4w9WgXcQ", "//i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg", false);
         assert!(urls[0].starts_with("https://"));
         assert!(build_thumb_candidate_urls("PL1234567890", "", false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_clear_feed_cache_isolates_selected_feeds() {
+        let pool = init(":memory:").await.unwrap();
+        let v1 = sample_video("vid00000011", "Signed-In Rec", "ChanA");
+        let v2 = sample_video("vid00000012", "Keep Feed", "ChanB");
+        batch_upsert_feed(&pool, "recommended", &[v1], 1000).await.unwrap();
+        batch_upsert_feed(&pool, "other_feed", &[v2], 1000).await.unwrap();
+        crate::db::sync::mark_synced(&pool, "recommended", 1000).await.unwrap();
+        crate::db::sync::mark_synced(&pool, "other_feed", 1000).await.unwrap();
+
+        clear_feed_cache(&pool, &["recommended"]).await.unwrap();
+        assert!(get_feed_videos(&pool, "recommended").await.unwrap().is_empty());
+        assert!(crate::db::sync::last_synced(&pool, "recommended").await.unwrap().is_none());
+        assert_eq!(get_feed_videos(&pool, "other_feed").await.unwrap().len(), 1);
+        assert_eq!(crate::db::sync::last_synced(&pool, "other_feed").await.unwrap(), Some(1000));
     }
 }

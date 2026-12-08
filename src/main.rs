@@ -13,8 +13,8 @@ mod ui;
 use crate::api::dislike::fetch_dislikes;
 use crate::api::innertube::{
     browse_id_for_feed_key, fetch_channel_rss, fetch_channel_shorts, fetch_comment_replies,
-    fetch_innertube_shelf, fetch_innertube_video_details, fetch_search_suggestions,
-    fetch_suggested_shorts, fetch_video_card_enrichment,
+    fetch_innertube_shelf, fetch_innertube_video_details, fetch_public_guest_home_feed,
+    fetch_search_suggestions, fetch_suggested_shorts, fetch_video_card_enrichment,
     innertube_edit_watch_later, post_comment_reply, post_video_comment,
     report_youtube_watch_progress, search_innertube, send_video_vote, SearchChannelCard,
     VideoComment, VideoVote,
@@ -47,9 +47,9 @@ use crate::config::{
 };
 use crate::db::{delete_account, set_active_account, upsert_account};
 use crate::db::cache::{
-    batch_upsert_feed, build_thumb_candidate_urls, enrich_video_stats, extract_yt_url_id,
-    get_all_cached_videos, get_feed_videos, get_thumb_blob, search_cached_videos,
-    store_thumb_blob, upsert_video, VideoItem,
+    batch_upsert_feed, build_thumb_candidate_urls, clear_feed_cache, enrich_video_stats,
+    extract_yt_url_id, get_all_cached_videos, get_feed_videos, get_thumb_blob,
+    search_cached_videos, store_thumb_blob, upsert_video, VideoItem,
 };
 use crate::db::sync::{
     is_stale, last_synced, mark_synced, HISTORY, RECOMMENDED, SHORTS_SUBSCRIBED, SHORTS_SUGGESTED,
@@ -1081,10 +1081,16 @@ fn trigger_swr_feed_refreshes(
     client: &reqwest::Client,
     force: bool,
 ) {
-    let cookies = state.config.cookies_path().ok();
-    let cfg_cache = state.config.cache.clone();
     let session_opt = state.auth_vault.active_account().cloned();
+    let cookies = if session_opt.is_some() {
+        state.config.cookies_path().ok()
+    } else {
+        None
+    };
+    let cfg_cache = state.config.cache.clone();
     let congested = state.config.network_mode.is_congested();
+    let id_gen_arc = state.identity_gen.clone();
+    let expected_gen = id_gen_arc.load(std::sync::atomic::Ordering::Acquire);
 
     let jobs = [
         (Category::Recommended, RECOMMENDED, cfg_cache.recommended_ttl),
@@ -1110,6 +1116,7 @@ fn trigger_swr_feed_refreshes(
         let session_clone = session_opt.clone();
         let key_s = key.to_string();
         let url_s = url.to_string();
+        let gen_ref = id_gen_arc.clone();
 
         tokio::spawn(async move {
             let force_history = key_s == HISTORY && session_clone.is_some();
@@ -1214,10 +1221,63 @@ fn trigger_swr_feed_refreshes(
                         }
                     }
                 }
+            } else if key_s == RECOMMENDED {
+                // Guest Mode: fetch a clean, unauthenticated public Home/Explore feed (never using user cookies).
+                if let Ok(page) = fetch_public_guest_home_feed(&client_clone, None).await {
+                    next_continuation = page.continuation;
+                    fetched = page
+                        .videos
+                        .into_iter()
+                        .filter(|v| {
+                            !v.is_shorts()
+                                && !watched_set.contains(&v.id)
+                                && !watched_set.contains(v.clean_id())
+                        })
+                        .collect();
+                    if fetched.len() < 24 {
+                        if let Some(tok) = next_continuation.take() {
+                            if let Ok(page2) =
+                                fetch_public_guest_home_feed(&client_clone, Some(&tok)).await
+                            {
+                                let mut seen: HashSet<String> =
+                                    fetched.iter().map(|v| v.id.clone()).collect();
+                                for v in page2.videos {
+                                    if v.is_shorts()
+                                        || watched_set.contains(&v.id)
+                                        || watched_set.contains(v.clean_id())
+                                    {
+                                        continue;
+                                    }
+                                    if seen.insert(v.id.clone()) {
+                                        fetched.push(v);
+                                    }
+                                }
+                                next_continuation = page2.continuation;
+                            } else {
+                                next_continuation = Some(tok);
+                            }
+                        }
+                    }
+                }
             }
             if fetched.is_empty() && next_continuation.is_none() {
-                let raw = fetch_feed_range(c_clone.as_deref(), &url_s, 1, 28).await;
-                if key_s == RECOMMENDED {
+                if session_clone.is_some() {
+                    let raw = fetch_feed_range(c_clone.as_deref(), &url_s, 1, 28).await;
+                    if key_s == RECOMMENDED {
+                        fetched = raw
+                            .into_iter()
+                            .filter(|v| {
+                                !v.is_shorts()
+                                    && !watched_set.contains(&v.id)
+                                    && !watched_set.contains(v.clean_id())
+                            })
+                            .collect();
+                    } else {
+                        fetched = raw;
+                    }
+                } else if key_s == RECOMMENDED {
+                    let raw = fetch_feed_range(None, "https://www.youtube.com/feed/trending", 1, 28)
+                        .await;
                     fetched = raw
                         .into_iter()
                         .filter(|v| {
@@ -1226,12 +1286,13 @@ fn trigger_swr_feed_refreshes(
                                 && !watched_set.contains(v.clean_id())
                         })
                         .collect();
-                } else {
-                    fetched = raw;
                 }
             }
 
             let ts = now_unix();
+            if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
+            }
             if !fetched.is_empty() || !all_watched_progress.is_empty() {
                 let _ = sync_youtube_watched_items(
                     &p_clone,
@@ -1301,6 +1362,7 @@ fn trigger_swr_feed_refreshes(
         let c_sh = client.clone();
         let sess_sh = session_opt.clone();
         let ck_sh = cookies.clone();
+        let gen_sh = id_gen_arc.clone();
         tokio::spawn(async move {
             let stale = force
                 || sug_empty
@@ -1349,6 +1411,9 @@ fn trigger_swr_feed_refreshes(
                 fetched = filter_short_items(fallback);
             }
             let ts = now_unix();
+            if gen_sh.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
+            }
             if !fetched.is_empty() {
                 let _ = batch_upsert_feed(&p_sh, SHORTS_SUGGESTED, &fetched, ts).await;
                 let _ = mark_synced(&p_sh, SHORTS_SUGGESTED, ts).await;
@@ -1364,6 +1429,10 @@ fn trigger_swr_feed_refreshes(
         });
     }
 
+    if session_opt.is_none() {
+        return;
+    }
+
     let sub_shorts_empty = state.shorts_subscribed.is_empty();
     state.loading_feeds.insert(SHORTS_SUBSCRIBED.to_string());
     {
@@ -1373,6 +1442,7 @@ fn trigger_swr_feed_refreshes(
         let sess_sub = session_opt.clone();
         let sub_ttl = cfg_cache.subscriptions_ttl;
         let max_sub_ch = if congested && !force { 3 } else { 8 };
+        let gen_sub = id_gen_arc.clone();
         tokio::spawn(async move {
             let stale = force
                 || sub_shorts_empty
@@ -1399,6 +1469,9 @@ fn trigger_swr_feed_refreshes(
             )
             .await;
             let ts = now_unix();
+            if gen_sub.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
+            }
             if !fetched.is_empty() {
                 let _ = batch_upsert_feed(&p_sub, SHORTS_SUBSCRIBED, &fetched, ts).await;
                 let _ = mark_synced(&p_sub, SHORTS_SUBSCRIBED, ts).await;
@@ -2706,7 +2779,7 @@ async fn handle_app_message(
             state.login_ui.error_banner = None;
             state.login_ui.status_banner = Some(label.clone());
             state.show_toast(format!("{label} · Refreshing YouTube shelves..."));
-            reload_feeds_and_music_for_identity_change(state, pool, tx, client);
+            reload_feeds_and_music_for_identity_change(state, pool, tx, client).await;
         }
         AppMessage::AuthRefreshed(session) => {
             state.auth_vault.upsert_session(session);
@@ -7382,13 +7455,21 @@ fn maybe_trigger_infinite_scroll_for(
     state.is_fetching_more = true;
     state.last_pagination_at = Some(Instant::now());
 
+    let id_gen_arc = state.identity_gen.clone();
+    let expected_gen = id_gen_arc.load(std::sync::atomic::Ordering::Acquire);
+
     // Dedicated Shorts pagination path (Suggested via InnerTube / Subscribed across channels)
     if key == SHORTS_SUGGESTED {
         let client_clone = client.clone();
         let tx_m = tx.clone();
         let sess_opt = state.auth_vault.active_account().cloned();
         let tok_opt = state.feed_continuations.get(&key).cloned();
-        let ck = state.config.cookies_path().ok();
+        let ck = if sess_opt.is_some() {
+            state.config.cookies_path().ok()
+        } else {
+            None
+        };
+        let gen_ref = id_gen_arc.clone();
         tokio::spawn(async move {
             let mut items = Vec::new();
             let mut next_cont = tok_opt;
@@ -7415,6 +7496,9 @@ fn maybe_trigger_infinite_scroll_for(
                 let raw = search_youtube(ck.as_deref(), "#shorts", 18).await;
                 items = filter_short_items(raw);
             }
+            if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
+            }
             let _ = tx_m
                 .send(AppMessage::MoreFeedLoaded {
                     feed_key: key,
@@ -7427,14 +7511,26 @@ fn maybe_trigger_infinite_scroll_for(
     }
 
     if key == SHORTS_SUBSCRIBED {
+        if !state.auth_vault.is_authenticated() {
+            let _ = tx.try_send(AppMessage::MoreFeedLoaded {
+                feed_key: key,
+                items: Vec::new(),
+                continuation: None,
+            });
+            return;
+        }
         let client_clone = client.clone();
         let tx_m = tx.clone();
         let p_inf = pool.clone();
         let sess_opt = state.auth_vault.active_account().cloned();
+        let gen_ref = id_gen_arc.clone();
         tokio::spawn(async move {
             let items =
                 fetch_subscribed_shorts_merged(&p_inf, &client_clone, sess_opt.as_ref(), Vec::new(), 20)
                     .await;
+            if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
+            }
             let _ = tx_m
                 .send(AppMessage::MoreFeedLoaded {
                     feed_key: key,
@@ -7446,7 +7542,7 @@ fn maybe_trigger_infinite_scroll_for(
         return;
     }
 
-    // Fast path: signed-in InnerTube shelf (works even if continuation token was None after cached boot)
+    // Fast path: signed-in InnerTube shelf (with yt-dlp fallback on error or empty initial page)
     if let (Some(session), Some(browse_id)) = (
         state.auth_vault.active_account().cloned(),
         browse_id_for_feed_key(&key),
@@ -7455,11 +7551,24 @@ fn maybe_trigger_infinite_scroll_for(
         let client_clone = client.clone();
         let tx_m = tx.clone();
         let p_inf = pool.clone();
+        let cookies = state.config.cookies_path().ok();
+        let fallback_url = url.to_string();
+        let fallback_start = current_len + 1;
+        let fallback_end = fallback_start + 23;
+        let gen_ref = id_gen_arc.clone();
         tokio::spawn(async move {
+            let had_continuation = tok_opt.is_some();
             match fetch_innertube_shelf(&client_clone, &session, browse_id, tok_opt.as_deref())
                 .await
             {
-                Ok(page) => {
+                Ok(page)
+                    if !page.videos.is_empty()
+                        || page.continuation.is_some()
+                        || had_continuation =>
+                {
+                    if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                        return;
+                    }
                     let _ = sync_youtube_watched_items(
                         &p_inf,
                         &page.videos,
@@ -7468,6 +7577,46 @@ fn maybe_trigger_infinite_scroll_for(
                         now_unix(),
                     )
                     .await;
+                    let _ = tx_m
+                        .send(AppMessage::MoreFeedLoaded {
+                            feed_key: key,
+                            items: page.videos,
+                            continuation: page.continuation,
+                        })
+                        .await;
+                }
+                _ => {
+                    if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                        return;
+                    }
+                    fetch_feed_range_stream(
+                        cookies.as_deref(),
+                        fallback_url,
+                        key,
+                        fallback_start,
+                        fallback_end,
+                        tx_m,
+                    )
+                    .await;
+                }
+            }
+        });
+        return;
+    }
+
+    // Guest Mode public Home Feed pagination (no cookies / no account context)
+    if !state.auth_vault.is_authenticated() && key == RECOMMENDED {
+        let tok_opt = state.feed_continuations.get(&key).cloned();
+        let client_clone = client.clone();
+        let tx_m = tx.clone();
+        let gen_ref = id_gen_arc.clone();
+        tokio::spawn(async move {
+            let res = fetch_public_guest_home_feed(&client_clone, tok_opt.as_deref()).await;
+            if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
+            }
+            match res {
+                Ok(page) => {
                     let _ = tx_m
                         .send(AppMessage::MoreFeedLoaded {
                             feed_key: key,
@@ -7486,6 +7635,16 @@ fn maybe_trigger_infinite_scroll_for(
                         .await;
                 }
             }
+        });
+        return;
+    }
+
+    // Account-only feeds cannot be paginated in Guest Mode
+    if !state.auth_vault.is_authenticated() {
+        let _ = tx.try_send(AppMessage::MoreFeedLoaded {
+            feed_key: key,
+            items: Vec::new(),
+            continuation: None,
         });
         return;
     }
@@ -12592,7 +12751,8 @@ async fn handle_mouse_event(
                                             ));
                                             reload_feeds_and_music_for_identity_change(
                                                 state, pool, tx, client,
-                                            );
+                                            )
+                                            .await;
                                         }
                                         if acct.sapisid().is_some() && !acct.profiles_checked {
                                             spawn_brand_profile_sync(acct, tx, client, false);
@@ -12626,7 +12786,8 @@ async fn handle_mouse_event(
                                     persist_auth_vault_and_cookies(state, pool).await;
                                     reload_feeds_and_music_for_identity_change(
                                         state, pool, tx, client,
-                                    );
+                                    )
+                                    .await;
                                     state.login_ui.status_banner = Some(
                                         "Switched to Guest Mode (saved accounts preserved in vault)"
                                             .into(),
@@ -16969,7 +17130,7 @@ async fn handle_login_overlay_key(
                         if state.auth_vault.is_authenticated() {
                             state.auth_vault.switch_to_guest();
                             persist_auth_vault_and_cookies(state, pool).await;
-                            reload_feeds_and_music_for_identity_change(state, pool, tx, client);
+                            reload_feeds_and_music_for_identity_change(state, pool, tx, client).await;
                             state.login_ui.status_banner = Some(
                                 "Switched to Guest Mode (saved accounts preserved in vault)".into(),
                             );
@@ -17011,7 +17172,7 @@ async fn handle_login_overlay_key(
                                 persist_auth_vault_and_cookies(state, pool).await;
                                 state.login_ui.status_banner =
                                     Some(format!("Switched active account to {}", acct.email));
-                                reload_feeds_and_music_for_identity_change(state, pool, tx, client);
+                                reload_feeds_and_music_for_identity_change(state, pool, tx, client).await;
                                 if acct.sapisid().is_some() && !acct.profiles_checked {
                                     spawn_brand_profile_sync(acct, tx, client, false);
                                 }
@@ -17033,6 +17194,7 @@ async fn handle_login_overlay_key(
                                 .account_cursor
                                 .min(state.auth_vault.accounts.len().saturating_sub(1));
                             persist_auth_vault_and_cookies(state, pool).await;
+                            reload_feeds_and_music_for_identity_change(state, pool, tx, client).await;
                             state.login_ui.status_banner = Some(format!(
                                 "Signed out and purged credentials for {}",
                                 acct.email
@@ -17254,12 +17416,17 @@ fn spawn_brand_profile_sync(
     });
 }
 
-fn reload_feeds_and_music_for_identity_change(
+async fn reload_feeds_and_music_for_identity_change(
     state: &mut AppState,
     pool: &SqlitePool,
     tx: &mpsc::Sender<AppMessage>,
     client: &reqwest::Client,
 ) {
+    // Bump identity generation so any in-flight feed/pagination task from the previous account is discarded.
+    state
+        .identity_gen
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
     // Clear cached YouTube Music pages so the previous account/channel never bleeds through.
     state.music.home_page = None;
     state.music.library_page = None;
@@ -17268,11 +17435,35 @@ fn reload_feeds_and_music_for_identity_change(
     state.music.browse_stack.clear();
     state.music.liked_ids.clear();
 
+    // Clear stale pagination tokens, exhausted-feed locks, loading flags, and Shorts buffers across identity switches.
+    state.loading_feeds.clear();
+    state.feed_continuations.clear();
+    state.exhausted_feeds.clear();
+    state.is_fetching_more = false;
+    state.pagination_progress = None;
+    state.shorts_suggested.clear();
+    state.shorts_subscribed.clear();
+
+    // Clear SQLite cached personalized feeds so signed-out / Guest Mode never shows the previous account's videos.
+    let _ = clear_feed_cache(
+        pool,
+        &[
+            RECOMMENDED,
+            SUBSCRIPTIONS,
+            HISTORY,
+            WATCH_LATER,
+            SHORTS_SUGGESTED,
+            SHORTS_SUBSCRIBED,
+        ],
+    )
+    .await;
+
     // Clear in-memory personalized YouTube feeds so stale items from the previous channel disappear immediately.
     for (idx, (cat, vids)) in state.categories.iter_mut().enumerate() {
         if matches!(
             cat,
             Category::Recommended
+                | Category::Shorts
                 | Category::Subscriptions
                 | Category::History
                 | Category::WatchLater
@@ -17350,7 +17541,7 @@ async fn cycle_active_brand_profile(
     let banner = format!("Switched YouTube channel to {next_label}");
     state.login_ui.status_banner = Some(banner.clone());
     state.show_toast(format!("{banner} · Refreshing feeds & Music..."));
-    reload_feeds_and_music_for_identity_change(state, pool, tx, client);
+    reload_feeds_and_music_for_identity_change(state, pool, tx, client).await;
 }
 
 #[cfg(test)]

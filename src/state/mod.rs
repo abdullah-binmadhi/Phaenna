@@ -2068,6 +2068,7 @@ pub struct AppState {
 
     // In-app Google Identity Hub & vault
     pub auth_vault: AuthVault,
+    pub identity_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub login_ui: LoginUiState,
     pub music: YtmMusicState,
 
@@ -2338,6 +2339,7 @@ impl AppState {
             auth_vault: Config::auth_vault_path()
                 .map(|p| AuthVault::load_or_default(&p))
                 .unwrap_or_default(),
+            identity_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             login_ui: LoginUiState::default(),
             music,
 

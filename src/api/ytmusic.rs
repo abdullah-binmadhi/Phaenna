@@ -5,7 +5,7 @@
 use crate::db::cache::normalize_thumb_url;
 use crate::error::{AppError, Result};
 use crate::services::auth::{
-    compute_sapisidhash, now_unix_secs, GoogleAccountSession, PHAENNA_USER_AGENT,
+    now_unix_secs, GoogleAccountSession, PHAENNA_USER_AGENT,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -317,11 +317,14 @@ pub fn apply_ytm_headers(
         .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION);
 
     if let Some(session) = session_opt {
-        if let (Some(sapisid), Some(cookie_hdr)) = (session.sapisid(), session.cookie_header()) {
-            let hash = compute_sapisidhash(sapisid, YTM_ORIGIN, now_unix_secs());
+        if let (Some(auth_hdr), Some(cookie_hdr)) = (
+            session.sapisid_authorization(YTM_ORIGIN, now_unix_secs()),
+            session.cookie_header(),
+        ) {
             req = req
-                .header(AUTHORIZATION, format!("SAPISIDHASH {hash}"))
-                .header(COOKIE, cookie_hdr);
+                .header(AUTHORIZATION, auth_hdr)
+                .header(COOKIE, cookie_hdr)
+                .header("X-Goog-AuthUser", "0");
             if let Some(profile) = session.active_profile() {
                 req = req.header("X-Goog-PageId", &profile.page_id);
             }

@@ -104,7 +104,7 @@ impl AuthCapabilities {
             ("YTMusic", self.ytmusic_auth),
             ("yt-dlp", self.ytdlp_cookies),
             ("Data API", self.data_api_oauth),
-            ("Auto-Refresh", self.auto_refresh),
+            ("OAuth Refresh", self.auto_refresh),
         ]
     }
 }
@@ -235,6 +235,24 @@ impl GoogleAccountSession {
             .or_else(|| self.cookies.get("__Secure-3PAPISID"))
             .or_else(|| self.cookies.get("__Secure-1PAPISID"))
             .map(String::as_str)
+    }
+
+    /// Build the full browser-parity InnerTube `Authorization` header
+    /// (`SAPISIDHASH`, `SAPISID1PHASH`, `SAPISID3PHASH`) for `origin`.
+    pub fn sapisid_authorization(&self, origin: &str, unix_ts: i64) -> Option<String> {
+        let primary = self.sapisid()?;
+        let mut parts = Vec::with_capacity(3);
+        let h_main = compute_sapisidhash(primary, origin, unix_ts);
+        parts.push(format!("SAPISIDHASH {h_main}"));
+        if let Some(p1) = self.cookies.get("__Secure-1PAPISID") {
+            let h1 = compute_sapisidhash(p1, origin, unix_ts);
+            parts.push(format!("SAPISID1PHASH {h1}"));
+        }
+        if let Some(p3) = self.cookies.get("__Secure-3PAPISID") {
+            let h3 = compute_sapisidhash(p3, origin, unix_ts);
+            parts.push(format!("SAPISID3PHASH {h3}"));
+        }
+        Some(parts.join(" "))
     }
 
     /// Deterministic `Cookie:` header built from isolated session cookies.
@@ -718,9 +736,46 @@ fn default_token_ttl() -> i64 {
 }
 
 fn has_google_auth_cookies(jar: &HashMap<String, String>) -> bool {
-    let has_sid = jar.contains_key("SID") || jar.contains_key("__Secure-3PSID");
-    let has_sapisid = jar.contains_key("SAPISID") || jar.contains_key("__Secure-3PAPISID");
+    let has_sid = jar.contains_key("SID")
+        || jar.contains_key("__Secure-3PSID")
+        || jar.contains_key("__Secure-1PSID");
+    let has_sapisid = jar.contains_key("SAPISID")
+        || jar.contains_key("__Secure-3PAPISID")
+        || jar.contains_key("__Secure-1PAPISID");
     has_sid && has_sapisid
+}
+
+/// Priority ranking for deduplicating same-named cookies across Google/YouTube domains.
+/// YouTube InnerTube requests target `www.youtube.com`, so `.youtube.com` / `www.youtube.com`
+/// cookies must never be overwritten by `.google.com` or `accounts.google.com` cookies.
+fn cookie_domain_priority(domain: &str) -> u8 {
+    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if d == "youtube.com" || d == "www.youtube.com" {
+        3
+    } else if d.ends_with(".youtube.com") {
+        2
+    } else if d == "google.com" {
+        1
+    } else {
+        0
+    }
+}
+
+fn insert_cookie_with_priority(
+    jar: &mut HashMap<String, String>,
+    priorities: &mut HashMap<String, u8>,
+    domain: &str,
+    name: String,
+    value: String,
+) {
+    let prio = cookie_domain_priority(domain);
+    let should_insert = priorities
+        .get(&name)
+        .map_or(true, |&existing| prio >= existing);
+    if should_insert {
+        priorities.insert(name.clone(), prio);
+        jar.insert(name, value);
+    }
 }
 
 fn build_first_party_session(
@@ -832,12 +887,12 @@ pub fn parse_cdp_cookies(
     default_expiry: i64,
 ) -> (HashMap<String, String>, String) {
     let mut jar: HashMap<String, String> = HashMap::new();
+    let mut priorities: HashMap<String, u8> = HashMap::new();
     let mut lines = String::from("# Netscape HTTP Cookie File\n");
 
     for c in cdp_cookies {
         let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-        let lower_dom = domain.to_ascii_lowercase();
-        if !(lower_dom.ends_with("youtube.com") || lower_dom.ends_with("google.com")) {
+        if !is_youtube_or_google_domain(domain) {
             continue;
         }
         let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -860,7 +915,13 @@ pub fn parse_cdp_cookies(
             .filter(|&e| e > 0)
             .unwrap_or(default_expiry);
 
-        jar.insert(name.to_string(), value.to_string());
+        insert_cookie_with_priority(
+            &mut jar,
+            &mut priorities,
+            domain,
+            name.to_string(),
+            value.to_string(),
+        );
         lines.push_str(&format!(
             "{domain}\t{sub_flag}\t{path}\t{sec_flag}\t{exp}\t{name}\t{value}\n"
         ));
@@ -1557,7 +1618,9 @@ fn session_ready_from_cdp(
     jar: &HashMap<String, String>,
     urls: &[String],
 ) -> bool {
-    let still_on_accounts = urls.iter().any(|u| u.contains("accounts.google.com"));
+    let still_on_accounts = urls
+        .iter()
+        .any(|u| u.contains("accounts.google.com") || u.contains("/signin"));
     let landed_on_youtube = urls.iter().any(|u| u.contains("youtube.com"));
     !still_on_accounts
         && (landed_on_youtube || jar.contains_key("LOGIN_INFO"))
@@ -1641,12 +1704,22 @@ async fn run_chromium_popup_signin(
         };
 
         if session_ready_from_cdp(&jar, &target_urls) {
-            let _ = cdp_fetch_cookies_and_optionally_close(client, port, true, true).await;
+            // Brief settle pause so trailing YouTube cookies (SIDCC, __Secure-3PSIDTS) flush before closing.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (final_jar, final_netscape) =
+                cdp_fetch_cookies_and_optionally_close(client, port, true, true)
+                    .await
+                    .filter(|(j, _, _)| has_google_auth_cookies(j) && j.contains_key("LOGIN_INFO"))
+                    .map(|(j, n, _)| (j, n))
+                    .unwrap_or((jar, netscape));
             tokio::time::sleep(Duration::from_millis(200)).await;
             guard.shutdown();
 
-            let mut session =
-                build_first_party_session("google-account@youtube", jar, Some(netscape));
+            let mut session = build_first_party_session(
+                "google-account@youtube",
+                final_jar,
+                Some(final_netscape),
+            );
             hydrate_innertube_identity(client, &mut session).await;
             return Ok(session);
         }
@@ -1720,11 +1793,21 @@ async fn run_terminal_browser_popup_signin(
 
             if session_ready_from_cdp(&jar, &all_urls) {
                 let is_dedicated = !pre_existing_ports.contains(&port);
-                let _ =
-                    cdp_fetch_cookies_and_optionally_close(client, port, true, is_dedicated).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let (final_jar, final_netscape) =
+                    cdp_fetch_cookies_and_optionally_close(client, port, true, is_dedicated)
+                        .await
+                        .filter(|(j, _, _)| {
+                            has_google_auth_cookies(j) && j.contains_key("LOGIN_INFO")
+                        })
+                        .map(|(j, n, _)| (j, n))
+                        .unwrap_or((jar, netscape));
 
-                let mut session =
-                    build_first_party_session("google-account@youtube", jar, Some(netscape));
+                let mut session = build_first_party_session(
+                    "google-account@youtube",
+                    final_jar,
+                    Some(final_netscape),
+                );
                 hydrate_innertube_identity(client, &mut session).await;
                 return Ok(session);
             }
@@ -1793,6 +1876,7 @@ pub async fn read_gecko_cookies_sqlite(
     let _ = std::fs::remove_dir_all(&snap_dir);
 
     let mut jar: HashMap<String, String> = HashMap::new();
+    let mut priorities: HashMap<String, u8> = HashMap::new();
     let mut lines = String::from("# Netscape HTTP Cookie File\n");
     for row in rows {
         let host: String = row.try_get(0).unwrap_or_default();
@@ -1817,7 +1901,13 @@ pub async fn read_gecko_cookies_sqlite(
         let sub_flag = if host.starts_with('.') { "TRUE" } else { "FALSE" };
         let sec_flag = if is_secure != 0 { "TRUE" } else { "FALSE" };
 
-        jar.insert(name.clone(), value.clone());
+        insert_cookie_with_priority(
+            &mut jar,
+            &mut priorities,
+            &host,
+            name.clone(),
+            value.clone(),
+        );
         lines.push_str(&format!(
             "{host}\t{sub_flag}\t{path}\t{sec_flag}\t{exp}\t{name}\t{value}\n"
         ));
@@ -1914,7 +2004,7 @@ async fn run_gecko_popup_signin(
 
         if has_google_auth_cookies(&jar) && jar.contains_key("LOGIN_INFO") {
             // Brief settle pause so trailing YouTube cookies flush to WAL, then grab final snapshot.
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            tokio::time::sleep(Duration::from_millis(900)).await;
             let (final_jar, final_netscape) =
                 read_gecko_cookies_sqlite(&profile_dir, now_unix_secs() + 86_400 * 30)
                     .await
@@ -2273,6 +2363,7 @@ pub fn parse_netscape_cookie_file(
     now_unix: i64,
 ) -> std::result::Result<(HashMap<String, String>, String), String> {
     let mut jar: HashMap<String, String> = HashMap::new();
+    let mut priorities: HashMap<String, u8> = HashMap::new();
     let mut lines = String::from("# Netscape HTTP Cookie File\n");
 
     for raw_line in contents.lines() {
@@ -2323,7 +2414,13 @@ pub fn parse_netscape_cookie_file(
             "FALSE"
         };
 
-        jar.insert(name.to_string(), value.to_string());
+        insert_cookie_with_priority(
+            &mut jar,
+            &mut priorities,
+            domain,
+            name.to_string(),
+            value.to_string(),
+        );
         lines.push_str(&format!(
             "{domain}\t{norm_sub}\t{path}\t{norm_sec}\t{effective_exp}\t{name}\t{value}\n"
         ));
@@ -2985,13 +3082,12 @@ pub async fn discover_brand_profiles(
     client: &reqwest::Client,
     session: &mut GoogleAccountSession,
 ) -> bool {
-    let Some(sapisid) = session.sapisid().map(str::to_string) else {
+    let Some(auth_hdr) = session.sapisid_authorization("https://www.youtube.com", now_unix_secs()) else {
         return false;
     };
     let Some(cookie_hdr) = session.cookie_header() else {
         return false;
     };
-    let hash = compute_sapisidhash(&sapisid, "https://www.youtube.com", now_unix_secs());
     let payload = serde_json::json!({
         "context": {
             "client": {
@@ -3005,10 +3101,11 @@ pub async fn discover_brand_profiles(
         .post("https://www.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false")
         .timeout(std::time::Duration::from_secs(10))
         .header(USER_AGENT, PHAENNA_USER_AGENT)
-        .header(AUTHORIZATION, format!("SAPISIDHASH {hash}"))
+        .header(AUTHORIZATION, auth_hdr)
         .header(COOKIE, cookie_hdr)
         .header("Origin", "https://www.youtube.com")
         .header("X-Origin", "https://www.youtube.com")
+        .header("X-Goog-AuthUser", "0")
         .header("X-YouTube-Client-Name", "1")
         .header("X-YouTube-Client-Version", "2.20251015.01.00")
         .json(&payload)
@@ -3026,13 +3123,12 @@ pub async fn discover_brand_profiles(
 }
 
 async fn hydrate_innertube_identity(client: &reqwest::Client, session: &mut GoogleAccountSession) {
-    let Some(sapisid) = session.sapisid().map(str::to_string) else {
+    let Some(auth_hdr) = session.sapisid_authorization("https://www.youtube.com", now_unix_secs()) else {
         return;
     };
     let Some(cookie_hdr) = session.cookie_header() else {
         return;
     };
-    let hash = compute_sapisidhash(&sapisid, "https://www.youtube.com", now_unix_secs());
     let payload = serde_json::json!({
         "context": {
             "client": {
@@ -3047,10 +3143,11 @@ async fn hydrate_innertube_identity(client: &reqwest::Client, session: &mut Goog
     if let Ok(resp) = client
         .post("https://www.youtube.com/youtubei/v1/account/account_menu")
         .header(USER_AGENT, PHAENNA_USER_AGENT)
-        .header(AUTHORIZATION, format!("SAPISIDHASH {hash}"))
+        .header(AUTHORIZATION, auth_hdr)
         .header(COOKIE, cookie_hdr)
         .header("Origin", "https://www.youtube.com")
         .header("X-Origin", "https://www.youtube.com")
+        .header("X-Goog-AuthUser", "0")
         .header("X-YouTube-Client-Name", "1")
         .header("X-YouTube-Client-Version", "2.20251015.01.00")
         .json(&payload)
@@ -3178,6 +3275,10 @@ mod tests {
         assert!(!session_ready_from_cdp(
             &jar,
             &["https://accounts.google.com/v3/signin".to_string()]
+        ));
+        assert!(!session_ready_from_cdp(
+            &jar,
+            &["https://www.youtube.com/signin?action_handle_signin=true".to_string()]
         ));
         assert!(session_ready_from_cdp(
             &jar,
@@ -3610,5 +3711,83 @@ mod tests {
         assert!(apply_discovered_profiles(&mut sess, saw_personal, no_brands));
         assert!(sess.profiles.is_empty());
         assert!(sess.active_profile_page_id.is_none());
+    }
+
+    #[test]
+    fn test_cookie_domain_priority_prefers_youtube_over_google_for_all_parsers() {
+        // Simulate WKWebView / Chromium / Gecko returning .youtube.com BEFORE .google.com
+        let cdp_cookies = vec![
+            serde_json::json!({
+                "domain": ".youtube.com",
+                "name": "SAPISID",
+                "value": "yt_sapisid_good",
+                "path": "/",
+                "secure": true,
+                "expires": 1_900_000_000.0
+            }),
+            serde_json::json!({
+                "domain": ".youtube.com",
+                "name": "SID",
+                "value": "yt_sid_good",
+                "path": "/",
+                "secure": true,
+                "expires": 1_900_000_000.0
+            }),
+            serde_json::json!({
+                "domain": ".youtube.com",
+                "name": "LOGIN_INFO",
+                "value": "yt_login_info",
+                "path": "/",
+                "secure": true,
+                "expires": 1_900_000_000.0
+            }),
+            serde_json::json!({
+                "domain": ".google.com",
+                "name": "SAPISID",
+                "value": "google_sapisid_wrong",
+                "path": "/",
+                "secure": true,
+                "expires": 1_900_000_000.0
+            }),
+            serde_json::json!({
+                "domain": "accounts.google.com",
+                "name": "SID",
+                "value": "accounts_sid_wrong",
+                "path": "/",
+                "secure": true,
+                "expires": 1_900_000_000.0
+            }),
+            serde_json::json!({
+                "domain": "music.youtube.com",
+                "name": "SAPISID",
+                "value": "music_sapisid_lower_prio",
+                "path": "/",
+                "secure": true,
+                "expires": 1_900_000_000.0
+            }),
+        ];
+
+        let (jar, netscape) = parse_cdp_cookies(&cdp_cookies, 1_900_000_000);
+        assert_eq!(jar.get("SAPISID").map(String::as_str), Some("yt_sapisid_good"));
+        assert_eq!(jar.get("SID").map(String::as_str), Some("yt_sid_good"));
+        // Netscape jar for yt-dlp still preserves all domains separately
+        assert!(netscape.contains(".youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tyt_sapisid_good"));
+        assert!(netscape.contains(".google.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tgoogle_sapisid_wrong"));
+
+        // Same guarantee for manual Netscape Cookie Import
+        let (imp_jar, _) = parse_netscape_cookie_file(&netscape, 1_700_000_000).unwrap();
+        assert_eq!(imp_jar.get("SAPISID").map(String::as_str), Some("yt_sapisid_good"));
+        assert_eq!(imp_jar.get("SID").map(String::as_str), Some("yt_sid_good"));
+
+        // Browser-parity SAPISIDHASH + SAPISID1PHASH + SAPISID3PHASH header builder
+        let mut sess = build_first_party_session("u@example.com", jar, Some(netscape));
+        sess.cookies.insert("__Secure-1PAPISID".into(), "p1_val".into());
+        sess.cookies.insert("__Secure-3PAPISID".into(), "p3_val".into());
+        let auth_hdr = sess
+            .sapisid_authorization("https://www.youtube.com", 1_700_000_000)
+            .unwrap();
+        assert!(auth_hdr.contains("SAPISIDHASH 1700000000_"));
+        assert!(auth_hdr.contains("SAPISID1PHASH 1700000000_"));
+        assert!(auth_hdr.contains("SAPISID3PHASH 1700000000_"));
     }
 }
