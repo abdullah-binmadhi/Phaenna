@@ -5,7 +5,7 @@
           | | * | |           |  __/|  _  |/ ___ \| |___| |\  | |\  |/ ___ \
      ---  '-\---/-'  ---      |_|   |_| |_/_/   \_\_____|_| \_|_| \_/_/   \_\
        /   /  |  \   \
-          '   |   '         Fast, Ad-Free YouTube & Music App  |  v1.4
+          '   |   '         Fast, Ad-Free YouTube & Music App  |  v2.5
 ```
 
 **Phaenna** is a fast, lightweight YouTube and YouTube Music app that runs right inside your terminal—with crisp thumbnails, sharper video quality, automatic ad & sponsor skipping, built-in Karaoke mode, and a fraction of the memory a web browser uses.
@@ -111,6 +111,9 @@ Updates Phaenna and its media tools without touching your terminal:
 
 ### Raspberry Pi / Linux ARM64
 Dedicated low-RAM setup scripts are available in [docs/raspberry-pi.md](docs/raspberry-pi.md).
+
+### Apple Silicon (Asahi Linux)
+Optional hardware video decoding (Apple AVD 4K SDR & 10-bit HDR) setup notes are available in [docs/asahi-linux.md](docs/asahi-linux.md).
 
 ---
 

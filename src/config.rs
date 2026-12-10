@@ -1233,6 +1233,7 @@ impl HwdecMode {
                             "nvdec,vaapi,auto-safe"
                         }
                     }
+                    crate::services::platform::GpuVendor::Apple => "vaapi,auto-safe",
                     _ => {
                         if caps.has_vulkan {
                             "vulkan,vaapi,auto-safe"
@@ -3453,9 +3454,17 @@ mod tests {
             Some(16 * 1024 * 1024 * 1024),
             true,
         );
+        let asahi_avd = parse_linux_profile(
+            Some("VAProfileHEVCMain : VAEntrypointVLD\nVAProfileVP9Profile0 : VAEntrypointVLD\n"),
+            None,
+            Some("Apple MacBook Air (13-inch, M2, 2022) (Asahi AGX)"),
+            true,
+            Some(16 * 1024 * 1024 * 1024),
+            true,
+        );
 
         // CRITICAL SAFETY INVARIANT: vd-queue-enable is NEVER active when hwdec != "no"
-        for dev in [&mac, &win, &linux_amd, &asahi_sw] {
+        for dev in [&mac, &win, &linux_amd, &asahi_sw, &asahi_avd] {
             for mode in HwdecMode::ALL {
                 let hw = mode.resolve_mpv_hwdec(dev, &caps_full);
                 let q = mode.wants_sw_decode_queue(dev, &caps_full);
@@ -3473,6 +3482,9 @@ mod tests {
         assert!(!HwdecMode::AutoZeroCopy.wants_sw_decode_queue(&mac, &caps_full));
         assert_eq!(HwdecMode::FullGpu.resolve_mpv_hwdec(&win, &caps_full), "vulkan,d3d11va,auto-safe");
         assert_eq!(HwdecMode::FullGpu.resolve_mpv_hwdec(&linux_amd, &caps_full), "vulkan,vaapi,auto-safe");
+        assert_eq!(HwdecMode::AutoZeroCopy.resolve_mpv_hwdec(&asahi_avd, &caps_full), "vaapi,auto-safe");
+        assert_eq!(HwdecMode::FullGpu.resolve_mpv_hwdec(&asahi_avd, &caps_full), "vaapi,auto-safe");
+        assert!(!HwdecMode::AutoZeroCopy.wants_sw_decode_queue(&asahi_avd, &caps_full));
         assert_eq!(HwdecMode::AutoZeroCopy.resolve_mpv_hwdec(&asahi_sw, &caps_full), "no");
         assert!(HwdecMode::AutoZeroCopy.wants_sw_decode_queue(&asahi_sw, &caps_full));
         assert!(HwdecMode::CpuSmoothQueue.wants_sw_decode_queue(&mac, &caps_full));

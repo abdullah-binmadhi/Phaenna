@@ -514,14 +514,17 @@ pub fn parse_linux_profile(
     let (hwdec, gpu_api) = match vendor {
         GpuVendor::Nvidia => ("nvdec,vulkan,vaapi,auto-safe", "vulkan"),
         GpuVendor::Amd | GpuVendor::Intel => ("vaapi,vulkan,auto-safe", "vulkan"),
-        GpuVendor::Apple => (
-            if hw_vp9 || hw_hevc {
-                "vaapi,vulkan,auto-safe"
+        GpuVendor::Apple => {
+            if hw_av1 || hw_vp9 || hw_hevc {
+                // On Asahi Linux (Apple AVD + asahi-va-driver), Vulkan DMABUF import
+                // misreads the NV12/P010 UV chroma plane offset (green/magenta shifted
+                // colors), whereas OpenGL uses zero-copy EGL DMABUF interop cleanly
+                // for 8-bit SDR and 10-bit HDR alike.
+                ("vaapi,auto-safe", "opengl")
             } else {
-                "auto-safe"
-            },
-            "vulkan",
-        ),
+                ("auto-safe", "vulkan")
+            }
+        }
         GpuVendor::Unknown => ("auto-safe", "auto"),
     };
 
@@ -800,10 +803,7 @@ fn probe_device_profile_uncached() -> DeviceProfile {
         let mut vainfo_out = run_cmd_stdout("vainfo", &[]);
         // If a V4L2-Request / Asahi VA-API driver exists on disk but `vainfo` isn't installed,
         // synthesize VP9/HEVC readiness so Apple AVD hardware decode activates automatically.
-        if vainfo_out.is_none()
-            && (std::path::Path::new("/usr/lib/dri/v4l2_request_drv_video.so").exists()
-                || std::path::Path::new("/usr/lib/dri/asahi_drv_video.so").exists())
-        {
+        if vainfo_out.is_none() && linux_has_asahi_va_driver() {
             vainfo_out = Some(
                 "VAProfileVP9Profile0 : VAEntrypointVLD\nVAProfileHEVCMain : VAEntrypointVLD\n"
                     .to_string(),
@@ -890,6 +890,30 @@ fn probe_device_profile_uncached() -> DeviceProfile {
             is_laptop_or_handheld: false,
         }
     }
+}
+
+#[allow(dead_code)]
+fn has_asahi_va_driver_in_dirs(dirs: &[std::path::PathBuf]) -> bool {
+    const NAMES: [&str; 2] = ["asahi_drv_video.so", "v4l2_request_drv_video.so"];
+    dirs.iter()
+        .any(|dir| NAMES.iter().any(|name| dir.join(name).exists()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_asahi_va_driver() -> bool {
+    let mut dirs = Vec::new();
+    if let Some(custom) = std::env::var_os("LIBVA_DRIVERS_PATH") {
+        dirs.extend(std::env::split_paths(&custom));
+    }
+    for std_dir in [
+        "/usr/lib/dri",
+        "/usr/lib64/dri",
+        "/usr/lib/aarch64-linux-gnu/dri",
+        "/usr/lib/x86_64-linux-gnu/dri",
+    ] {
+        dirs.push(std::path::PathBuf::from(std_dir));
+    }
+    has_asahi_va_driver_in_dirs(&dirs)
 }
 
 #[cfg(target_os = "linux")]
@@ -1322,6 +1346,26 @@ mod tests {
         assert_eq!(caps_vk.effective_gpu_api(&asahi), "vulkan");
         caps_vk.has_vulkan = false;
         assert_eq!(caps_vk.effective_gpu_api(&asahi), "opengl");
+
+        // When Asahi AVD VA-API is available, prefer OpenGL zero-copy EGL DMABUF interop
+        // so NV12/P010 chroma planes render accurately without Vulkan UV-offset artifacts.
+        let asahi_avd = parse_linux_profile(
+            Some("VAProfileHEVCMain : VAEntrypointVLD\nVAProfileVP9Profile0 : VAEntrypointVLD\nVAProfileVP9Profile2 : VAEntrypointVLD\n"),
+            None,
+            Some("Apple MacBook Air (13-inch, M2, 2022) (Asahi AGX)"),
+            true,
+            Some(16 * 1024 * 1024 * 1024),
+            true,
+        );
+        assert_eq!(asahi_avd.gpu_vendor, GpuVendor::Apple);
+        assert!(asahi_avd.has_any_hw_decode());
+        assert!(asahi_avd.hw_vp9_decode);
+        assert!(asahi_avd.hw_hevc_decode);
+        assert!(!asahi_avd.hw_av1_decode);
+        assert_eq!(asahi_avd.recommended_hwdec, "vaapi,auto-safe");
+        assert_eq!(asahi_avd.recommended_gpu_api, "opengl");
+        caps_vk.has_vulkan = true;
+        assert_eq!(caps_vk.effective_gpu_api(&asahi_avd), "opengl");
     }
 
     #[test]
@@ -1426,5 +1470,37 @@ mod tests {
         assert_eq!(warm_m2.heatpipe_watts, Some(7.2));
         let hot_m2 = apply_heatpipe_power_watts(cool_batt, Some(11.5));
         assert_eq!(hot_m2.thermal_level, ThermalLevel::Serious);
+    }
+
+    #[test]
+    fn test_has_asahi_va_driver_in_dirs_multi_distro() {
+        let base = std::env::temp_dir().join(format!(
+            "phaenna_dri_probe_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let arch_dir = base.join("usr/lib/dri");
+        let fedora_dir = base.join("usr/lib64/dri");
+        let debian_dir = base.join("usr/lib/aarch64-linux-gnu/dri");
+        std::fs::create_dir_all(&arch_dir).unwrap();
+        std::fs::create_dir_all(&fedora_dir).unwrap();
+        std::fs::create_dir_all(&debian_dir).unwrap();
+
+        let all_dirs = [arch_dir.clone(), fedora_dir.clone(), debian_dir.clone()];
+        assert!(!has_asahi_va_driver_in_dirs(&all_dirs));
+
+        // Simulate Fedora Asahi /usr/lib64/dri/asahi_drv_video.so
+        let fedora_so = fedora_dir.join("asahi_drv_video.so");
+        std::fs::write(&fedora_so, b"").unwrap();
+        assert!(has_asahi_va_driver_in_dirs(&all_dirs));
+        std::fs::remove_file(&fedora_so).unwrap();
+        assert!(!has_asahi_va_driver_in_dirs(&all_dirs));
+
+        // Simulate Debian/Ubuntu ARM64 /usr/lib/aarch64-linux-gnu/dri/v4l2_request_drv_video.so
+        let debian_so = debian_dir.join("v4l2_request_drv_video.so");
+        std::fs::write(&debian_so, b"").unwrap();
+        assert!(has_asahi_va_driver_in_dirs(&all_dirs));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

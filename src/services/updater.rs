@@ -95,6 +95,7 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
     "[NEW] Smart Video Decoding Recipes & Adaptive Tiled HUD: Open Studio [p] -> [2] Quality & GPU for 5 one-click decoding presets + built-in [ ! ] Guide, and press [i] in mpv for a HUD that reshapes live across Hyprland, Sway, KDE, GNOME, macOS, and Windows.",
     "[NEW] YouTube Music Grid Toggle & Clean Player Bar: Cycle [ ▣ Grid: Medium / Compact / Large ] to see more albums at once, with a tighter 2-row player deck and a full clickable Volume Slider.",
     "[IMPROVED] Honest GPU Status, Silky Playback & Clean Sign-In: Real hardware decoder telemetry (VideoToolbox, VA-API, NVDEC, D3D11, Vulkan), smoother Wayland/Linux pacing, crisp word wrapping across Settings, clean Guest Mode on sign-out, and one-step Safari WebKit sign-in on macOS.",
+    "[FIXED] Apple Silicon (Asahi Linux) Zero-Copy 4K Hardware Decode & Installer Reliability: Automatic OpenGL EGL DMABUF interop fixes green/magenta colors on Asahi AVD (4K SDR & 10-bit HDR), expands multi-distro Linux VA-API detection across Arch/Fedora/Debian/Ubuntu, adds best-effort vainfo support, and hardens Linux/Windows installers.",
 ];
 
 /// Permanent Community Shoutouts & Contributors credited in the Update Modal's Shoutouts tab.

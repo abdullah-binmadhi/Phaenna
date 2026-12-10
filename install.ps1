@@ -155,10 +155,14 @@ if (-not $PrebuiltOk) {
 }
 
 Write-Step "Running dependency check (phaenna doctor)..."
-if (Test-Path $InstalledExe) {
-    & $InstalledExe doctor
-} else {
-    phaenna doctor
+try {
+    if (Test-Path $InstalledExe) {
+        & $InstalledExe doctor
+    } else {
+        phaenna doctor
+    }
+} catch {
+    Write-Warning "phaenna doctor reported missing optional dependencies."
 }
 
 Write-Host "`nInstallation complete! Open WezTerm, Rio, or Windows Terminal and run: phaenna" -ForegroundColor Green

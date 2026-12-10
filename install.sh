@@ -41,6 +41,19 @@ done
 log() { printf "\n[phaenna-setup] %s\n" "$*"; }
 warn() { printf "\n[phaenna-setup] WARNING: %s\n" "$*" >&2; }
 
+run_privileged() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  elif command -v doas >/dev/null 2>&1; then
+    doas "$@"
+  else
+    warn "Root privileges are required for: $*"
+    return 1
+  fi
+}
+
 has_gpu_terminal() {
   command -v kitty >/dev/null 2>&1 \
     || command -v wezterm >/dev/null 2>&1 \
@@ -135,29 +148,33 @@ install_arch() {
     pkgs+=(kitty)
   fi
   has_chromium_browser || pkgs+=(chromium)
-  sudo pacman -S --needed --noconfirm "${pkgs[@]}"
+  run_privileged pacman -S --needed --noconfirm "${pkgs[@]}"
+  # Optional tiny VA-API probe utility so Phaenna detects hardware decode profiles accurately.
+  run_privileged pacman -S --needed --noconfirm libva-utils >/dev/null 2>&1 || true
 }
 
 install_debian_ubuntu() {
   log "Detected Debian/Ubuntu-based Linux (apt)..."
-  local pkgs=(mpv ffmpeg git curl ca-certificates unzip)
+  local pkgs=(mpv ffmpeg git curl ca-certificates unzip python3)
   if [ "$TERMINAL_CHOICE" = "kitty" ]; then
     pkgs+=(kitty)
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
     pkgs+=(kitty)
   fi
-  sudo apt-get update
-  sudo apt-get install -y "${pkgs[@]}"
+  run_privileged apt-get update
+  run_privileged apt-get install -y "${pkgs[@]}"
+  # Optional tiny VA-API probe utility so Phaenna detects hardware decode profiles accurately.
+  run_privileged apt-get install -y vainfo >/dev/null 2>&1 || true
 
   if [ "$TERMINAL_CHOICE" = "ghostty" ] && ! command -v ghostty >/dev/null 2>&1; then
     log "Installing Ghostty..."
-    sudo apt-get install -y ghostty 2>/dev/null || \
+    run_privileged apt-get install -y ghostty 2>/dev/null || \
       warn "Ghostty is not in your default apt repo — install it from https://ghostty.org/docs/install/binary (or run with --terminal kitty)."
   fi
 
   if ! has_chromium_browser; then
     log "No Chromium-based browser detected — installing Chromium for Google Sign-In popup..."
-    sudo apt-get install -y chromium || sudo apt-get install -y chromium-browser || \
+    run_privileged apt-get install -y chromium || run_privileged apt-get install -y chromium-browser || \
       warn "Could not install Chromium via apt; install Chrome/Chromium/Brave manually for [L] Sign-In."
   fi
 
@@ -169,37 +186,44 @@ install_fedora() {
   log "Detected Fedora/RHEL-based Linux (dnf)..."
   local fver
   fver="$(rpm -E %fedora 2>/dev/null || echo '')"
+  case "$fver" in
+    ''|*[!0-9]*) fver="" ;;
+  esac
   if [ -n "$fver" ]; then
-    sudo dnf install -y \
+    run_privileged dnf install -y \
       "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${fver}.noarch.rpm" \
       "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${fver}.noarch.rpm" || true
   fi
-  sudo dnf install -y mpv yt-dlp ffmpeg git curl unzip
+  run_privileged dnf install -y mpv yt-dlp ffmpeg git curl unzip
+  # Optional tiny VA-API probe utility so Phaenna detects hardware decode profiles accurately.
+  run_privileged dnf install -y libva-utils >/dev/null 2>&1 || true
   if [ "$TERMINAL_CHOICE" = "ghostty" ]; then
-    sudo dnf install -y ghostty 2>/dev/null || \
+    run_privileged dnf install -y ghostty 2>/dev/null || \
       warn "Ghostty is not in your default Fedora repo — install it from https://ghostty.org/docs/install/binary (or run with --terminal kitty)."
   elif [ "$TERMINAL_CHOICE" = "kitty" ]; then
-    sudo dnf install -y kitty || warn "Could not install Kitty via dnf."
+    run_privileged dnf install -y kitty || warn "Could not install Kitty via dnf."
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
-    sudo dnf install -y kitty || true
+    run_privileged dnf install -y kitty || true
   fi
-  has_chromium_browser || sudo dnf install -y chromium || \
+  has_chromium_browser || run_privileged dnf install -y chromium || \
     warn "Install Chrome/Chromium/Brave manually if you plan to use [L] Sign-In."
   ensure_deno_fallback
 }
 
 install_opensuse() {
   log "Detected openSUSE Linux (zypper)..."
-  sudo zypper --non-interactive install mpv yt-dlp ffmpeg git curl unzip
+  run_privileged zypper --non-interactive install mpv yt-dlp ffmpeg git curl unzip
+  # Optional tiny VA-API probe utility so Phaenna detects hardware decode profiles accurately.
+  run_privileged zypper --non-interactive install libva-utils >/dev/null 2>&1 || true
   if [ "$TERMINAL_CHOICE" = "ghostty" ]; then
-    sudo zypper --non-interactive install ghostty 2>/dev/null || \
+    run_privileged zypper --non-interactive install ghostty 2>/dev/null || \
       warn "Ghostty is not in your default openSUSE repo — install it from https://ghostty.org/docs/install/binary (or run with --terminal kitty)."
   elif [ "$TERMINAL_CHOICE" = "kitty" ]; then
-    sudo zypper --non-interactive install kitty || warn "Could not install Kitty via zypper."
+    run_privileged zypper --non-interactive install kitty || warn "Could not install Kitty via zypper."
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
-    sudo zypper --non-interactive install kitty || true
+    run_privileged zypper --non-interactive install kitty || true
   fi
-  has_chromium_browser || sudo zypper --non-interactive install chromium || \
+  has_chromium_browser || run_privileged zypper --non-interactive install chromium || \
     warn "Install Chrome/Chromium/Brave manually if you plan to use [L] Sign-In."
   ensure_deno_fallback
 }
@@ -215,21 +239,23 @@ install_nix() {
     pkgs+=(nixpkgs#kitty)
   fi
   has_chromium_browser || pkgs+=(nixpkgs#chromium)
-  nix profile install "${pkgs[@]}"
+  nix --extra-experimental-features "nix-command flakes" profile install "${pkgs[@]}"
 }
 
 install_alpine() {
   log "Detected Alpine Linux (apk)..."
-  sudo apk add --no-cache mpv yt-dlp ffmpeg git curl unzip
+  run_privileged apk add --no-cache mpv yt-dlp ffmpeg git curl unzip
+  # Optional tiny VA-API probe utility so Phaenna detects hardware decode profiles accurately.
+  run_privileged apk add --no-cache libva-utils >/dev/null 2>&1 || true
   if [ "$TERMINAL_CHOICE" = "ghostty" ]; then
-    sudo apk add --no-cache ghostty 2>/dev/null || \
+    run_privileged apk add --no-cache ghostty 2>/dev/null || \
       warn "Ghostty is not in your default Alpine repo — install it manually or run with --terminal kitty."
   elif [ "$TERMINAL_CHOICE" = "kitty" ]; then
-    sudo apk add --no-cache kitty || warn "Could not install Kitty via apk."
+    run_privileged apk add --no-cache kitty || warn "Could not install Kitty via apk."
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
-    sudo apk add --no-cache kitty || true
+    run_privileged apk add --no-cache kitty || true
   fi
-  has_chromium_browser || sudo apk add --no-cache chromium || true
+  has_chromium_browser || run_privileged apk add --no-cache chromium || true
   ensure_deno_fallback
 }
 
@@ -261,15 +287,16 @@ install_build_deps_for_source() {
   local os_name="$1"
   if [ "$os_name" = "Linux" ]; then
     if command -v pacman >/dev/null 2>&1; then
-      sudo pacman -S --needed --noconfirm base-devel rust
+      # Avoid installing pacman's `rust` package, which conflicts with `rustup`.
+      run_privileged pacman -S --needed --noconfirm base-devel
     elif command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get install -y build-essential pkg-config libsqlite3-dev libssl-dev
+      run_privileged apt-get install -y build-essential pkg-config libsqlite3-dev libssl-dev
     elif command -v dnf >/dev/null 2>&1; then
-      sudo dnf install -y gcc openssl-devel sqlite-devel
+      run_privileged dnf install -y gcc openssl-devel sqlite-devel
     elif command -v zypper >/dev/null 2>&1; then
-      sudo zypper --non-interactive install gcc sqlite3-devel libopenssl-devel
+      run_privileged zypper --non-interactive install gcc sqlite3-devel libopenssl-devel
     elif command -v apk >/dev/null 2>&1; then
-      sudo apk add --no-cache build-base sqlite-dev openssl-dev
+      run_privileged apk add --no-cache build-base sqlite-dev openssl-dev
     fi
   fi
   if [ -f "$HOME/.cargo/env" ]; then
@@ -403,7 +430,7 @@ main() {
 
   export PATH="$BIN_DIR:$HOME/.deno/bin:$HOME/.cargo/bin:$PATH"
 
-  if [ "$FROM_SOURCE" -eq 1 ] || [ -f "./Cargo.toml" ] && grep -q 'name = "phaenna"' ./Cargo.toml 2>/dev/null; then
+  if [ "$FROM_SOURCE" -eq 1 ] || { [ -f "./Cargo.toml" ] && grep -q 'name = "phaenna"' ./Cargo.toml 2>/dev/null; }; then
     install_from_source "$os_name"
   elif ! install_prebuilt_binary "$os_name" "$arch_name"; then
     warn "Prebuilt binary unavailable for ${os_name}/${arch_name}; building from source..."
