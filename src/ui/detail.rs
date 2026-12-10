@@ -77,13 +77,24 @@ fn render_sponsor_timeline_line(state: &AppState, total_secs: f64, width: usize)
         return Line::from("");
     }
     let w = width.min(48);
+    let hl_col = crate::api::sponsorblock::find_highlight_timestamp(&state.detail_sponsor_segments)
+        .map(|ts| ((ts / total_secs).clamp(0.0, 0.999) * w as f64) as usize);
     let mut spans = Vec::with_capacity(w);
     for col in 0..w {
+        if hl_col == Some(col) {
+            spans.push(Span::styled(
+                "★",
+                Style::default()
+                    .fg(Color::Rgb(251, 191, 36))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            continue;
+        }
         let frac = (col as f64 + 0.5) / w as f64;
         let t = frac * total_secs;
         let mut hit = None;
         for seg in &state.detail_sponsor_segments {
-            if t >= seg.start_time && t <= seg.end_time {
+            if seg.action_type != "poi" && t >= seg.start_time && t <= seg.end_time {
                 hit = Some(seg.category.as_str());
                 break;
             }
@@ -847,6 +858,8 @@ fn render_engagement_card(
 
     let total_dur = video.duration.unwrap_or(600) as f64;
     let sb_bar = render_sponsor_timeline_line(state, total_dur, stats_inner.width as usize);
+    let highlight_ts =
+        crate::api::sponsorblock::find_highlight_timestamp(&state.detail_sponsor_segments);
     let sb_label = if state.detail_sponsor_segments.is_empty() {
         "SponsorBlock: Clean".to_string()
     } else {
@@ -855,6 +868,37 @@ fn render_engagement_card(
             state.detail_sponsor_segments.len(),
             state.config.sponsorblock_mode.label()
         )
+    };
+
+    let sb_line = if let Some(hl_ts) = highlight_ts {
+        let mm = (hl_ts as u64) / 60;
+        let ss = (hl_ts as u64) % 60;
+        let hl_pill = format!("[ ★ Highlight {mm}:{ss:02} (H) ]");
+        let hl_w = hl_pill.chars().count() as u16;
+        let pill_y = stats_inner.y + 3;
+        if hl_w <= stats_inner.width && pill_y < stats_inner.y + stats_inner.height {
+            state.detail_hitboxes.push((
+                Rect::new(stats_inner.x, pill_y, hl_w, 1),
+                DetailHit::JumpHighlight(hl_ts),
+            ));
+        }
+        Line::from(vec![
+            Span::styled(
+                hl_pill,
+                Style::default()
+                    .fg(Color::Rgb(251, 191, 36))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {} segs", state.detail_sponsor_segments.len()),
+                Style::default().fg(pal.text_dim),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            truncate_word_boundary(&sb_label, stats_inner.width as usize),
+            Style::default().fg(pal.text_dim),
+        ))
     };
 
     let mut stat_lines = vec![
@@ -867,10 +911,7 @@ fn render_engagement_card(
                 Style::default().fg(pal.primary),
             ),
         ]),
-        Line::from(Span::styled(
-            truncate_word_boundary(&sb_label, stats_inner.width as usize),
-            Style::default().fg(pal.text_dim),
-        )),
+        sb_line,
     ];
     if !state.detail_sponsor_segments.is_empty() {
         stat_lines.push(sb_bar);
@@ -1363,6 +1404,563 @@ fn build_node_rail_spans(
     (spans, cols)
 }
 
+fn parse_hex_color(hex: &str) -> Color {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 && clean.is_ascii() {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&clean[0..2], 16),
+            u8::from_str_radix(&clean[2..4], 16),
+            u8::from_str_radix(&clean[4..6], 16),
+        ) {
+            return Color::Rgb(r, g, b);
+        }
+    }
+    Color::Rgb(255, 179, 0)
+}
+
+fn render_live_chat_panel(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    video: &VideoItem,
+    pal: &ThemePalette,
+    modal_rect: Option<Rect>,
+) {
+    use crate::api::innertube::{LiveChatAuthorRole, LiveChatItemKind, LiveChatMode};
+
+    let focused = state.detail_focus_pane == 2 || state.detail_comment_composing;
+    let total = state.live_chat.messages.len();
+    let title = if state.detail_comment_composing {
+        format!(" ● LIVE CHAT ({total}) [WRITING · Enter Send · Esc Cancel] ")
+    } else if state.live_chat.ended {
+        format!(" LIVE CHAT ENDED ({total}) ")
+    } else if state.live_chat.reconnecting {
+        format!(" ◌ LIVE CHAT ({total}) · Reconnecting… ")
+    } else if state.live_chat.loading {
+        " ◌ LIVE CHAT · Connecting… ".to_string()
+    } else {
+        format!(" ● LIVE CHAT ({total}) ")
+    };
+
+    let blk = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(if state.live_chat.ended {
+                    pal.text_dim
+                } else if state.live_chat.reconnecting || state.live_chat.loading {
+                    Color::Rgb(251, 191, 36)
+                } else if focused {
+                    pal.primary
+                } else {
+                    Color::Rgb(248, 113, 113)
+                })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(if focused {
+            BorderType::Thick
+        } else {
+            BorderType::Rounded
+        })
+        .border_style(Style::default().fg(if focused {
+            pal.border_focus
+        } else {
+            pal.border_idle
+        }));
+    let inner = blk.inner(area);
+    frame.render_widget(blk, area);
+    state
+        .detail_hitboxes
+        .push((area, DetailHit::FocusPane(2)));
+
+    if inner.width < 12 || inner.height < 7 {
+        return;
+    }
+
+    let has_pin = state.live_chat.pinned_banner.is_some();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if has_pin {
+            vec![
+                Constraint::Length(3), // Composer
+                Constraint::Length(1), // Mode + Jump to Live strip
+                Constraint::Length(2), // Pinned banner
+                Constraint::Min(3),    // Live message stream
+            ]
+        } else {
+            vec![
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Length(0),
+                Constraint::Min(3),
+            ]
+        })
+        .split(inner);
+
+    state.detail_comment_composer_rect = chunks[0];
+
+    // 1. Live Chat Composer
+    let signed_in = state
+        .auth_vault
+        .active_account()
+        .is_some_and(|a| a.capabilities().innertube_cookies);
+    let comp_border = if state.detail_comment_composing {
+        pal.accent
+    } else {
+        pal.border_idle
+    };
+    let comp_title = if state.detail_comment_composing {
+        " Send to Live Chat (Enter Send · Esc Cancel) ".to_string()
+    } else if let Some(ref reason) = state.live_chat.disabled_reason {
+        format!(" Chat: {reason} ")
+    } else if signed_in {
+        " Send a Live Chat Message ".to_string()
+    } else {
+        " Live Chat (Sign in [L] to send) ".to_string()
+    };
+    let comp_blk = Block::default()
+        .title(Span::styled(
+            truncate_word_boundary(&comp_title, chunks[0].width.saturating_sub(2) as usize),
+            Style::default()
+                .fg(if state.detail_comment_composing {
+                    pal.accent
+                } else {
+                    pal.text_dim
+                })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(comp_border));
+    let comp_inner = comp_blk.inner(chunks[0]);
+    frame.render_widget(comp_blk, chunks[0]);
+
+    let comp_w = comp_inner.width.saturating_sub(2).max(10) as usize;
+    let comp_line = if state.detail_comment_composing {
+        let total_chars = state.detail_comment_input.chars().count();
+        let tail: String = if total_chars > comp_w {
+            state
+                .detail_comment_input
+                .chars()
+                .skip(total_chars - comp_w)
+                .collect()
+        } else {
+            state.detail_comment_input.clone()
+        };
+        Line::from(vec![
+            Span::styled(tail, Style::default().fg(pal.text)),
+            Span::styled(
+                "_",
+                Style::default()
+                    .fg(pal.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        let hint = if signed_in {
+            "Click or press [m] to chat live · [j/k] scroll · [G] jump to live"
+        } else {
+            "Sign in with YouTube cookies ([L]) to send live chat messages"
+        };
+        Line::from(Span::styled(
+            truncate_word_boundary(hint, comp_w),
+            Style::default().fg(pal.text_dim),
+        ))
+    };
+    frame.render_widget(Paragraph::new(comp_line), comp_inner);
+
+    // 2. Mode & Follow-Live Strip
+    let strip = chunks[1];
+    let live_active = state.live_chat.mode == LiveChatMode::LiveChat;
+    let live_lbl = "[ Live Chat ]";
+    let top_lbl = "[ Top Chat ]";
+    let live_w = live_lbl.chars().count() as u16;
+    let top_w = top_lbl.chars().count() as u16;
+
+    state.detail_hitboxes.push((
+        Rect::new(strip.x, strip.y, live_w.min(strip.width), 1),
+        DetailHit::LiveChatMode(LiveChatMode::LiveChat),
+    ));
+    let tx_top = strip.x + live_w + 1;
+    if tx_top < strip.x + strip.width {
+        state.detail_hitboxes.push((
+            Rect::new(
+                tx_top,
+                strip.y,
+                top_w.min((strip.x + strip.width).saturating_sub(tx_top)),
+                1,
+            ),
+            DetailHit::LiveChatMode(LiveChatMode::TopChat),
+        ));
+    }
+
+    let mut strip_spans = vec![
+        Span::styled(
+            live_lbl,
+            Style::default()
+                .fg(if live_active { pal.primary } else { pal.text_dim })
+                .add_modifier(if live_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            top_lbl,
+            Style::default()
+                .fg(if !live_active { pal.primary } else { pal.text_dim })
+                .add_modifier(if !live_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+    ];
+
+    let show_retry = state.live_chat.ended || state.live_chat.disabled_reason.is_some();
+    let (right_pill, right_color, right_hit) = if show_retry {
+        (
+            "[ Retry (r) ]",
+            Color::Rgb(251, 191, 36),
+            Some(DetailHit::LiveChatRetry),
+        )
+    } else if state.live_chat.reconnecting {
+        ("◌ Reconnecting…", Color::Rgb(251, 191, 36), None)
+    } else if state.live_chat.follow_live {
+        ("● Following", Color::Rgb(46, 204, 113), None)
+    } else {
+        (
+            "[ ↓ Jump to Live ]",
+            Color::Rgb(56, 189, 248),
+            Some(DetailHit::LiveChatJumpLive),
+        )
+    };
+    let left_used = live_w + 1 + top_w;
+    let right_w = right_pill.chars().count() as u16;
+    if left_used + right_w + 1 <= strip.width {
+        let pad = strip.width.saturating_sub(left_used + right_w);
+        strip_spans.push(Span::raw(" ".repeat(pad as usize)));
+        let rx = strip.x + left_used + pad;
+        if let Some(hit) = right_hit {
+            state.detail_hitboxes.push((
+                Rect::new(rx, strip.y, right_w, 1),
+                hit,
+            ));
+        }
+        strip_spans.push(Span::styled(
+            right_pill,
+            Style::default()
+                .fg(right_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(strip_spans)), strip);
+
+    // 3. Pinned Live Chat Banner (when active)
+    if let Some(ref pin) = state.live_chat.pinned_banner {
+        if chunks[2].height > 0 {
+            let max_w = chunks[2].width.saturating_sub(2) as usize;
+            let combined = format!("★ PIN · {}: {}", pin.author, pin.text);
+            let lines = wrap_words(&combined, max_w.max(10));
+            let rendered: Vec<Line<'static>> = lines
+                .into_iter()
+                .take(chunks[2].height as usize)
+                .map(|ln| {
+                    Line::from(Span::styled(
+                        ln,
+                        Style::default()
+                            .fg(Color::Rgb(251, 191, 36))
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(rendered), chunks[2]);
+        }
+    }
+
+    // 4. Bottom-Anchored Live Message Stream
+    let list_area = chunks[3];
+    if list_area.height == 0 || list_area.width < 8 {
+        return;
+    }
+
+    if state.live_chat.loading && state.live_chat.messages.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Connecting to YouTube Live Chat...")
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(pal.text_dim)),
+            list_area,
+        );
+        return;
+    }
+
+    if state.live_chat.messages.is_empty() {
+        let msg = if let Some(ref reason) = state.live_chat.disabled_reason {
+            format!("{reason}\n\nPress [r] or click [ Retry (r) ] to reconnect.")
+        } else if state.live_chat.ended {
+            "Live chat has ended for this broadcast.\n\nPress [r] to retry.".to_string()
+        } else if !video.is_live_stream() {
+            "Live chat is unavailable for this video.".to_string()
+        } else {
+            "Connected — waiting for live chat messages...".to_string()
+        };
+        frame.render_widget(
+            Paragraph::new(msg)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true })
+                .style(Style::default().fg(pal.text_dim)),
+            list_area,
+        );
+        return;
+    }
+
+    let max_cols = list_area.width.saturating_sub(1).max(10) as usize;
+    let vis_h = list_area.height as usize;
+    let total_msgs = state.live_chat.messages.len();
+    let end_idx = total_msgs.saturating_sub(state.live_chat.scroll_from_bottom.min(total_msgs));
+
+    // Walk backward from `end_idx` collecting rendered lines (plus media sprite anchors) until we fill `vis_h`.
+    struct LiveChatBlock {
+        lines: Vec<Line<'static>>,
+        media: Option<(usize, usize, Vec<crate::api::innertube::CommentMedia>)>,
+    }
+    let mut blocks: Vec<LiveChatBlock> = Vec::new();
+    let mut used_lines = 0usize;
+    let visible_msgs: Vec<crate::api::innertube::LiveChatMessage> = state
+        .live_chat
+        .messages
+        .iter()
+        .take(end_idx)
+        .rev()
+        .take(vis_h.max(20))
+        .cloned()
+        .collect();
+    for msg in &visible_msgs {
+        let mut msg_lines: Vec<Line<'static>> = Vec::new();
+        let author_color = match msg.role {
+            LiveChatAuthorRole::Owner => Color::Rgb(251, 191, 36),
+            LiveChatAuthorRole::Moderator => Color::Rgb(56, 189, 248),
+            LiveChatAuthorRole::Member => Color::Rgb(46, 204, 113),
+            LiveChatAuthorRole::Verified => pal.primary,
+            LiveChatAuthorRole::Normal => {
+                if msg.is_self {
+                    Color::Rgb(134, 239, 172)
+                } else {
+                    pal.secondary
+                }
+            }
+        };
+
+        let mut hdr_spans: Vec<Span<'static>> = vec![Span::styled(
+            msg.author.clone(),
+            Style::default()
+                .fg(author_color)
+                .add_modifier(Modifier::BOLD),
+        )];
+        let tag = msg.role.tag();
+        if !tag.is_empty() {
+            hdr_spans.push(Span::styled(
+                format!(" [{tag}]"),
+                Style::default()
+                    .fg(author_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if msg.is_self {
+            hdr_spans.push(Span::styled(
+                " [YOU]",
+                Style::default()
+                    .fg(Color::Rgb(134, 239, 172))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        match &msg.kind {
+            LiveChatItemKind::SuperChat { amount, color_hex } => {
+                let sc_col = parse_hex_color(color_hex);
+                hdr_spans.push(Span::styled(
+                    format!("  ★ {amount}"),
+                    Style::default().fg(sc_col).add_modifier(Modifier::BOLD),
+                ));
+                msg_lines.push(Line::from(hdr_spans));
+                if !msg.text.is_empty() {
+                    for ln in wrap_words(&msg.text, max_cols.saturating_sub(2).max(8)) {
+                        msg_lines.push(Line::from(vec![
+                            Span::styled("│ ", Style::default().fg(sc_col)),
+                            Span::styled(ln, Style::default().fg(pal.text)),
+                        ]));
+                    }
+                }
+            }
+            LiveChatItemKind::SuperSticker {
+                amount,
+                sticker_label,
+            } => {
+                hdr_spans.push(Span::styled(
+                    format!("  ★ {amount} ({sticker_label})"),
+                    Style::default()
+                        .fg(Color::Rgb(251, 191, 36))
+                        .add_modifier(Modifier::BOLD),
+                ));
+                msg_lines.push(Line::from(hdr_spans));
+            }
+            LiveChatItemKind::Membership { header }
+            | LiveChatItemKind::MembershipGift { header } => {
+                hdr_spans.push(Span::styled(
+                    format!("  ✦ {header}"),
+                    Style::default()
+                        .fg(Color::Rgb(46, 204, 113))
+                        .add_modifier(Modifier::BOLD),
+                ));
+                msg_lines.push(Line::from(hdr_spans));
+                if !msg.text.is_empty() {
+                    for ln in wrap_words(&msg.text, max_cols.saturating_sub(2).max(8)) {
+                        msg_lines.push(Line::from(vec![
+                            Span::styled("│ ", Style::default().fg(Color::Rgb(46, 204, 113))),
+                            Span::styled(ln, Style::default().fg(pal.text)),
+                        ]));
+                    }
+                }
+            }
+            LiveChatItemKind::Text => {
+                let prefix_len = msg.author.chars().count()
+                    + if tag.is_empty() { 0 } else { tag.len() + 3 }
+                    + if msg.is_self { 6 } else { 0 }
+                    + 2;
+                let first_budget = max_cols.saturating_sub(prefix_len);
+                if msg.text.is_empty() {
+                    msg_lines.push(Line::from(hdr_spans));
+                } else if first_budget >= 18 && msg.text.chars().count() <= first_budget {
+                    hdr_spans.push(Span::styled(": ", Style::default().fg(pal.text_dim)));
+                    hdr_spans.push(Span::styled(msg.text.clone(), Style::default().fg(pal.text)));
+                    msg_lines.push(Line::from(hdr_spans));
+                } else {
+                    msg_lines.push(Line::from(hdr_spans));
+                    for ln in wrap_words(&msg.text, max_cols.saturating_sub(2).max(8)) {
+                        msg_lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(ln, Style::default().fg(pal.text)),
+                        ]));
+                    }
+                }
+            }
+        }
+
+        let mut block_media = None;
+        if !msg.media.is_empty() {
+            for m in &msg.media {
+                state.queue_comment_media(&m.key, &m.url);
+            }
+            let any_cached = msg
+                .media
+                .iter()
+                .any(|m| state.comment_media_cache.contains_key(&m.key));
+            let rows_h = 3usize;
+            let local_start = msg_lines.len();
+            for r_i in 0..rows_h {
+                if r_i == 0 && !any_cached {
+                    let lbls: String = msg
+                        .media
+                        .iter()
+                        .map(|m| m.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    msg_lines.push(Line::from(Span::styled(
+                        format!("  Loading {lbls}..."),
+                        Style::default().fg(pal.accent),
+                    )));
+                } else {
+                    msg_lines.push(Line::raw(""));
+                }
+            }
+            block_media = Some((local_start, rows_h, msg.media.clone()));
+        }
+
+        let block_h = msg_lines.len();
+        if used_lines + block_h > vis_h && !blocks.is_empty() {
+            break;
+        }
+        used_lines += block_h;
+        blocks.push(LiveChatBlock {
+            lines: msg_lines,
+            media: block_media,
+        });
+        if used_lines >= vis_h {
+            break;
+        }
+    }
+
+    blocks.reverse();
+    let mut flat_lines: Vec<Line<'static>> = Vec::with_capacity(vis_h);
+    let mut live_media_draws: Vec<(usize, usize, Vec<crate::api::innertube::CommentMedia>)> =
+        Vec::new();
+    // Anchor newest messages to the bottom when there are fewer lines than viewport height
+    if used_lines < vis_h {
+        for _ in 0..(vis_h - used_lines) {
+            flat_lines.push(Line::raw(""));
+        }
+    }
+    for blk in blocks {
+        let base_row = flat_lines.len();
+        if let Some((local_start, rows_h, items)) = blk.media {
+            live_media_draws.push((base_row + local_start, rows_h, items));
+        }
+        flat_lines.extend(blk.lines);
+    }
+    let mut dropped = 0usize;
+    if flat_lines.len() > vis_h {
+        dropped = flat_lines.len() - vis_h;
+        flat_lines.drain(0..dropped);
+    }
+    frame.render_widget(Paragraph::new(flat_lines), list_area);
+
+    if !live_media_draws.is_empty() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        for (abs_row, rows_h, items) in live_media_draws {
+            if abs_row < dropped {
+                continue;
+            }
+            let rel_row = abs_row - dropped;
+            if rel_row + rows_h > vis_h {
+                continue;
+            }
+            let ry = list_area.y + rel_row as u16;
+            let rh = rows_h as u16;
+            let mut rx = list_area.x + 2;
+            let max_x = list_area.x + list_area.width;
+            for m in items.iter().take(3) {
+                let Some(decoded) = state.comment_media_cache.get(&m.key).cloned() else {
+                    continue;
+                };
+                if decoded.frames.is_empty() {
+                    continue;
+                }
+                let slot_w: u16 = if decoded.overlay_w <= 60 { 7 } else { 14 };
+                if rx + slot_w > max_x {
+                    break;
+                }
+                let img_rect = Rect::new(rx, ry, slot_w, rh);
+                rx += slot_w + 1;
+                if occluded_by_modal(img_rect, modal_rect) {
+                    continue;
+                }
+                let f_idx =
+                    ((now_ms / decoded.frame_delay_ms.max(45)) as usize) % decoded.frames.len();
+                let frame_key = format!("{}#f{}", m.key, f_idx);
+                if !state.raw_thumbs.contains_key(&frame_key) {
+                    state.insert_loaded_thumbnail(frame_key.clone(), decoded.frames[f_idx].clone());
+                }
+                render_thumbnail_cover(frame, img_rect, &frame_key, state, &m.label);
+            }
+        }
+    }
+}
+
 fn render_comments_panel(
     frame: &mut Frame,
     area: Rect,
@@ -1372,6 +1970,15 @@ fn render_comments_panel(
     modal_rect: Option<Rect>,
 ) {
     state.detail_comments_panel_rect = area;
+
+    let show_live_chat = !(state.live_chat.fallback_to_comments
+        && state.live_chat.is_for_video(&video.id))
+        && (video.is_live_stream()
+            || (state.live_chat.active && state.live_chat.is_for_video(&video.id)));
+    if show_live_chat {
+        render_live_chat_panel(frame, area, state, video, pal, modal_rect);
+        return;
+    }
 
     let focused = state.detail_focus_pane == 2
         || state.detail_comment_composing
@@ -2258,5 +2865,111 @@ mod tests {
             "Expected Ambilight 16:9 thumbnail box to register DetailHit::Play, got {:?}",
             play_rects
         );
+    }
+
+    #[test]
+    fn test_detail_live_chat_panel_renders_pinned_superchat_and_jump_live() {
+        use crate::api::innertube::{
+            LiveChatAuthorRole, LiveChatItemKind, LiveChatMessage, LiveChatMode,
+            LiveChatPinnedBanner,
+        };
+        let mut st = AppState::new(Config::default());
+        st.screen = crate::state::Screen::Detail;
+        st.detail_video = Some(VideoItem {
+            id: "LIVE_TEST_1".into(),
+            title: "24/7 Coding Stream".into(),
+            uploader: Some("DevHost".into()),
+            is_live: Some(true),
+            duration_string: Some("LIVE".into()),
+            ..Default::default()
+        });
+        st.live_chat.begin_session("LIVE_TEST_1", LiveChatMode::LiveChat);
+        st.live_chat.loading = false;
+        st.live_chat.pinned_banner = Some(LiveChatPinnedBanner {
+            id: "pin1".into(),
+            author: "DevHost".into(),
+            role: LiveChatAuthorRole::Owner,
+            text: "Welcome to the live build!".into(),
+        });
+        st.live_chat.messages.push_back(LiveChatMessage {
+            id: "lc1".into(),
+            author: "SuperSupporter".into(),
+            role: LiveChatAuthorRole::Member,
+            is_member: true,
+            text: "Great work!".into(),
+            kind: LiveChatItemKind::SuperChat {
+                amount: "$10.00".into(),
+                color_hex: "#FFB300".into(),
+            },
+            ..Default::default()
+        });
+        st.live_chat.messages.push_back(LiveChatMessage {
+            id: "lc2".into(),
+            author: "ModOne".into(),
+            role: LiveChatAuthorRole::Moderator,
+            text: "Chat is live!".into(),
+            ..Default::default()
+        });
+        st.live_chat.scroll_up(1);
+
+        let backend = TestBackend::new(140, 40);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_detail_screen(f, &mut st, None)).unwrap();
+        let buf = term.backend().buffer();
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+
+        assert!(text.contains("LIVE CHAT"));
+        assert!(text.contains("PIN"));
+        assert!(text.contains("$10.00"));
+        assert!(text.contains("Jump to Live"));
+        assert!(st
+            .detail_hitboxes
+            .iter()
+            .any(|(_, h)| matches!(h, DetailHit::LiveChatJumpLive)));
+        assert!(st
+            .detail_hitboxes
+            .iter()
+            .any(|(_, h)| matches!(h, DetailHit::LiveChatMode(LiveChatMode::TopChat))));
+    }
+
+    #[test]
+    fn test_detail_falls_back_to_comments_when_live_chat_replay_detected() {
+        use crate::api::innertube::LiveChatMode;
+        let mut st = AppState::new(Config::default());
+        st.screen = crate::state::Screen::Detail;
+        st.detail_video = Some(VideoItem {
+            id: "ENDED_LIVE_1".into(),
+            title: "Archived Broadcast With Stale Live Flag".into(),
+            uploader: Some("ArchiveHost".into()),
+            is_live: Some(true),
+            duration_string: Some("LIVE".into()),
+            ..Default::default()
+        });
+        st.live_chat.begin_session("ENDED_LIVE_1", LiveChatMode::LiveChat);
+        st.live_chat.active = false;
+        st.live_chat.loading = false;
+        st.live_chat.ended = true;
+        st.live_chat.fallback_to_comments = true;
+        st.detail_comments = vec![VideoComment {
+            id: "vod_c1".into(),
+            author: "@vod_viewer".into(),
+            published_text: "2 hours ago".into(),
+            text: "Great stream archive!".into(),
+            like_count_text: "12".into(),
+            ..Default::default()
+        }];
+
+        let backend = TestBackend::new(140, 40);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_detail_screen(f, &mut st, None)).unwrap();
+        let buf = term.backend().buffer();
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+
+        assert!(
+            text.contains("Comments (1)"),
+            "Ended/replay stream must fall back cleanly to VOD Comments panel"
+        );
+        assert!(text.contains("@vod_viewer"));
+        assert!(!text.contains("LIVE CHAT ENDED"));
     }
 }

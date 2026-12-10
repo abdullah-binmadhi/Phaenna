@@ -6,9 +6,307 @@ use crate::error::{AppError, Result};
 use crate::services::auth::{now_unix_secs, GoogleAccountSession, PHAENNA_USER_AGENT};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use tokio::sync::RwLock;
 
-const INNERTUBE_CLIENT_VERSION: &str = "2.20251015.01.00";
+const INNERTUBE_CLIENT_VERSION: &str = "2.20261206.00.00";
+const INNERTUBE_CONTEXT_TTL_SECS: i64 = 6 * 3600;
+
+/// Live browser-parity InnerTube `WEB` client context bootstrapped from `https://www.youtube.com/`.
+#[derive(Debug, Clone)]
+pub struct InnerTubeClientContext {
+    pub client_version: String,
+    pub visitor_data: Option<String>,
+    pub gl: String,
+    pub hl: String,
+    pub session_index: String,
+    pub utc_offset_minutes: i32,
+    pub time_zone: Option<String>,
+    pub fetched_at: i64,
+}
+
+impl Default for InnerTubeClientContext {
+    fn default() -> Self {
+        let (utc_offset_minutes, time_zone) = detect_local_timezone_and_offset();
+        Self {
+            client_version: INNERTUBE_CLIENT_VERSION.to_string(),
+            visitor_data: None,
+            gl: "US".to_string(),
+            hl: "en".to_string(),
+            session_index: "0".to_string(),
+            utc_offset_minutes,
+            time_zone,
+            fetched_at: 0,
+        }
+    }
+}
+
+/// Home Feed topic filter chip extracted from `feedFilterChipBarRenderer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeTopicChip {
+    pub label: String,
+    pub continuation: Option<String>,
+    pub selected: bool,
+}
+
+static INNERTUBE_CTX_CACHE: OnceLock<RwLock<HashMap<String, InnerTubeClientContext>>> =
+    OnceLock::new();
+static LOCAL_TZ_CACHE: OnceLock<(i32, Option<String>)> = OnceLock::new();
+
+fn innertube_ctx_cache() -> &'static RwLock<HashMap<String, InnerTubeClientContext>> {
+    INNERTUBE_CTX_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn detect_local_timezone_and_offset() -> (i32, Option<String>) {
+    LOCAL_TZ_CACHE
+        .get_or_init(|| {
+            let tz = std::env::var("TZ")
+                .ok()
+                .map(|s| s.trim().trim_start_matches(':').to_string())
+                .filter(|s| s.contains('/') && !s.starts_with('/'))
+                .or_else(|| {
+                    std::fs::read_link("/etc/localtime")
+                        .ok()
+                        .and_then(|p| {
+                            let s = p.to_string_lossy().into_owned();
+                            s.split("zoneinfo/").nth(1).map(|z| z.to_string())
+                        })
+                        .filter(|s| !s.is_empty())
+                });
+
+            let offset_mins = std::process::Command::new("date")
+                .arg("+%z")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| parse_tz_offset_hhmm(s.trim()))
+                .unwrap_or(0);
+
+            (offset_mins, tz)
+        })
+        .clone()
+}
+
+fn parse_tz_offset_hhmm(raw: &str) -> Option<i32> {
+    if raw.len() < 5 {
+        return None;
+    }
+    let sign = match raw.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hh: i32 = raw[1..3].parse().ok()?;
+    let mm: i32 = raw[3..5].parse().ok()?;
+    if hh > 14 || mm >= 60 {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
+}
+
+fn context_cache_key(session: Option<&GoogleAccountSession>) -> String {
+    match session {
+        Some(s) => format!(
+            "{}:{}",
+            s.account_id,
+            s.active_profile_page_id.as_deref().unwrap_or("personal")
+        ),
+        None => "guest".to_string(),
+    }
+}
+
+/// Clear cached YouTube `ytcfg` client contexts (call on account/profile switch or sign-out).
+pub async fn invalidate_innertube_context_cache() {
+    let mut guard = innertube_ctx_cache().write().await;
+    guard.clear();
+}
+
+fn extract_json_string_field(haystack: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(&needle) {
+        let mut idx = search_from + rel + needle.len();
+        let bytes = haystack.as_bytes();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b':' {
+            idx += 1;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'"' {
+                idx += 1;
+                let mut out = String::new();
+                let mut escaped = false;
+                while idx < bytes.len() {
+                    let b = bytes[idx];
+                    idx += 1;
+                    if escaped {
+                        match b {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' if idx + 4 <= bytes.len() => {
+                                if let Ok(hex_str) = std::str::from_utf8(&bytes[idx..idx + 4]) {
+                                    if let Ok(code) = u32::from_str_radix(hex_str, 16) {
+                                        if let Some(ch) = char::from_u32(code) {
+                                            out.push(ch);
+                                            idx += 4;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => out.push(b as char),
+                        }
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        if !out.is_empty() {
+                            return Some(out);
+                        }
+                        break;
+                    } else {
+                        out.push(b as char);
+                    }
+                }
+            }
+        }
+        search_from = idx.min(haystack.len());
+    }
+    None
+}
+
+/// Parse live YouTube `ytcfg` bootstrap fields (`INNERTUBE_CLIENT_VERSION`, `VISITOR_DATA`, `GL`, `HL`, `SESSION_INDEX`) from HTML.
+pub fn parse_ytcfg_from_html(html: &str) -> InnerTubeClientContext {
+    let mut ctx = InnerTubeClientContext::default();
+    if let Some(ver) = extract_json_string_field(html, "INNERTUBE_CLIENT_VERSION") {
+        if ver.starts_with("2.") && ver.len() >= 10 && ver.len() <= 32 {
+            ctx.client_version = ver;
+        }
+    }
+    if let Some(vd) = extract_json_string_field(html, "VISITOR_DATA") {
+        if vd.len() >= 8
+            && vd.len() <= 2048
+            && !vd.contains("u003")
+            && vd.bytes().all(|b| b > 0x20 && b < 0x7F)
+        {
+            ctx.visitor_data = Some(vd);
+        }
+    }
+    if let Some(gl) = extract_json_string_field(html, "GL") {
+        if gl.len() == 2 && gl.chars().all(|c| c.is_ascii_alphabetic()) {
+            ctx.gl = gl.to_ascii_uppercase();
+        }
+    }
+    // Keep English UI strings for reliable metadata/badge parsing while preserving real `gl`, `visitorData`, timezone & cookies.
+    if let Some(hl) = extract_json_string_field(html, "HL") {
+        if hl.to_ascii_lowercase().starts_with("en") && hl.len() <= 8 {
+            ctx.hl = hl;
+        }
+    }
+    if let Some(si) = extract_json_string_field(html, "SESSION_INDEX") {
+        if !si.is_empty() && si.chars().all(|c| c.is_ascii_digit()) {
+            ctx.session_index = si;
+        }
+    }
+    ctx.fetched_at = now_unix_secs();
+    ctx
+}
+
+/// Resolve (or lazily bootstrap from `https://www.youtube.com/`) a live browser-parity InnerTube `WEB` context.
+pub async fn resolve_innertube_context(
+    client: &reqwest::Client,
+    session: Option<&GoogleAccountSession>,
+) -> InnerTubeClientContext {
+    let key = context_cache_key(session);
+    let now = now_unix_secs();
+    {
+        let guard = innertube_ctx_cache().read().await;
+        if let Some(cached) = guard.get(&key) {
+            if now.saturating_sub(cached.fetched_at) < INNERTUBE_CONTEXT_TTL_SECS {
+                return cached.clone();
+            }
+        }
+    }
+
+    let mut req = client
+        .get("https://www.youtube.com/")
+        .timeout(std::time::Duration::from_secs(10))
+        .header(USER_AGENT, PHAENNA_USER_AGENT)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "en-US,en;q=0.9");
+
+    if let Some(sess) = session {
+        if let Some(cookie_hdr) = sess.cookie_header() {
+            req = req.header(COOKIE, cookie_hdr);
+        }
+        if let Some(profile) = sess.active_profile() {
+            req = req.header("X-Goog-PageId", &profile.page_id);
+        }
+    }
+
+    let (mut ctx, ok_bootstrap) = match req.send().await {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(html) => {
+                let parsed = parse_ytcfg_from_html(&html);
+                let got_live = html.contains("INNERTUBE_CLIENT_VERSION");
+                (parsed, got_live)
+            }
+            Err(_) => (InnerTubeClientContext::default(), false),
+        },
+        _ => (InnerTubeClientContext::default(), false),
+    };
+    ctx.fetched_at = now;
+
+    if ok_bootstrap {
+        let mut guard = innertube_ctx_cache().write().await;
+        guard.insert(key, ctx.clone());
+    }
+    ctx
+}
+
+async fn update_cached_visitor_data(
+    session: Option<&GoogleAccountSession>,
+    visitor_data: Option<&str>,
+) {
+    let Some(vd) = visitor_data.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let key = context_cache_key(session);
+    let mut guard = innertube_ctx_cache().write().await;
+    if let Some(entry) = guard.get_mut(&key) {
+        entry.visitor_data = Some(vd.to_string());
+    }
+}
+
+fn build_web_client_context(ctx: &InnerTubeClientContext) -> serde_json::Value {
+    let mut client_obj = serde_json::json!({
+        "clientName": "WEB",
+        "clientVersion": ctx.client_version,
+        "hl": ctx.hl,
+        "gl": ctx.gl,
+        "platform": "DESKTOP",
+        "browserName": "Chrome",
+        "browserVersion": "131.0.0.0",
+        "userAgent": PHAENNA_USER_AGENT,
+        "utcOffsetMinutes": ctx.utc_offset_minutes
+    });
+    if let Some(ref vd) = ctx.visitor_data {
+        client_obj["visitorData"] = serde_json::Value::String(vd.clone());
+    }
+    if let Some(ref tz) = ctx.time_zone {
+        client_obj["timeZone"] = serde_json::Value::String(tz.clone());
+    }
+    serde_json::json!({
+        "client": client_obj
+    })
+}
 
 /// Map Phaenna internal feed keys onto YouTube InnerTube `browseId` targets.
 pub fn browse_id_for_feed_key(feed_key: &str) -> Option<&'static str> {
@@ -21,12 +319,15 @@ pub fn browse_id_for_feed_key(feed_key: &str) -> Option<&'static str> {
     }
 }
 
-/// Extracted InnerTube shelf page containing deduplicated videos, resume progress, and optional next continuation token.
+/// Extracted InnerTube shelf page containing deduplicated videos, Shorts, topic chips, resume progress, and optional next continuation token.
 #[derive(Debug, Clone, Default)]
 pub struct InnerTubeShelfPage {
     pub videos: Vec<VideoItem>,
+    pub shorts: Vec<VideoItem>,
+    pub topic_chips: Vec<HomeTopicChip>,
     pub continuation: Option<String>,
     pub watched_progress: Vec<(String, u8)>,
+    pub visitor_data: Option<String>,
 }
 
 /// Spotlight channel metadata extracted from YouTube InnerTube search `channelRenderer`.
@@ -56,16 +357,35 @@ pub struct InnerTubeSearchPage {
 
 /// Apply either isolated `SAPISIDHASH` + cookie headers or OAuth `Bearer` authorization to an InnerTube request.
 pub fn apply_innertube_auth_headers(
-    mut req: reqwest::RequestBuilder,
+    req: reqwest::RequestBuilder,
     session: &GoogleAccountSession,
 ) -> reqwest::RequestBuilder {
+    apply_innertube_auth_headers_with_ctx(req, session, None, true)
+}
+
+fn apply_innertube_auth_headers_with_ctx(
+    mut req: reqwest::RequestBuilder,
+    session: &GoogleAccountSession,
+    ctx: Option<&InnerTubeClientContext>,
+    allow_oauth_bearer: bool,
+) -> reqwest::RequestBuilder {
+    let client_ver = ctx
+        .map(|c| c.client_version.as_str())
+        .unwrap_or(INNERTUBE_CLIENT_VERSION);
+    let auth_user = ctx.map(|c| c.session_index.as_str()).unwrap_or("0");
+
     req = req
         .header(USER_AGENT, PHAENNA_USER_AGENT)
         .header(CONTENT_TYPE, "application/json")
         .header("Origin", "https://www.youtube.com")
         .header("X-Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
         .header("X-YouTube-Client-Name", "1")
-        .header("X-YouTube-Client-Version", INNERTUBE_CLIENT_VERSION);
+        .header("X-YouTube-Client-Version", client_ver);
+
+    if let Some(vd) = ctx.and_then(|c| c.visitor_data.as_deref()) {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
 
     if let (Some(auth_hdr), Some(cookie_hdr)) = (
         session.sapisid_authorization("https://www.youtube.com", now_unix_secs()),
@@ -74,12 +394,15 @@ pub fn apply_innertube_auth_headers(
         req = req
             .header(AUTHORIZATION, auth_hdr)
             .header(COOKIE, cookie_hdr)
-            .header("X-Goog-AuthUser", "0");
+            .header("X-Goog-AuthUser", auth_user)
+            .header("X-Youtube-Bootstrap-Logged-In", "true");
         if let Some(profile) = session.active_profile() {
             req = req.header("X-Goog-PageId", &profile.page_id);
         }
-    } else if let Some(ref token) = session.access_token {
-        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    } else if allow_oauth_bearer {
+        if let Some(ref token) = session.access_token {
+            req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
     }
     req
 }
@@ -91,15 +414,11 @@ pub async fn fetch_innertube_shelf(
     browse_id: &str,
     continuation: Option<&str>,
 ) -> Result<InnerTubeShelfPage> {
+    let is_home = browse_id == "FEwhat_to_watch";
+    let ctx = resolve_innertube_context(client, Some(session)).await;
+
     let mut payload = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": INNERTUBE_CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US"
-            }
-        }
+        "context": build_web_client_context(&ctx)
     });
 
     if let Some(cont) = continuation.filter(|c| !c.is_empty()) {
@@ -113,7 +432,10 @@ pub async fn fetch_innertube_shelf(
         .timeout(std::time::Duration::from_secs(12))
         .json(&payload);
 
-    let resp = apply_innertube_auth_headers(req, session).send().await?;
+    // WEB InnerTube FEwhat_to_watch does not accept Data API OAuth Bearer tokens; only send cookies+SAPISIDHASH.
+    let resp = apply_innertube_auth_headers_with_ctx(req, session, Some(&ctx), !is_home)
+        .send()
+        .await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(AppError::Http(format!("InnerTube browse HTTP {status}")));
@@ -124,7 +446,13 @@ pub async fn fetch_innertube_shelf(
         .await
         .map_err(|e| AppError::Parse(format!("Invalid InnerTube JSON: {e}")))?;
 
-    Ok(parse_innertube_browse_json(&root))
+    let page = if is_home {
+        parse_innertube_home_json(&root)
+    } else {
+        parse_innertube_browse_json(&root)
+    };
+    update_cached_visitor_data(Some(session), page.visitor_data.as_deref()).await;
+    Ok(page)
 }
 
 /// Fetch an unauthenticated public YouTube browse page (no cookies / no `SAPISIDHASH`).
@@ -132,16 +460,11 @@ async fn fetch_public_innertube_browse(
     client: &reqwest::Client,
     browse_id: Option<&str>,
     continuation: Option<&str>,
+    use_home_parser: bool,
 ) -> Result<InnerTubeShelfPage> {
+    let ctx = resolve_innertube_context(client, None).await;
     let mut payload = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": INNERTUBE_CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US"
-            }
-        }
+        "context": build_web_client_context(&ctx)
     });
 
     if let Some(cont) = continuation.filter(|c| !c.is_empty()) {
@@ -150,18 +473,21 @@ async fn fetch_public_innertube_browse(
         payload["browseId"] = serde_json::Value::String(bid.to_string());
     }
 
-    let resp = client
+    let mut req = client
         .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
         .timeout(std::time::Duration::from_secs(12))
         .header(USER_AGENT, PHAENNA_USER_AGENT)
         .header(CONTENT_TYPE, "application/json")
         .header("Origin", "https://www.youtube.com")
         .header("X-Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
         .header("X-YouTube-Client-Name", "1")
-        .header("X-YouTube-Client-Version", INNERTUBE_CLIENT_VERSION)
-        .json(&payload)
-        .send()
-        .await?;
+        .header("X-YouTube-Client-Version", &ctx.client_version);
+    if let Some(ref vd) = ctx.visitor_data {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
+
+    let resp = req.json(&payload).send().await?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -173,7 +499,13 @@ async fn fetch_public_innertube_browse(
         .await
         .map_err(|e| AppError::Parse(format!("Invalid public InnerTube JSON: {e}")))?;
 
-    Ok(parse_innertube_browse_json(&root))
+    let page = if use_home_parser {
+        parse_innertube_home_json(&root)
+    } else {
+        parse_innertube_browse_json(&root)
+    };
+    update_cached_visitor_data(None, page.visitor_data.as_deref()).await;
+    Ok(page)
 }
 
 /// Fetch a clean, unlogged-in public YouTube Home/Explore feed for Guest Mode.
@@ -183,12 +515,13 @@ pub async fn fetch_public_guest_home_feed(
     continuation: Option<&str>,
 ) -> Result<InnerTubeShelfPage> {
     if let Some(tok) = continuation.filter(|c| !c.is_empty()) {
-        return fetch_public_innertube_browse(client, None, Some(tok)).await;
+        return fetch_public_innertube_browse(client, None, Some(tok), true).await;
     }
 
     let mut last_err = None;
     for browse_id in ["FEwhat_to_watch", "FEexplore", "FEtrending"] {
-        match fetch_public_innertube_browse(client, Some(browse_id), None).await {
+        let use_home = browse_id == "FEwhat_to_watch";
+        match fetch_public_innertube_browse(client, Some(browse_id), None, use_home).await {
             Ok(page) if !page.videos.is_empty() => return Ok(page),
             Ok(_) => continue,
             Err(e) => last_err = Some(e),
@@ -200,6 +533,39 @@ pub async fn fetch_public_guest_home_feed(
     } else {
         Ok(InnerTubeShelfPage::default())
     }
+}
+
+/// Send a real YouTube recommendation feedback signal (`Not Interested` or `Don't Recommend Channel`)
+/// via `/youtubei/v1/feedback` so YouTube's server-side algorithm learns from dismissals.
+pub async fn send_innertube_feedback(
+    client: &reqwest::Client,
+    session: &GoogleAccountSession,
+    feedback_token: &str,
+) -> Result<()> {
+    let tok = feedback_token.trim();
+    if tok.is_empty() || !session.capabilities().innertube_cookies {
+        return Ok(());
+    }
+    let ctx = resolve_innertube_context(client, Some(session)).await;
+    let payload = serde_json::json!({
+        "context": build_web_client_context(&ctx),
+        "feedbackTokens": [tok],
+        "isFeedbackTokenUnencrypted": false
+    });
+    let req = client
+        .post("https://www.youtube.com/youtubei/v1/feedback?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(8))
+        .json(&payload);
+    let resp = apply_innertube_auth_headers_with_ctx(req, session, Some(&ctx), false)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(AppError::Http(format!(
+            "InnerTube feedback HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(())
 }
 
 /// Sync a video to/from the user's real YouTube Watch Later playlist (`VLWL`).
@@ -277,9 +643,306 @@ pub async fn innertube_edit_watch_later(
     Ok(())
 }
 
+
+#[derive(Debug, Clone, Default)]
+pub struct UserPlaylistSummary {
+    pub id: String,
+    pub title: String,
+    pub privacy: String,
+    pub contains_video: bool,
+}
+
+fn collect_add_to_playlist_options(v: &serde_json::Value, out: &mut Vec<UserPlaylistSummary>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(opt) = map.get("playlistAddToOptionRenderer") {
+                if let Some(pid) = opt
+                    .get("playlistId")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !out.iter().any(|p| p.id == pid) {
+                        let title = extract_yt_text(opt.get("title"))
+                            .unwrap_or_else(|| if pid == "WL" { "Watch Later".into() } else { pid.to_string() });
+                        let contains = opt
+                            .get("containsSelectedVideos")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case("ALL"));
+                        let privacy = opt
+                            .pointer("/privacyIcon/iconType")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("PRIVATE")
+                            .to_string();
+                        out.push(UserPlaylistSummary {
+                            id: pid.to_string(),
+                            title,
+                            privacy,
+                            contains_video: contains,
+                        });
+                    }
+                }
+            }
+            for val in map.values() {
+                collect_add_to_playlist_options(val, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_add_to_playlist_options(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fetch all of the signed-in user's YouTube playlists + whether `video_id` is in each.
+pub async fn fetch_playlists_for_video(
+    client: &reqwest::Client,
+    session: &GoogleAccountSession,
+    video_id: &str,
+) -> Result<Vec<UserPlaylistSummary>> {
+    if !session.capabilities().innertube_cookies {
+        return Err(AppError::Auth(
+            "Sign in with YouTube cookies ([L]) to manage YouTube playlists".into(),
+        ));
+    }
+    let clean_id = video_id.trim_start_matches("RD");
+    let ctx = resolve_innertube_context(client, Some(session)).await;
+    let payload = serde_json::json!({
+        "context": build_web_client_context(&ctx),
+        "videoIds": [clean_id],
+        "excludeWatchLater": false
+    });
+    let req = client
+        .post("https://www.youtube.com/youtubei/v1/playlist/get_add_to_playlist?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&payload);
+    let resp = apply_innertube_auth_headers_with_ctx(req, session, Some(&ctx), false)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Http(format_innertube_http_error(status, &body)));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Parse(format!("Invalid playlists JSON: {e}")))?;
+    let mut out = Vec::new();
+    collect_add_to_playlist_options(&json, &mut out);
+    Ok(out)
+}
+
+/// Add or remove a video from any YouTube playlist (`playlist_id`) via InnerTube `/browse/edit_playlist`.
+pub async fn edit_youtube_playlist(
+    client: &reqwest::Client,
+    session: &GoogleAccountSession,
+    playlist_id: &str,
+    video_id: &str,
+    add: bool,
+) -> Result<()> {
+    if !session.capabilities().innertube_cookies {
+        return Err(AppError::Auth(
+            "Sign in with YouTube cookies ([L]) to edit playlists".into(),
+        ));
+    }
+    let clean_id = video_id.trim_start_matches("RD");
+    let ctx = resolve_innertube_context(client, Some(session)).await;
+    let action = if add {
+        serde_json::json!({
+            "addedVideoId": clean_id,
+            "action": "ACTION_ADD_VIDEO"
+        })
+    } else {
+        serde_json::json!({
+            "removedVideoId": clean_id,
+            "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID"
+        })
+    };
+    let payload = serde_json::json!({
+        "context": build_web_client_context(&ctx),
+        "playlistId": playlist_id,
+        "actions": [action]
+    });
+    let req = client
+        .post("https://www.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&payload);
+    let resp = apply_innertube_auth_headers_with_ctx(req, session, Some(&ctx), false)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Http(format_innertube_http_error(status, &body)));
+    }
+    Ok(())
+}
+
+/// Create a new YouTube playlist (optionally seeded with `initial_video_ids`) via `/playlist/create`.
+pub async fn create_youtube_playlist(
+    client: &reqwest::Client,
+    session: &GoogleAccountSession,
+    title: &str,
+    privacy_status: &str,
+    initial_video_ids: &[String],
+) -> Result<String> {
+    if !session.capabilities().innertube_cookies {
+        return Err(AppError::Auth(
+            "Sign in with YouTube cookies ([L]) to create playlists".into(),
+        ));
+    }
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err(AppError::Parse("Playlist name cannot be empty".into()));
+    }
+    let ctx = resolve_innertube_context(client, Some(session)).await;
+    let vids: Vec<String> = initial_video_ids
+        .iter()
+        .map(|v| v.trim_start_matches("RD").to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let mut payload = serde_json::json!({
+        "context": build_web_client_context(&ctx),
+        "title": clean_title,
+        "privacyStatus": privacy_status
+    });
+    if !vids.is_empty() {
+        payload["videoIds"] = serde_json::json!(vids);
+    }
+    let req = client
+        .post("https://www.youtube.com/youtubei/v1/playlist/create?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&payload);
+    let resp = apply_innertube_auth_headers_with_ctx(req, session, Some(&ctx), false)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Http(format_innertube_http_error(status, &body)));
+    }
+    let json: serde_json::Value = resp.json().await.unwrap_or_default();
+    Ok(json
+        .get("playlistId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string())
+}
+
+/// Delete a user-owned YouTube playlist via `/playlist/delete`.
+pub async fn delete_youtube_playlist(
+    client: &reqwest::Client,
+    session: &GoogleAccountSession,
+    playlist_id: &str,
+) -> Result<()> {
+    if !session.capabilities().innertube_cookies {
+        return Err(AppError::Auth(
+            "Sign in with YouTube cookies ([L]) to delete playlists".into(),
+        ));
+    }
+    if playlist_id == "WL" || playlist_id == "LL" {
+        return Err(AppError::Parse("Built-in YouTube playlists cannot be deleted".into()));
+    }
+    let ctx = resolve_innertube_context(client, Some(session)).await;
+    let payload = serde_json::json!({
+        "context": build_web_client_context(&ctx),
+        "playlistId": playlist_id
+    });
+    let req = client
+        .post("https://www.youtube.com/youtubei/v1/playlist/delete?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&payload);
+    let resp = apply_innertube_auth_headers_with_ctx(req, session, Some(&ctx), false)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Http(format_innertube_http_error(status, &body)));
+    }
+    Ok(())
+}
+
+/// Fetch all of the signed-in user's YouTube playlists (Watch Later + Private/Unlisted/Public playlists).
+pub async fn fetch_user_playlists_catalog(
+    client: &reqwest::Client,
+    session: &GoogleAccountSession,
+) -> Result<Vec<UserPlaylistSummary>> {
+    // `/playlist/get_add_to_playlist` with a dummy videoId reliably returns ALL user playlists
+    // (including Watch Later + newly created private playlists) in YouTube's native order.
+    let mut list = fetch_playlists_for_video(client, session, "dQw4w9WgXcQ").await?;
+    // Ensure Watch Later ("WL") is always first
+    if let Some(pos) = list.iter().position(|p| p.id == "WL") {
+        let wl = list.remove(pos);
+        list.insert(0, wl);
+    } else {
+        list.insert(
+            0,
+            UserPlaylistSummary {
+                id: "WL".to_string(),
+                title: "Watch Later".to_string(),
+                privacy: "PRIVATE".to_string(),
+                contains_video: false,
+            },
+        );
+    }
+    Ok(list)
+}
+
+/// Fetch videos belonging to any YouTube playlist (`playlist_id`, e.g. `"WL"` or `"PL..."`).
+pub async fn fetch_playlist_videos(
+    client: &reqwest::Client,
+    session: &GoogleAccountSession,
+    playlist_id: &str,
+) -> Result<Vec<VideoItem>> {
+    if !session.capabilities().innertube_cookies {
+        return Err(AppError::Auth(
+            "Sign in with YouTube cookies ([L]) to browse playlists".into(),
+        ));
+    }
+    let browse_id = if playlist_id.starts_with("VL") {
+        playlist_id.to_string()
+    } else {
+        format!("VL{playlist_id}")
+    };
+    let ctx = resolve_innertube_context(client, Some(session)).await;
+    let payload = serde_json::json!({
+        "context": build_web_client_context(&ctx),
+        "browseId": browse_id
+    });
+    let req = client
+        .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(12))
+        .json(&payload);
+    let resp = apply_innertube_auth_headers_with_ctx(req, session, Some(&ctx), false)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Http(format_innertube_http_error(status, &body)));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Parse(format!("Invalid playlist browse JSON: {e}")))?;
+    let page = parse_innertube_browse_json(&json);
+    Ok(page.videos)
+}
+
 /// Recursively extract normalized `VideoItem`s, resume overlays, and pagination token from any InnerTube browse JSON payload.
 pub fn parse_innertube_browse_json(root: &serde_json::Value) -> InnerTubeShelfPage {
-    let mut page = InnerTubeShelfPage::default();
+    let mut page = InnerTubeShelfPage {
+        visitor_data: root
+            .pointer("/responseContext/visitorData")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    };
     let mut seen = HashSet::new();
     let mut fallback_continuation = None;
     collect_innertube_nodes(
@@ -291,6 +954,509 @@ pub fn parse_innertube_browse_json(root: &serde_json::Value) -> InnerTubeShelfPa
     );
     page.continuation = extract_primary_browse_continuation(root).or(fallback_continuation);
     page
+}
+
+fn is_members_only_badge_text(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.contains("members only")
+        || low.contains("members-only")
+        || low.contains("members first")
+        || low.contains("early access for members")
+        || low == "members"
+}
+
+fn is_paid_promo_badge_text(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.contains("buy or rent")
+        || low.contains("free with ads")
+        || low.contains("sponsored")
+        || low == "ad"
+}
+
+fn is_members_home_shelf_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    low.contains("member")
+}
+
+fn is_shorts_home_shelf_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    low == "shorts" || low.contains("shorts")
+}
+
+fn is_noise_home_shelf_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    low.contains("breaking news")
+        || low.contains("top news")
+        || low.contains("playable")
+        || low.contains("primetime")
+        || low.contains("movies")
+        || low.contains("free with ads")
+        || low.contains("posts")
+        || low.contains("sponsored")
+        || low.contains("mixes")
+        || low.contains("courses")
+        || low.contains("shopping")
+}
+
+fn collect_topic_chips_recursive(node: &serde_json::Value, chips: &mut Vec<HomeTopicChip>) {
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(chip) = map.get("chipCloudChipRenderer") {
+                if let Some(label) = extract_yt_text(chip.get("text"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    if !chips
+                        .iter()
+                        .any(|c: &HomeTopicChip| c.label.eq_ignore_ascii_case(&label))
+                    {
+                        let selected = chip
+                            .get("isSelected")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let continuation = chip
+                            .pointer("/navigationEndpoint/continuationCommand/token")
+                            .or_else(|| {
+                                chip.pointer(
+                                    "/navigationEndpoint/commandExecutorCommand/commands/0/continuationCommand/token",
+                                )
+                            })
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        chips.push(HomeTopicChip {
+                            label,
+                            continuation,
+                            selected,
+                        });
+                    }
+                }
+                return;
+            }
+            if let Some(cvm) = map.get("chipViewModel") {
+                if let Some(label) = cvm
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !chips
+                        .iter()
+                        .any(|c: &HomeTopicChip| c.label.eq_ignore_ascii_case(label))
+                    {
+                        let selected = cvm
+                            .get("selected")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let continuation = cvm
+                            .pointer("/onTap/innertubeCommand/continuationCommand/token")
+                            .or_else(|| {
+                                cvm.pointer(
+                                    "/onTap/serialCommand/commands/0/innertubeCommand/continuationCommand/token",
+                                )
+                            })
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        chips.push(HomeTopicChip {
+                            label: label.to_string(),
+                            continuation,
+                            selected,
+                        });
+                    }
+                }
+                return;
+            }
+            for val in map.values() {
+                collect_topic_chips_recursive(val, chips);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for it in arr {
+                collect_topic_chips_recursive(it, chips);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_home_topic_chips(root: &serde_json::Value) -> Vec<HomeTopicChip> {
+    let mut chips = Vec::new();
+    if let Some(tabs) = root
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+        .and_then(|v| v.as_array())
+    {
+        let selected_tab = tabs
+            .iter()
+            .find(|t| {
+                t.pointer("/tabRenderer/selected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .or_else(|| tabs.first());
+        if let Some(hdr) = selected_tab.and_then(|t| t.pointer("/tabRenderer/content/richGridRenderer/header")) {
+            collect_topic_chips_recursive(hdr, &mut chips);
+        }
+    }
+    if chips.is_empty() {
+        if let Some(hdr) = root.get("header") {
+            collect_topic_chips_recursive(hdr, &mut chips);
+        }
+    }
+    chips
+}
+
+fn collect_home_shelf_shorts(
+    node: &serde_json::Value,
+    shorts_out: &mut Vec<VideoItem>,
+    seen_shorts: &mut HashSet<String>,
+) {
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(sl) = map.get("shortsLockupViewModel") {
+                if let Some(item) = extract_video_from_shorts_lockup(sl) {
+                    if seen_shorts.insert(item.id.clone()) {
+                        shorts_out.push(item);
+                    }
+                }
+                return;
+            }
+            if let Some(ri) = map.get("reelItemRenderer") {
+                if let Some(item) = extract_video_from_reel_item(ri) {
+                    if seen_shorts.insert(item.id.clone()) {
+                        shorts_out.push(item);
+                    }
+                }
+                return;
+            }
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(mut item) = extract_video_from_renderer(vr) {
+                    item.is_short_flag = true;
+                    if seen_shorts.insert(item.id.clone()) {
+                        shorts_out.push(item);
+                    }
+                }
+                return;
+            }
+            for val in map.values() {
+                collect_home_shelf_shorts(val, shorts_out, seen_shorts);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_home_shelf_shorts(item, shorts_out, seen_shorts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_home_members_shelf_videos(
+    node: &serde_json::Value,
+    out: &mut Vec<VideoItem>,
+    seen: &mut HashSet<String>,
+) {
+    match node {
+        serde_json::Value::Object(map) => {
+            if map.contains_key("adSlotRenderer")
+                || map.contains_key("inFeedAdLayoutRenderer")
+                || map.contains_key("promotedSparklesWebRenderer")
+                || map.contains_key("displayAdRenderer")
+            {
+                return;
+            }
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(mut item) = extract_video_from_renderer(vr) {
+                    item.is_members_only = true;
+                    if !item.is_shorts() && seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            if let Some(lk) = map.get("lockupViewModel") {
+                if let Some(mut item) = extract_video_from_lockup(lk) {
+                    item.is_members_only = true;
+                    if !item.is_shorts() && seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            for val in map.values() {
+                collect_home_members_shelf_videos(val, out, seen);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_home_members_shelf_videos(item, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_rich_section_title(sec_content: &serde_json::Value) -> String {
+    if let Some(rs) = sec_content.get("richShelfRenderer") {
+        if let Some(t) = extract_yt_text(rs.get("title")) {
+            return t;
+        }
+    }
+    if let Some(gs) = sec_content.get("gridShelfViewModel") {
+        if let Some(t) = gs
+            .pointer("/header/sectionHeaderViewModel/headline/content")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                gs.pointer("/header/shelfHeaderViewModel/title/content")
+                    .and_then(|v| v.as_str())
+            })
+        {
+            return t.to_string();
+        }
+    }
+    if let Some(sh) = sec_content.get("shelfRenderer") {
+        if let Some(t) = extract_yt_text(sh.get("title")) {
+            return t;
+        }
+    }
+    if let Some(rs) = sec_content.get("reelShelfRenderer") {
+        if let Some(t) = extract_yt_text(rs.get("title")) {
+            return t;
+        }
+        return "Shorts".to_string();
+    }
+    String::new()
+}
+
+fn collect_home_grid_items(
+    items: &[serde_json::Value],
+    page: &mut InnerTubeShelfPage,
+    deferred_members_shelf: &mut Vec<VideoItem>,
+    seen_videos: &mut HashSet<String>,
+    seen_shorts: &mut HashSet<String>,
+) {
+    for entry in items {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+
+        // Primary Home Feed card (`richItemRenderer`)
+        if let Some(rich_item) = obj.get("richItemRenderer") {
+            let Some(content) = rich_item.get("content").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            // Skip in-feed ads, promos, and feed nudges
+            if content.contains_key("adSlotRenderer")
+                || content.contains_key("inFeedAdLayoutRenderer")
+                || content.contains_key("promotedSparklesWebRenderer")
+                || content.contains_key("displayAdRenderer")
+                || content.contains_key("feedNudgeRenderer")
+                || content.contains_key("radioRenderer")
+                || content.contains_key("playlistRenderer")
+            {
+                continue;
+            }
+
+            if let Some(vr) = content.get("videoRenderer") {
+                if let Some(item) = extract_video_from_renderer(vr) {
+                    if item.is_shorts() {
+                        if seen_shorts.insert(item.id.clone()) {
+                            page.shorts.push(item);
+                        }
+                    } else if seen_videos.insert(item.id.clone()) {
+                        if let Some(pct) = extract_renderer_watched_pct(vr) {
+                            page.watched_progress.push((item.id.clone(), pct));
+                        }
+                        page.videos.push(item);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(lk) = content.get("lockupViewModel") {
+                if let Some(item) = extract_video_from_lockup(lk) {
+                    if item.is_shorts() {
+                        if seen_shorts.insert(item.id.clone()) {
+                            page.shorts.push(item);
+                        }
+                    } else if seen_videos.insert(item.id.clone()) {
+                        if let Some(pct) = extract_lockup_watched_pct(lk) {
+                            page.watched_progress.push((item.id.clone(), pct));
+                        }
+                        page.videos.push(item);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(sl) = content.get("shortsLockupViewModel") {
+                if let Some(item) = extract_video_from_shorts_lockup(sl) {
+                    if seen_shorts.insert(item.id.clone()) {
+                        page.shorts.push(item);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(ri) = content.get("reelItemRenderer") {
+                if let Some(item) = extract_video_from_reel_item(ri) {
+                    if seen_shorts.insert(item.id.clone()) {
+                        page.shorts.push(item);
+                    }
+                }
+                continue;
+            }
+
+            continue;
+        }
+
+        // Injected Home Feed shelf (`richSectionRenderer`): isolate Shorts, defer Members-only shelves, drop noise shelves
+        if let Some(sec) = obj.get("richSectionRenderer") {
+            let Some(sec_content) = sec.get("content") else {
+                continue;
+            };
+            let title = extract_rich_section_title(sec_content);
+            let is_reel_shelf = sec_content.get("reelShelfRenderer").is_some()
+                || sec_content
+                    .pointer("/richShelfRenderer/isShorts")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                || is_shorts_home_shelf_title(&title);
+
+            if is_reel_shelf {
+                collect_home_shelf_shorts(sec_content, &mut page.shorts, seen_shorts);
+                continue;
+            }
+            if is_members_home_shelf_title(&title) {
+                collect_home_members_shelf_videos(sec_content, deferred_members_shelf, seen_videos);
+                continue;
+            }
+            if is_noise_home_shelf_title(&title) {
+                continue;
+            }
+            // Check if an untitled `gridShelfViewModel` or `richShelfRenderer` contains Shorts cards
+            let before_shorts = page.shorts.len();
+            if sec_content.get("gridShelfViewModel").is_some()
+                || sec_content.get("richShelfRenderer").is_some()
+            {
+                let mut probe_shorts = Vec::new();
+                let mut probe_seen = seen_shorts.clone();
+                collect_home_shelf_shorts(sec_content, &mut probe_shorts, &mut probe_seen);
+                if !probe_shorts.is_empty() && before_shorts == page.shorts.len() {
+                    for sh in probe_shorts {
+                        if seen_shorts.insert(sh.id.clone()) {
+                            page.shorts.push(sh);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Direct fallback for `continuationItemRenderer` at the tail of the grid
+        if let Some(cont_item) = obj.get("continuationItemRenderer") {
+            if let Some(tok) = extract_continuation_item_token(cont_item) {
+                page.continuation = Some(tok);
+            }
+            continue;
+        }
+    }
+}
+
+/// Structured parser for YouTube Home Feed (`FEwhat_to_watch`) responses and continuations:
+/// preserves YouTube's primary `richItemRenderer` ranking order, drops in-feed ads & noise shelves,
+/// isolates Shorts shelves into `page.shorts`, flags & defers Members-only shelves, and extracts topic chips.
+pub fn parse_innertube_home_json(root: &serde_json::Value) -> InnerTubeShelfPage {
+    let mut page = InnerTubeShelfPage {
+        visitor_data: root
+            .pointer("/responseContext/visitorData")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        topic_chips: extract_home_topic_chips(root),
+        ..Default::default()
+    };
+
+    let mut seen_videos = HashSet::new();
+    let mut seen_shorts = HashSet::new();
+    let mut deferred_members_shelf = Vec::new();
+    let mut found_structured_container = false;
+
+    if let Some(tabs) = root
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+        .and_then(|v| v.as_array())
+    {
+        let selected_tab = tabs
+            .iter()
+            .find(|t| {
+                t.pointer("/tabRenderer/selected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .or_else(|| tabs.first());
+
+        if let Some(contents) = selected_tab
+            .and_then(|t| t.pointer("/tabRenderer/content/richGridRenderer/contents"))
+            .and_then(|v| v.as_array())
+        {
+            found_structured_container = true;
+            collect_home_grid_items(
+                contents,
+                &mut page,
+                &mut deferred_members_shelf,
+                &mut seen_videos,
+                &mut seen_shorts,
+            );
+        }
+    }
+
+    if let Some(actions) = root
+        .get("onResponseReceivedActions")
+        .and_then(|v| v.as_array())
+    {
+        for act in actions {
+            if let Some(items) = act
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .or_else(|| act.pointer("/reloadContinuationItemsCommand/continuationItems"))
+                .and_then(|v| v.as_array())
+            {
+                found_structured_container = true;
+                collect_home_grid_items(
+                    items,
+                    &mut page,
+                    &mut deferred_members_shelf,
+                    &mut seen_videos,
+                    &mut seen_shorts,
+                );
+            }
+        }
+    }
+
+    if !found_structured_container {
+        return parse_innertube_browse_json(root);
+    }
+
+    // Append any Members-only shelf videos *after* primary recommendations so they never hijack top slots
+    // even when the user enables "Show Members-Only Videos" in Settings.
+    page.videos.extend(deferred_members_shelf);
+
+    if page.continuation.is_none() {
+        page.continuation = extract_primary_browse_continuation(root);
+    }
+    page
+}
+
+/// Reload Home Feed (`FEwhat_to_watch`) using a topic chip continuation token (`feedFilterChipBarRenderer`).
+pub async fn fetch_innertube_home_chip(
+    client: &reqwest::Client,
+    session: Option<&GoogleAccountSession>,
+    continuation: Option<&str>,
+) -> Result<InnerTubeShelfPage> {
+    if let Some(sess) = session {
+        fetch_innertube_shelf(client, sess, "FEwhat_to_watch", continuation).await
+    } else {
+        fetch_public_guest_home_feed(client, continuation).await
+    }
 }
 
 fn extract_continuation_item_token(cont_item: &serde_json::Value) -> Option<String> {
@@ -340,6 +1506,7 @@ fn extract_primary_browse_continuation(root: &serde_json::Value) -> Option<Strin
         for act in actions.iter().rev() {
             if let Some(items) = act
                 .pointer("/appendContinuationItemsAction/continuationItems")
+                .or_else(|| act.pointer("/reloadContinuationItemsCommand/continuationItems"))
                 .and_then(|v| v.as_array())
             {
                 if let Some(tok) = extract_last_continuation_from_array(items) {
@@ -706,6 +1873,113 @@ pub fn parse_relative_age_to_unix(raw: &str, now_unix: i64) -> Option<i64> {
     Some(now_unix.saturating_sub(secs))
 }
 
+fn extract_renderer_feedback_tokens(r: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let mut not_interested: Option<String> = None;
+    let mut dont_rec: Option<String> = None;
+    let Some(items) = r
+        .pointer("/menu/menuRenderer/items")
+        .and_then(|v| v.as_array())
+    else {
+        return (None, None);
+    };
+    for it in items {
+        let Some(svc) = it.get("menuServiceItemRenderer") else {
+            continue;
+        };
+        let tok = svc
+            .pointer("/serviceEndpoint/feedbackEndpoint/feedbackToken")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let Some(tok) = tok else {
+            continue;
+        };
+        let label = extract_yt_text(svc.get("text"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let icon = svc
+            .pointer("/icon/iconType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if not_interested.is_none()
+            && (label.contains("not interested") || icon == "NOT_INTERESTED")
+        {
+            not_interested = Some(tok.to_string());
+        } else if dont_rec.is_none()
+            && (label.contains("don't recommend")
+                || label.contains("dont recommend")
+                || icon == "REMOVE"
+                || icon == "DO_NOT_DISTURB")
+        {
+            dont_rec = Some(tok.to_string());
+        }
+    }
+    (not_interested, dont_rec)
+}
+
+fn collect_lockup_feedback_tokens(
+    node: &serde_json::Value,
+    not_interested: &mut Option<String>,
+    dont_rec: &mut Option<String>,
+) {
+    if not_interested.is_some() && dont_rec.is_some() {
+        return;
+    }
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(lvm) = map.get("listItemViewModel") {
+                let title = lvm
+                    .pointer("/title/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let tok = lvm
+                    .pointer("/rendererContext/commandContext/onTap/innertubeCommand/feedbackEndpoint/feedbackToken")
+                    .or_else(|| {
+                        lvm.pointer("/rendererContext/commandContext/onTap/serialCommand/commands/0/innertubeCommand/feedbackEndpoint/feedbackToken")
+                    })
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                if let Some(tok) = tok {
+                    if not_interested.is_none() && title.contains("not interested") {
+                        *not_interested = Some(tok.to_string());
+                    } else if dont_rec.is_none()
+                        && (title.contains("don't recommend") || title.contains("dont recommend"))
+                    {
+                        *dont_rec = Some(tok.to_string());
+                    }
+                }
+            }
+            if let Some(svc) = map.get("menuServiceItemRenderer") {
+                let label = extract_yt_text(svc.get("text"))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if let Some(tok) = svc
+                    .pointer("/serviceEndpoint/feedbackEndpoint/feedbackToken")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if not_interested.is_none() && label.contains("not interested") {
+                        *not_interested = Some(tok.to_string());
+                    } else if dont_rec.is_none()
+                        && (label.contains("don't recommend") || label.contains("dont recommend"))
+                    {
+                        *dont_rec = Some(tok.to_string());
+                    }
+                }
+            }
+            for val in map.values() {
+                collect_lockup_feedback_tokens(val, not_interested, dont_rec);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_lockup_feedback_tokens(item, not_interested, dont_rec);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_video_from_renderer(r: &serde_json::Value) -> Option<VideoItem> {
     let id = r.get("videoId").and_then(|v| v.as_str())?.to_string();
     if id.is_empty() {
@@ -737,25 +2011,47 @@ fn extract_video_from_renderer(r: &serde_json::Value) -> Option<VideoItem> {
         .and_then(|s| parse_rough_views(&s));
 
     let badges = r.get("badges").and_then(|v| v.as_array());
-    let is_live = badges
-        .map(|arr| {
-            arr.iter().any(|b| {
-                b.pointer("/metadataBadgeRenderer/style")
-                    .and_then(|s| s.as_str())
-                    == Some("BADGE_STYLE_TYPE_LIVE_NOW")
-            })
-        })
-        .filter(|&b| b);
-    let has_new_badge = badges
-        .map(|arr| {
-            arr.iter().any(|b| {
-                b.pointer("/metadataBadgeRenderer/label")
-                    .and_then(|s| s.as_str())
-                    .map(|l| l.eq_ignore_ascii_case("new"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
+    let mut is_members_only = false;
+    let mut is_paid_promo = false;
+    let mut is_live_flag = false;
+    let mut has_new_badge = false;
+    if let Some(arr) = badges {
+        for b in arr {
+            let style = b
+                .pointer("/metadataBadgeRenderer/style")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let label = b
+                .pointer("/metadataBadgeRenderer/label")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let icon = b
+                .pointer("/metadataBadgeRenderer/icon/iconType")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            if style == "BADGE_STYLE_TYPE_LIVE_NOW" {
+                is_live_flag = true;
+            }
+            if label.eq_ignore_ascii_case("new") {
+                has_new_badge = true;
+            }
+            if style.contains("MEMBERS_ONLY")
+                || style.contains("MEMBERSHIP")
+                || icon.contains("SPONSORSHIP")
+                || icon.contains("MEMBERSHIP")
+                || is_members_only_badge_text(label)
+            {
+                is_members_only = true;
+            }
+            if style == "BADGE_STYLE_TYPE_YPC" || is_paid_promo_badge_text(label) {
+                is_paid_promo = true;
+            }
+        }
+    }
+    if is_paid_promo && !is_members_only {
+        return None;
+    }
+    let is_live = is_live_flag.then_some(true);
 
     let channel_verified = r
         .get("ownerBadges")
@@ -815,6 +2111,7 @@ fn extract_video_from_renderer(r: &serde_json::Value) -> Option<VideoItem> {
     } else {
         Some(format!("https://www.youtube.com/watch?v={id}"))
     };
+    let (not_interested_token, dont_recommend_channel_token) = extract_renderer_feedback_tokens(r);
 
     Some(VideoItem {
         id,
@@ -832,6 +2129,10 @@ fn extract_video_from_renderer(r: &serde_json::Value) -> Option<VideoItem> {
         is_live,
         search_snippet,
         channel_verified,
+        is_members_only,
+        is_short_flag: is_reel,
+        not_interested_token,
+        dont_recommend_channel_token,
         ..Default::default()
     })
 }
@@ -916,19 +2217,41 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
     let mut view_count: Option<u64> = None;
     let mut published_text: Option<String> = None;
     let mut has_new_badge = false;
+    let mut is_members_only = false;
+    let mut is_paid_promo = false;
 
     if let Some(rows_arr) = rows {
         for (idx, row) in rows_arr.iter().enumerate() {
             if let Some(badges) = row.get("badges").and_then(|b| b.as_array()) {
                 for b in badges {
-                    if let Some(bt) = b
+                    let bt = b
                         .pointer("/badgeViewModel/badgeText")
                         .or_else(|| b.pointer("/metadataBadgeRenderer/label"))
                         .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    let bs = b
+                        .pointer("/badgeViewModel/badgeStyle")
+                        .or_else(|| b.pointer("/metadataBadgeRenderer/style"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    let icon = b
+                        .pointer("/badgeViewModel/icon/sources/0/clientResource/imageName")
+                        .or_else(|| b.pointer("/metadataBadgeRenderer/icon/iconType"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    if bt.trim().eq_ignore_ascii_case("new") {
+                        has_new_badge = true;
+                    }
+                    if bs.contains("COMMERCE")
+                        || bs.contains("MEMBERS")
+                        || icon.contains("SPONSORSHIP")
+                        || icon.contains("MEMBERSHIP")
+                        || is_members_only_badge_text(bt)
                     {
-                        if bt.trim().eq_ignore_ascii_case("new") {
-                            has_new_badge = true;
-                        }
+                        is_members_only = true;
+                    }
+                    if bs == "BADGE_STYLE_TYPE_YPC" || is_paid_promo_badge_text(bt) {
+                        is_paid_promo = true;
                     }
                 }
             }
@@ -936,6 +2259,29 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
                 continue;
             };
             for part in parts {
+                if let Some(b_arr) = part.get("badges").and_then(|b| b.as_array()) {
+                    for b in b_arr {
+                        let bt = b
+                            .pointer("/badgeViewModel/badgeText")
+                            .or_else(|| b.pointer("/metadataBadgeRenderer/label"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("");
+                        let bs = b
+                            .pointer("/badgeViewModel/badgeStyle")
+                            .or_else(|| b.pointer("/metadataBadgeRenderer/style"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("");
+                        if bs.contains("COMMERCE")
+                            || bs.contains("MEMBERS")
+                            || is_members_only_badge_text(bt)
+                        {
+                            is_members_only = true;
+                        }
+                        if is_paid_promo_badge_text(bt) {
+                            is_paid_promo = true;
+                        }
+                    }
+                }
                 let raw = part
                     .pointer("/text/content")
                     .and_then(|s| s.as_str())
@@ -943,7 +2289,19 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
                 let Some(txt) = raw else {
                     continue;
                 };
+                if is_members_only_badge_text(txt) {
+                    is_members_only = true;
+                    continue;
+                }
+                if is_paid_promo_badge_text(txt) {
+                    is_paid_promo = true;
+                    continue;
+                }
                 for seg in txt.split(['•', '·', '\n']) {
+                    if is_members_only_badge_text(seg) {
+                        is_members_only = true;
+                        continue;
+                    }
                     classify_metadata_segment(
                         seg,
                         idx,
@@ -961,6 +2319,9 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
         .or_else(|| l.pointer("/metadata/lockupMetadataViewModel/rendererContext/accessibilityContext/label"))
         .and_then(|v| v.as_str())
     {
+        if is_members_only_badge_text(a11y) {
+            is_members_only = true;
+        }
         for seg in a11y.split(['•', '·', '-']) {
             classify_metadata_segment(
                 seg,
@@ -970,6 +2331,10 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
                 &mut published_text,
             );
         }
+    }
+
+    if is_paid_promo && !is_members_only {
+        return None;
     }
 
     if published_text.is_none() && has_new_badge {
@@ -996,6 +2361,7 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
 
     let mut duration_string: Option<String> = None;
     let mut is_live: Option<bool> = None;
+    let mut is_short_flag = false;
     if let Some(overlays) = l
         .pointer("/contentImage/thumbnailViewModel/overlays")
         .and_then(|v| v.as_array())
@@ -1012,6 +2378,9 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
                     duration_string = Some("LIVE".to_string());
                 } else if trimmed.eq_ignore_ascii_case("SHORTS") {
                     duration_string = Some("SHORT".to_string());
+                    is_short_flag = true;
+                } else if is_members_only_badge_text(trimmed) {
+                    is_members_only = true;
                 } else if trimmed.contains(':') {
                     duration_string = Some(trimmed.to_string());
                 }
@@ -1022,6 +2391,15 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
     let timestamp = published_text
         .as_deref()
         .and_then(|s| parse_relative_age_to_unix(s, now_unix_secs()));
+    let mut not_interested_token = None;
+    let mut dont_recommend_channel_token = None;
+    if let Some(menu_node) = l.pointer("/metadata/lockupMetadataViewModel/menuButton") {
+        collect_lockup_feedback_tokens(
+            menu_node,
+            &mut not_interested_token,
+            &mut dont_recommend_channel_token,
+        );
+    }
 
     Some(VideoItem {
         id: id.clone(),
@@ -1034,9 +2412,17 @@ fn extract_video_from_lockup(l: &serde_json::Value) -> Option<VideoItem> {
         timestamp,
         published_text,
         view_count,
-        webpage_url: Some(format!("https://www.youtube.com/watch?v={id}")),
+        webpage_url: Some(if is_short_flag {
+            format!("https://www.youtube.com/shorts/{id}")
+        } else {
+            format!("https://www.youtube.com/watch?v={id}")
+        }),
         thumbnails,
         is_live,
+        is_members_only,
+        is_short_flag,
+        not_interested_token,
+        dont_recommend_channel_token,
         ..Default::default()
     })
 }
@@ -1103,6 +2489,7 @@ fn extract_video_from_shorts_lockup(sl: &serde_json::Value) -> Option<VideoItem>
         view_count,
         webpage_url: Some(format!("https://www.youtube.com/shorts/{id}")),
         thumbnails,
+        is_short_flag: true,
         ..Default::default()
     })
 }
@@ -1143,6 +2530,7 @@ fn extract_video_from_reel_item(r: &serde_json::Value) -> Option<VideoItem> {
         view_count,
         webpage_url: Some(format!("https://www.youtube.com/shorts/{id}")),
         thumbnails,
+        is_short_flag: true,
         ..Default::default()
     })
 }
@@ -1543,14 +2931,29 @@ fn collect_media_urls_recursive(v: &serde_json::Value, out: &mut Vec<CommentMedi
                     push_unique_media(out, url, label);
                 }
             }
-            if let Some(img) = map.get("image").or_else(|| map.get("thumbnail")) {
+            if let Some(img) = map
+                .get("image")
+                .or_else(|| map.get("thumbnail"))
+                .or_else(|| map.get("sticker"))
+                .or_else(|| map.get("animatedImage"))
+                .or_else(|| map.get("gif"))
+            {
                 if let Some(url) = best_url_from_sources_or_thumbs(img) {
-                    let lbl = if url.to_ascii_lowercase().contains("gif") {
-                        "[GIF]".to_string()
-                    } else {
-                        "[Image]".to_string()
-                    };
-                    push_unique_media(out, url, lbl);
+                    let low = url.to_ascii_lowercase();
+                    // Skip static Noto Unicode emoji PNGs (they already render natively as Unicode text)
+                    let is_static_noto = low.contains("fonts.gstatic.com/s/e/notoemoji")
+                        && !low.contains(".gif")
+                        && !low.contains(".webp");
+                    if !is_static_noto {
+                        let lbl = if low.contains("gif") || map.contains_key("animatedImage") {
+                            "[GIF]".to_string()
+                        } else if map.contains_key("sticker") {
+                            "[Sticker]".to_string()
+                        } else {
+                            "[Image]".to_string()
+                        };
+                        push_unique_media(out, url, lbl);
+                    }
                 }
             }
             if let Some(s) = map.get("url").and_then(|u| u.as_str()) {
@@ -2223,37 +3626,14 @@ pub async fn fetch_suggested_shorts(
     let mut page = if let Some(sess) = session {
         fetch_innertube_shelf(client, sess, "FEwhat_to_watch", continuation).await?
     } else {
-        let mut payload = serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": INNERTUBE_CLIENT_VERSION,
-                    "hl": "en",
-                    "gl": "US"
-                }
-            }
-        });
-        if let Some(cont) = continuation.filter(|c| !c.is_empty()) {
-            payload["continuation"] = serde_json::Value::String(cont.to_string());
-        } else {
-            payload["browseId"] = serde_json::Value::String("FEwhat_to_watch".to_string());
-        }
-        let req = client
-            .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
-            .timeout(std::time::Duration::from_secs(10))
-            .json(&payload);
-        let resp = apply_innertube_web_headers(req, None).send().await?;
-        if !resp.status().is_success() {
-            return Ok(InnerTubeShelfPage::default());
-        }
-        let root: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::Parse(format!("Invalid browse JSON: {e}")))?;
-        parse_innertube_browse_json(&root)
+        fetch_public_guest_home_feed(client, continuation).await?
     };
 
-    page.videos.retain(|v| v.is_shorts());
+    if !page.shorts.is_empty() {
+        page.videos = std::mem::take(&mut page.shorts);
+    } else {
+        page.videos.retain(|v| v.is_shorts());
+    }
     Ok(page)
 }
 
@@ -3617,6 +4997,1120 @@ pub async fn report_youtube_watch_progress(
     Ok(reported)
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// YouTube Live Video Chat (InnerTube `live_chat/get_live_chat` & `send_message`)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveChatMode {
+    #[default]
+    LiveChat,
+    TopChat,
+}
+
+impl LiveChatMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LiveChat => "Live Chat",
+            Self::TopChat => "Top Chat",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::LiveChat => "Live",
+            Self::TopChat => "Top",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::LiveChat => Self::TopChat,
+            Self::TopChat => Self::LiveChat,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveChatAuthorRole {
+    #[default]
+    Normal,
+    Member,
+    Moderator,
+    Owner,
+    Verified,
+}
+
+impl LiveChatAuthorRole {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Owner => "OWNER",
+            Self::Moderator => "MOD",
+            Self::Member => "MEMBER",
+            Self::Verified => "✓",
+            Self::Normal => "",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LiveChatItemKind {
+    #[default]
+    Text,
+    SuperChat {
+        amount: String,
+        color_hex: String,
+    },
+    SuperSticker {
+        amount: String,
+        sticker_label: String,
+    },
+    Membership {
+        header: String,
+    },
+    MembershipGift {
+        header: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct LiveChatMessage {
+    pub id: String,
+    pub author: String,
+    pub author_channel_id: String,
+    pub role: LiveChatAuthorRole,
+    pub is_member: bool,
+    pub is_verified: bool,
+    pub is_self: bool,
+    pub text: String,
+    pub kind: LiveChatItemKind,
+    pub media: Vec<CommentMedia>,
+    pub timestamp_usec: i64,
+    pub timestamp_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveChatPinnedBanner {
+    pub id: String,
+    pub author: String,
+    pub role: LiveChatAuthorRole,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct LiveChatBootstrap {
+    pub continuation: String,
+    pub top_chat_continuation: Option<String>,
+    pub live_chat_continuation: Option<String>,
+    pub active_mode: LiveChatMode,
+    pub is_replay: bool,
+    pub send_params: Option<String>,
+    pub disabled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveChatPollResult {
+    pub messages: Vec<LiveChatMessage>,
+    pub deleted_ids: Vec<String>,
+    pub deleted_author_ids: Vec<String>,
+    /// `None` = unchanged, `Some(Some(b))` = pin banner, `Some(None)` = unpin banner.
+    pub pinned_banner: Option<Option<LiveChatPinnedBanner>>,
+    pub next_continuation: Option<String>,
+    pub timeout_ms: u64,
+    pub send_params: Option<String>,
+    pub disabled_reason: Option<String>,
+    pub top_chat_continuation: Option<String>,
+    pub live_chat_continuation: Option<String>,
+    pub active_mode: Option<LiveChatMode>,
+    pub chat_ended: bool,
+}
+
+fn argb_u64_to_hex(argb: u64) -> String {
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+fn extract_live_chat_runs_text(val: Option<&serde_json::Value>) -> String {
+    let Some(obj) = val else {
+        return String::new();
+    };
+    if let Some(s) = obj.get("simpleText").and_then(|v| v.as_str()) {
+        return strip_zero_width(s).trim().to_string();
+    }
+    let Some(runs) = obj.get("runs").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for r in runs {
+        if let Some(txt) = r.get("text").and_then(|v| v.as_str()) {
+            let cleaned = strip_zero_width(txt);
+            if !cleaned.is_empty() {
+                out.push_str(&cleaned);
+            }
+        } else if let Some(em) = r.get("emoji") {
+            let is_custom = em
+                .get("isCustomEmoji")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let em_str = if is_custom {
+                em.pointer("/shortcuts/0")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        em.pointer("/image/accessibility/accessibilityData/label")
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| em.get("emojiId").and_then(|v| v.as_str()))
+            } else {
+                em.get("emojiId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.chars().count() <= 8)
+                    .or_else(|| em.pointer("/shortcuts/0").and_then(|v| v.as_str()))
+                    .or_else(|| {
+                        em.pointer("/image/accessibility/accessibilityData/label")
+                            .and_then(|v| v.as_str())
+                    })
+            };
+            if let Some(s) = em_str {
+                let s_clean = strip_zero_width(s);
+                if !s_clean.is_empty() {
+                    if !out.is_empty() && !out.ends_with(' ') && s_clean.starts_with(':') {
+                        out.push(' ');
+                    }
+                    out.push_str(&s_clean);
+                }
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Extract custom channel emotes, animated stickers, and GIF images from Live Chat `message.runs`.
+fn extract_live_chat_media_from_runs(val: Option<&serde_json::Value>) -> Vec<CommentMedia> {
+    let mut out = Vec::new();
+    let Some(runs) = val
+        .and_then(|o| o.get("runs"))
+        .and_then(|v| v.as_array())
+    else {
+        return out;
+    };
+    for r in runs {
+        if let Some(em) = r.get("emoji") {
+            let is_custom = em
+                .get("isCustomEmoji")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let Some(url) = em.get("image").and_then(best_url_from_sources_or_thumbs) {
+                let low = url.to_ascii_lowercase();
+                let is_rich_media = is_custom
+                    || low.contains("yt3.ggpht.com")
+                    || low.contains("googleusercontent.com")
+                    || low.contains(".gif")
+                    || low.contains(".webp")
+                    || low.contains("tenor")
+                    || low.contains("giphy");
+                if is_rich_media {
+                    let label = em
+                        .pointer("/shortcuts/0")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            em.pointer("/image/accessibility/accessibilityData/label")
+                                .and_then(|v| v.as_str())
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("[Sticker]")
+                        .to_string();
+                    push_unique_media(&mut out, url, label);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_live_chat_author_badges(
+    badges_val: Option<&serde_json::Value>,
+) -> (LiveChatAuthorRole, bool, bool) {
+    let mut is_owner = false;
+    let mut is_mod = false;
+    let mut is_member = false;
+    let mut is_verified = false;
+    if let Some(arr) = badges_val.and_then(|v| v.as_array()) {
+        for b in arr {
+            let Some(br) = b.get("liveChatAuthorBadgeRenderer") else {
+                continue;
+            };
+            let icon = br
+                .pointer("/icon/iconType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tip = br
+                .get("tooltip")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let has_custom = br.get("customThumbnail").is_some();
+
+            if icon == "OWNER" || tip.contains("owner") {
+                is_owner = true;
+            } else if icon == "MODERATOR" || tip.contains("moderator") {
+                is_mod = true;
+            } else if icon == "VERIFIED" || tip.contains("verified") {
+                is_verified = true;
+            } else if has_custom || tip.contains("member") {
+                is_member = true;
+            }
+        }
+    }
+    let role = if is_owner {
+        LiveChatAuthorRole::Owner
+    } else if is_mod {
+        LiveChatAuthorRole::Moderator
+    } else if is_member {
+        LiveChatAuthorRole::Member
+    } else if is_verified {
+        LiveChatAuthorRole::Verified
+    } else {
+        LiveChatAuthorRole::Normal
+    };
+    (role, is_member, is_verified)
+}
+
+fn extract_live_chat_view_selector(
+    node: &serde_json::Value,
+) -> (Option<String>, Option<String>, Option<LiveChatMode>, bool) {
+    let mut top_tok = None;
+    let mut live_tok = None;
+    let mut active = None;
+    let mut is_replay_selector = false;
+    let Some(items) = node
+        .pointer("/header/liveChatHeaderRenderer/viewSelector/sortFilterSubMenuRenderer/subMenuItems")
+        .and_then(|v| v.as_array())
+    else {
+        return (None, None, None, false);
+    };
+    for it in items {
+        let title = it
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if title.contains("replay") {
+            is_replay_selector = true;
+        }
+        let selected = it.get("selected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let tok = it
+            .pointer("/continuation/reloadContinuationData/continuation")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if title.contains("top") {
+            top_tok = tok;
+            if selected {
+                active = Some(LiveChatMode::TopChat);
+            }
+        } else if title.contains("live") {
+            live_tok = tok;
+            if selected {
+                active = Some(LiveChatMode::LiveChat);
+            }
+        }
+    }
+    (top_tok, live_tok, active, is_replay_selector)
+}
+
+fn extract_live_chat_action_panel(
+    cont: &serde_json::Value,
+) -> (Option<String>, Option<String>) {
+    let send_params = cont
+        .pointer("/actionPanel/liveChatMessageInputRenderer/sendButton/buttonRenderer/serviceEndpoint/sendLiveChatMessageEndpoint/params")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let disabled_reason = cont
+        .pointer("/actionPanel/liveChatRestrictedParticipationRenderer/message")
+        .map(|v| extract_live_chat_runs_text(Some(v)))
+        .filter(|s| !s.is_empty());
+    (send_params, disabled_reason)
+}
+
+fn parse_live_chat_item(item: &serde_json::Value) -> Option<LiveChatMessage> {
+    if let Some(r) = item.get("liveChatTextMessageRenderer") {
+        let id = r.get("id").and_then(|v| v.as_str())?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let author = extract_yt_text(r.get("authorName")).unwrap_or_else(|| "Viewer".to_string());
+        let author_channel_id = r
+            .get("authorExternalChannelId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (role, is_member, is_verified) = parse_live_chat_author_badges(r.get("authorBadges"));
+        let text = extract_live_chat_runs_text(r.get("message"));
+        let media = extract_live_chat_media_from_runs(r.get("message"));
+        if text.is_empty() && media.is_empty() {
+            return None;
+        }
+        let timestamp_usec = r
+            .get("timestampUsec")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let timestamp_text = extract_yt_text(r.get("timestampText")).unwrap_or_default();
+        return Some(LiveChatMessage {
+            id,
+            author,
+            author_channel_id,
+            role,
+            is_member,
+            is_verified,
+            is_self: false,
+            text,
+            kind: LiveChatItemKind::Text,
+            media,
+            timestamp_usec,
+            timestamp_text,
+        });
+    }
+
+    if let Some(r) = item.get("liveChatPaidMessageRenderer") {
+        let id = r.get("id").and_then(|v| v.as_str())?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let author = extract_yt_text(r.get("authorName")).unwrap_or_else(|| "Supporter".to_string());
+        let author_channel_id = r
+            .get("authorExternalChannelId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (role, is_member, is_verified) = parse_live_chat_author_badges(r.get("authorBadges"));
+        let amount = extract_yt_text(r.get("purchaseAmountText")).unwrap_or_else(|| "Super Chat".into());
+        let color_hex = r
+            .get("bodyBackgroundColor")
+            .or_else(|| r.get("headerBackgroundColor"))
+            .and_then(|v| v.as_u64())
+            .map(argb_u64_to_hex)
+            .unwrap_or_else(|| "#FFB300".to_string());
+        let text = extract_live_chat_runs_text(r.get("message"));
+        let media = extract_live_chat_media_from_runs(r.get("message"));
+        let timestamp_usec = r
+            .get("timestampUsec")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let timestamp_text = extract_yt_text(r.get("timestampText")).unwrap_or_default();
+        return Some(LiveChatMessage {
+            id,
+            author,
+            author_channel_id,
+            role,
+            is_member,
+            is_verified,
+            is_self: false,
+            text,
+            kind: LiveChatItemKind::SuperChat { amount, color_hex },
+            media,
+            timestamp_usec,
+            timestamp_text,
+        });
+    }
+
+    if let Some(r) = item.get("liveChatPaidStickerRenderer") {
+        let id = r.get("id").and_then(|v| v.as_str())?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let author = extract_yt_text(r.get("authorName")).unwrap_or_else(|| "Supporter".to_string());
+        let author_channel_id = r
+            .get("authorExternalChannelId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (role, is_member, is_verified) = parse_live_chat_author_badges(r.get("authorBadges"));
+        let amount = extract_yt_text(r.get("purchaseAmountText")).unwrap_or_else(|| "Sticker".into());
+        let sticker_label = r
+            .pointer("/sticker/accessibility/accessibilityData/label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Super Sticker")
+            .to_string();
+        let mut media = Vec::new();
+        if let Some(url) = r.get("sticker").and_then(best_url_from_sources_or_thumbs) {
+            push_unique_media(&mut media, url, sticker_label.clone());
+        }
+        let timestamp_usec = r
+            .get("timestampUsec")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        return Some(LiveChatMessage {
+            id,
+            author,
+            author_channel_id,
+            role,
+            is_member,
+            is_verified,
+            is_self: false,
+            text: sticker_label.clone(),
+            kind: LiveChatItemKind::SuperSticker {
+                amount,
+                sticker_label,
+            },
+            media,
+            timestamp_usec,
+            timestamp_text: String::new(),
+        });
+    }
+
+    if let Some(r) = item.get("liveChatMembershipItemRenderer") {
+        let id = r.get("id").and_then(|v| v.as_str())?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let author = extract_yt_text(r.get("authorName")).unwrap_or_else(|| "Member".to_string());
+        let author_channel_id = r
+            .get("authorExternalChannelId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let header = extract_live_chat_runs_text(r.get("headerPrimaryText"))
+            .is_empty()
+            .then(|| extract_live_chat_runs_text(r.get("headerSubtext")))
+            .unwrap_or_else(|| extract_live_chat_runs_text(r.get("headerPrimaryText")));
+        let header = if header.is_empty() {
+            "Joined channel membership".to_string()
+        } else {
+            header
+        };
+        let text = extract_live_chat_runs_text(r.get("message"));
+        let media = extract_live_chat_media_from_runs(r.get("message"));
+        let timestamp_usec = r
+            .get("timestampUsec")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        return Some(LiveChatMessage {
+            id,
+            author,
+            author_channel_id,
+            role: LiveChatAuthorRole::Member,
+            is_member: true,
+            is_verified: false,
+            is_self: false,
+            text,
+            kind: LiveChatItemKind::Membership { header },
+            media,
+            timestamp_usec,
+            timestamp_text: String::new(),
+        });
+    }
+
+    if let Some(r) = item.get("liveChatSponsorshipsGiftPurchaseAnnouncementRenderer") {
+        let id = r.get("id").and_then(|v| v.as_str())?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let hdr = r.pointer("/header/liveChatSponsorshipsHeaderRenderer");
+        let author = hdr
+            .and_then(|h| extract_yt_text(h.get("authorName")))
+            .unwrap_or_else(|| "Supporter".to_string());
+        let header = hdr
+            .map(|h| extract_live_chat_runs_text(h.get("primaryText")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Gifted memberships".to_string());
+        let timestamp_usec = r
+            .get("timestampUsec")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        return Some(LiveChatMessage {
+            id,
+            author,
+            author_channel_id: r
+                .get("authorExternalChannelId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            role: LiveChatAuthorRole::Member,
+            is_member: true,
+            is_verified: false,
+            is_self: false,
+            text: String::new(),
+            kind: LiveChatItemKind::MembershipGift { header },
+            media: Vec::new(),
+            timestamp_usec,
+            timestamp_text: String::new(),
+        });
+    }
+
+    if let Some(r) = item.get("giftMessageViewModel") {
+        let id = r.get("id").and_then(|v| v.as_str())?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let author = r
+            .pointer("/authorName/content")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Supporter")
+            .to_string();
+        let header = r
+            .pointer("/text/content")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Sent a gift")
+            .to_string();
+        return Some(LiveChatMessage {
+            id,
+            author,
+            author_channel_id: String::new(),
+            role: LiveChatAuthorRole::Member,
+            is_member: true,
+            is_verified: false,
+            is_self: false,
+            text: String::new(),
+            kind: LiveChatItemKind::MembershipGift { header },
+            media: Vec::new(),
+            timestamp_usec: 0,
+            timestamp_text: String::new(),
+        });
+    }
+
+    None
+}
+
+fn parse_live_chat_pinned_banner(cmd: &serde_json::Value) -> Option<LiveChatPinnedBanner> {
+    let br = cmd.pointer("/bannerRenderer/liveChatBannerRenderer")?;
+    let id = br
+        .get("actionId")
+        .or_else(|| br.get("targetId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("pinned")
+        .to_string();
+    let msg_r = br.pointer("/contents/liveChatTextMessageRenderer")?;
+    let author = extract_yt_text(msg_r.get("authorName")).unwrap_or_else(|| "Pinned".to_string());
+    let (role, _, _) = parse_live_chat_author_badges(msg_r.get("authorBadges"));
+    let text = extract_live_chat_runs_text(msg_r.get("message"));
+    if text.is_empty() {
+        return None;
+    }
+    Some(LiveChatPinnedBanner {
+        id,
+        author,
+        role,
+        text,
+    })
+}
+
+/// Extract initial Live Chat continuation & Top/Live view tokens from InnerTube `/next` or popout `ytInitialData`.
+pub fn parse_live_chat_bootstrap_from_json(root: &serde_json::Value) -> Option<LiveChatBootstrap> {
+    if let Some(lcr) = root.pointer("/contents/twoColumnWatchNextResults/conversationBar/liveChatRenderer")
+    {
+        let mut cont = None;
+        let mut is_replay = lcr
+            .get("isReplay")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some(arr) = lcr.get("continuations").and_then(|v| v.as_array()) {
+            for c in arr {
+                if let Some(tok) = c
+                    .pointer("/reloadContinuationData/continuation")
+                    .or_else(|| c.pointer("/invalidationContinuationData/continuation"))
+                    .or_else(|| c.pointer("/timedContinuationData/continuation"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    cont = Some(tok.to_string());
+                    break;
+                }
+                if let Some(tok) = c
+                    .pointer("/liveChatReplayContinuationData/continuation")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    cont = Some(tok.to_string());
+                    is_replay = true;
+                    break;
+                }
+            }
+        }
+        let (_top_tok, _live_tok, active_mode_opt, is_replay_sel) =
+            extract_live_chat_view_selector(lcr);
+        if is_replay_sel {
+            is_replay = true;
+        }
+        // NOTE: `/next`'s `liveChatRenderer.header.viewSelector` carries short (~42-char)
+        // video-less template tokens that `/live_chat/get_live_chat` rejects with HTTP 400.
+        // Always start with `lcr.continuations[0]` (`cont`) and obtain the real (~326-char)
+        // Top/Live view-selector tokens from the first `get_live_chat` response.
+        let continuation = cont?;
+        return Some(LiveChatBootstrap {
+            continuation,
+            top_chat_continuation: None,
+            live_chat_continuation: None,
+            active_mode: active_mode_opt.unwrap_or(LiveChatMode::TopChat),
+            is_replay,
+            send_params: None,
+            disabled_reason: None,
+        });
+    }
+
+    if let Some(lcc) = root.pointer("/continuationContents/liveChatContinuation") {
+        let mut cont = None;
+        let mut is_replay = lcc
+            .get("isReplay")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some(arr) = lcc.get("continuations").and_then(|v| v.as_array()) {
+            for c in arr {
+                if let Some(tok) = c
+                    .pointer("/invalidationContinuationData/continuation")
+                    .or_else(|| c.pointer("/timedContinuationData/continuation"))
+                    .or_else(|| c.pointer("/reloadContinuationData/continuation"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    cont = Some(tok.to_string());
+                    break;
+                }
+                if let Some(tok) = c
+                    .pointer("/liveChatReplayContinuationData/continuation")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    cont = Some(tok.to_string());
+                    is_replay = true;
+                    break;
+                }
+            }
+        }
+        let (top_tok, live_tok, active_mode_opt, is_replay_sel) =
+            extract_live_chat_view_selector(lcc);
+        if is_replay_sel {
+            is_replay = true;
+        }
+        let (send_params, disabled_reason) = extract_live_chat_action_panel(lcc);
+        let continuation = cont
+            .or_else(|| live_tok.clone())
+            .or_else(|| top_tok.clone())?;
+        return Some(LiveChatBootstrap {
+            continuation,
+            top_chat_continuation: top_tok,
+            live_chat_continuation: live_tok,
+            active_mode: active_mode_opt.unwrap_or(LiveChatMode::LiveChat),
+            is_replay,
+            send_params,
+            disabled_reason,
+        });
+    }
+
+    None
+}
+
+/// Parse one `/youtubei/v1/live_chat/get_live_chat` response into incremental messages, deletions,
+/// pinned banner updates, next continuation token + `timeoutMs`, and composer state.
+pub fn parse_live_chat_poll_json(root: &serde_json::Value) -> LiveChatPollResult {
+    let mut res = LiveChatPollResult {
+        timeout_ms: 3000,
+        ..Default::default()
+    };
+    let Some(lcc) = root.pointer("/continuationContents/liveChatContinuation") else {
+        res.chat_ended = true;
+        return res;
+    };
+
+    let (top_tok, live_tok, active_mode, _) = extract_live_chat_view_selector(lcc);
+    res.top_chat_continuation = top_tok;
+    res.live_chat_continuation = live_tok;
+    res.active_mode = active_mode;
+
+    let (send_params, disabled_reason) = extract_live_chat_action_panel(lcc);
+    res.send_params = send_params;
+    res.disabled_reason = disabled_reason;
+
+    if let Some(actions) = lcc.get("actions").and_then(|v| v.as_array()) {
+        for act in actions {
+            if let Some(add) = act.get("addChatItemAction") {
+                if let Some(item) = add.get("item") {
+                    if let Some(msg) = parse_live_chat_item(item) {
+                        res.messages.push(msg);
+                    }
+                }
+            } else if let Some(del) = act.get("markChatItemAsDeletedAction") {
+                if let Some(tid) = del
+                    .get("targetItemId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    res.deleted_ids.push(tid.to_string());
+                }
+            } else if let Some(del_auth) = act.get("markChatItemsByAuthorAsDeletedAction") {
+                if let Some(cid) = del_auth
+                    .get("externalChannelId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    res.deleted_author_ids.push(cid.to_string());
+                }
+            } else if let Some(pin_cmd) = act.get("addBannerToLiveChatCommand") {
+                if let Some(banner) = parse_live_chat_pinned_banner(pin_cmd) {
+                    res.pinned_banner = Some(Some(banner));
+                }
+            } else if act.get("removeBannerForLiveChatCommand").is_some() {
+                res.pinned_banner = Some(None);
+            }
+        }
+    }
+
+    if let Some(conts) = lcc.get("continuations").and_then(|v| v.as_array()) {
+        for c in conts {
+            for key in [
+                "invalidationContinuationData",
+                "timedContinuationData",
+                "reloadContinuationData",
+            ] {
+                if let Some(obj) = c.get(key) {
+                    if let Some(tok) = obj
+                        .get("continuation")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        res.next_continuation = Some(tok.to_string());
+                        if let Some(ms) = obj.get("timeoutMs").and_then(|v| v.as_u64()) {
+                            res.timeout_ms = ms;
+                        }
+                        break;
+                    }
+                }
+            }
+            if res.next_continuation.is_some() {
+                break;
+            }
+        }
+    }
+
+    if res.next_continuation.is_none() {
+        res.chat_ended = true;
+    }
+    res
+}
+
+fn extract_yt_initial_data_json(html: &str) -> Option<serde_json::Value> {
+    for marker in [
+        "window[\"ytInitialData\"] = ",
+        "var ytInitialData = ",
+        "ytInitialData = ",
+    ] {
+        if let Some(pos) = html.find(marker) {
+            let slice = &html[pos + marker.len()..];
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut start_idx = None;
+            for (i, b) in slice.bytes().enumerate() {
+                if start_idx.is_none() {
+                    if b == b'{' {
+                        start_idx = Some(i);
+                        depth = 1;
+                    }
+                    continue;
+                }
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let json_str = &slice[start_idx.unwrap()..=i];
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                                    return Some(v);
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discover an active YouTube Live Chat session via InnerTube `/next` (auth then public fallback)
+/// and popout HTML (`ytInitialData`) fallback.
+pub async fn bootstrap_live_chat(
+    client: &reqwest::Client,
+    session: Option<&GoogleAccountSession>,
+    video_id: &str,
+) -> Result<Option<LiveChatBootstrap>> {
+    let clean_id = video_id.trim_start_matches("RD");
+    if clean_id.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. Try InnerTube `/next` (signed-in first when cookies exist, then public fallback)
+    let attempts: Vec<Option<&GoogleAccountSession>> = if let Some(sess) = session {
+        if sess.capabilities().innertube_cookies {
+            vec![Some(sess), None]
+        } else {
+            vec![None]
+        }
+    } else {
+        vec![None]
+    };
+
+    for sess_opt in &attempts {
+        let ctx = resolve_innertube_context(client, *sess_opt).await;
+        let payload = serde_json::json!({
+            "context": build_live_chat_client_context(&ctx),
+            "videoId": clean_id
+        });
+        let req = client
+            .post("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&payload);
+        let resp = apply_live_chat_headers(req, *sess_opt, &ctx).send().await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(json) = r.json::<serde_json::Value>().await {
+                    if let Some(boot) = parse_live_chat_bootstrap_from_json(&json) {
+                        return Ok(Some(boot));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: popout live chat HTML (`ytInitialData`), trying signed-in then public
+    let popout_url = format!("https://www.youtube.com/live_chat?v={clean_id}&is_popout=1");
+    for sess_opt in &attempts {
+        let mut pop_req = client
+            .get(&popout_url)
+            .timeout(std::time::Duration::from_secs(10))
+            .header(USER_AGENT, PHAENNA_USER_AGENT)
+            .header("Referer", format!("https://www.youtube.com/watch?v={clean_id}"));
+        if let Some(sess) = sess_opt {
+            if let Some(cookie_hdr) = sess.cookie_header() {
+                pop_req = pop_req.header(COOKIE, cookie_hdr);
+            }
+            if let Some(profile) = sess.active_profile() {
+                pop_req = pop_req.header("X-Goog-PageId", &profile.page_id);
+            }
+        }
+        if let Ok(r) = pop_req.send().await {
+            if r.status().is_success() {
+                if let Ok(html) = r.text().await {
+                    if let Some(init_json) = extract_yt_initial_data_json(&html) {
+                        if let Some(boot) = parse_live_chat_bootstrap_from_json(&init_json) {
+                            return Ok(Some(boot));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn build_live_chat_client_context(ctx: &InnerTubeClientContext) -> serde_json::Value {
+    serde_json::json!({
+        "client": {
+            "clientName": "WEB",
+            "clientVersion": ctx.client_version,
+            "hl": ctx.hl,
+            "gl": ctx.gl
+        }
+    })
+}
+
+fn apply_live_chat_headers(
+    mut req: reqwest::RequestBuilder,
+    session: Option<&GoogleAccountSession>,
+    ctx: &InnerTubeClientContext,
+) -> reqwest::RequestBuilder {
+    req = req
+        .header(USER_AGENT, PHAENNA_USER_AGENT)
+        .header(CONTENT_TYPE, "application/json")
+        .header("Origin", "https://www.youtube.com")
+        .header("X-Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
+        .header("X-YouTube-Client-Name", "1")
+        .header("X-YouTube-Client-Version", &ctx.client_version);
+
+    if let Some(sess) = session {
+        if let (Some(auth_hdr), Some(cookie_hdr)) = (
+            sess.sapisid_authorization("https://www.youtube.com", now_unix_secs()),
+            sess.cookie_header(),
+        ) {
+            req = req
+                .header(AUTHORIZATION, auth_hdr)
+                .header(COOKIE, cookie_hdr)
+                .header("X-Goog-AuthUser", &ctx.session_index);
+            if let Some(profile) = sess.active_profile() {
+                req = req.header("X-Goog-PageId", &profile.page_id);
+            }
+        }
+    }
+    req
+}
+
+fn format_innertube_http_error(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(msg) = val
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("HTTP {} ({msg})", status.as_u16());
+        }
+    }
+    format!("HTTP {status}")
+}
+
+/// Poll one batch of live chat actions from `/youtubei/v1/live_chat/get_live_chat`
+/// (automatically falling back to public read-only poll if cookie-auth headers fail).
+pub async fn poll_live_chat(
+    client: &reqwest::Client,
+    session: Option<&GoogleAccountSession>,
+    continuation: &str,
+) -> Result<LiveChatPollResult> {
+    let use_auth = session.filter(|s| s.capabilities().innertube_cookies);
+    let ctx = resolve_innertube_context(client, use_auth).await;
+    let payload = serde_json::json!({
+        "context": build_live_chat_client_context(&ctx),
+        "continuation": continuation
+    });
+    let req = client
+        .post("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(12))
+        .json(&payload);
+    let resp = apply_live_chat_headers(req, use_auth, &ctx).send().await;
+
+    let ok_resp = match resp {
+        Ok(r) if r.status().is_success() => r,
+        other => {
+            if use_auth.is_some() {
+                // Retry unauthenticated with clean WEB context (no visitorData/auth mismatch)
+                let pub_ctx = resolve_innertube_context(client, None).await;
+                let pub_payload = serde_json::json!({
+                    "context": build_live_chat_client_context(&pub_ctx),
+                    "continuation": continuation
+                });
+                let pub_req = client
+                    .post("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?prettyPrint=false")
+                    .timeout(std::time::Duration::from_secs(12))
+                    .json(&pub_payload);
+                let pub_resp = apply_live_chat_headers(pub_req, None, &pub_ctx)
+                    .send()
+                    .await?;
+                let st = pub_resp.status();
+                if !st.is_success() {
+                    let body = pub_resp.text().await.unwrap_or_default();
+                    return Err(AppError::Http(format_innertube_http_error(st, &body)));
+                }
+                pub_resp
+            } else {
+                let r = other?;
+                let st = r.status();
+                let body = r.text().await.unwrap_or_default();
+                return Err(AppError::Http(format_innertube_http_error(st, &body)));
+            }
+        }
+    };
+
+    let root: serde_json::Value = ok_resp
+        .json()
+        .await
+        .map_err(|e| AppError::Parse(format!("Invalid live_chat JSON: {e}")))?;
+    Ok(parse_live_chat_poll_json(&root))
+}
+
+/// Send a live chat message via `/youtubei/v1/live_chat/send_message` using active session cookies + `SAPISIDHASH`.
+pub async fn send_live_chat_message(
+    client: &reqwest::Client,
+    session: &GoogleAccountSession,
+    send_params: &str,
+    message_text: &str,
+) -> Result<Option<LiveChatMessage>> {
+    let text = message_text.trim();
+    if text.is_empty() {
+        return Err(AppError::Parse("Live chat message cannot be empty".into()));
+    }
+    if !session.capabilities().innertube_cookies {
+        return Err(AppError::Auth(
+            "Sign in with YouTube browser cookies ([L]) to send Live Chat messages".into(),
+        ));
+    }
+    let ctx = resolve_innertube_context(client, Some(session)).await;
+    let client_msg_id = format!("phaenna-{}-{}", now_unix_secs(), rand::random::<u32>());
+    let payload = serde_json::json!({
+        "context": build_live_chat_client_context(&ctx),
+        "params": send_params,
+        "clientMessageId": client_msg_id,
+        "richMessage": {
+            "textRuns": [{ "text": text }]
+        }
+    });
+    let req = client
+        .post("https://www.youtube.com/youtubei/v1/live_chat/send_message?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&payload);
+    let resp = apply_live_chat_headers(req, Some(session), &ctx)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Http(format!(
+            "Live chat send rejected ({})",
+            format_innertube_http_error(status, &body)
+        )));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Parse(format!("Invalid send_message JSON: {e}")))?;
+
+    if let Some(actions) = json.get("actions").and_then(|v| v.as_array()) {
+        for act in actions {
+            if let Some(err_txt) = act
+                .pointer("/addChatItemAction/item/liveChatErrorMessageRenderer/errorText")
+                .or_else(|| act.pointer("/showLiveChatActionPanelAction/panelToOpen/liveChatActionPanelRenderer/contents/liveChatErrorMessageRenderer/errorText"))
+                .map(|v| extract_live_chat_runs_text(Some(v)))
+                .filter(|s| !s.is_empty())
+            {
+                return Err(AppError::Http(err_txt));
+            }
+            if let Some(item) = act.pointer("/addChatItemAction/item") {
+                if let Some(mut msg) = parse_live_chat_item(item) {
+                    msg.is_self = true;
+                    return Ok(Some(msg));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4375,5 +6869,428 @@ mod tests {
         });
         let page = parse_innertube_browse_json(&payload);
         assert_eq!(page.continuation.as_deref(), Some("MAIN_GRID_TOKEN"));
+    }
+
+    #[test]
+    fn test_parse_ytcfg_from_html_extracts_live_client_context() {
+        let html = r#"<script>ytcfg.set({"INNERTUBE_CLIENT_VERSION":"2.20261209.05.00","VISITOR_DATA":"CgtBQkNERUZHSElKSw\u003d\u003d","GL":"SA","HL":"ar","SESSION_INDEX":"1"});</script>"#;
+        let ctx = parse_ytcfg_from_html(html);
+        assert_eq!(ctx.client_version, "2.20261209.05.00");
+        assert_eq!(ctx.visitor_data.as_deref(), Some("CgtBQkNERUZHSElKSw=="));
+        assert_eq!(ctx.gl, "SA");
+        assert_eq!(ctx.hl, "en");
+        assert_eq!(ctx.session_index, "1");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_chat_network_smoke() {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .user_agent("phaenna/2.5.0")
+            .build()
+            .unwrap();
+        let search = search_innertube(&client, None, "live gaming", Some("EgJAAQ%3D%3D"), None)
+            .await
+            .expect("live search");
+        let live_vid = search
+            .videos
+            .iter()
+            .find(|v| v.is_live_stream())
+            .or_else(|| search.videos.first())
+            .expect("at least one live video")
+            .id
+            .clone();
+        eprintln!("SMOKE live_vid={live_vid}");
+        let boot = bootstrap_live_chat(&client, None, &live_vid)
+            .await
+            .expect("bootstrap ok")
+            .expect("bootstrap found");
+        eprintln!("SMOKE boot cont len={}", boot.continuation.len());
+        let p1 = poll_live_chat(&client, None, &boot.continuation)
+            .await
+            .expect("poll1 ok");
+        eprintln!(
+            "SMOKE poll1 msgs={} ended={} next={}",
+            p1.messages.len(),
+            p1.chat_ended,
+            p1.next_continuation.is_some()
+        );
+        assert!(!p1.chat_ended);
+        let tok2 = p1
+            .live_chat_continuation
+            .or(p1.next_continuation)
+            .expect("next tok");
+        let p2 = poll_live_chat(&client, None, &tok2)
+            .await
+            .expect("poll2 ok");
+        eprintln!("SMOKE poll2 msgs={} ended={}", p2.messages.len(), p2.chat_ended);
+    }
+
+    #[test]
+    fn test_parse_innertube_home_json_structured_members_ads_shorts_chips_and_feedback() {
+        let payload = serde_json::json!({
+            "responseContext": { "visitorData": "CgtWT19URVNU" },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "selected": true,
+                            "content": {
+                                "richGridRenderer": {
+                                    "header": {
+                                        "feedFilterChipBarRenderer": {
+                                            "contents": [
+                                                { "chipCloudChipRenderer": { "text": { "simpleText": "All" }, "isSelected": true } },
+                                                { "chipCloudChipRenderer": { "text": { "simpleText": "New to you" }, "navigationEndpoint": { "continuationCommand": { "token": "CHIP_NEW" } } } }
+                                            ]
+                                        }
+                                    },
+                                    "contents": [
+                                        {
+                                            "richSectionRenderer": {
+                                                "content": {
+                                                    "richShelfRenderer": {
+                                                        "title": { "runs": [{ "text": "Members-only videos" }] },
+                                                        "contents": [{
+                                                            "richItemRenderer": {
+                                                                "content": {
+                                                                    "videoRenderer": {
+                                                                        "videoId": "MEMSHELF001",
+                                                                        "title": { "runs": [{ "text": "Early Access Podcast" }] },
+                                                                        "lengthText": { "simpleText": "42:10" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }]
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "adSlotRenderer": {
+                                                        "fulfillmentContent": {
+                                                            "videoRenderer": { "videoId": "ADVID000001", "title": { "simpleText": "Sponsored Ad" } }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "videoRenderer": {
+                                                        "videoId": "NORMALVID01",
+                                                        "title": { "runs": [{ "text": "Normal Recommended Video" }] },
+                                                        "lengthText": { "simpleText": "0:45" },
+                                                        "menu": {
+                                                            "menuRenderer": {
+                                                                "items": [
+                                                                    {
+                                                                        "menuServiceItemRenderer": {
+                                                                            "text": { "runs": [{ "text": "Not interested" }] },
+                                                                            "serviceEndpoint": { "feedbackEndpoint": { "feedbackToken": "FB_NI_1" } }
+                                                                        }
+                                                                    },
+                                                                    {
+                                                                        "menuServiceItemRenderer": {
+                                                                            "text": { "runs": [{ "text": "Don't recommend channel" }] },
+                                                                            "serviceEndpoint": { "feedbackEndpoint": { "feedbackToken": "FB_DRC_1" } }
+                                                                        }
+                                                                    }
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "lockupViewModel": {
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                        "contentId": "MEMLOCKUP01",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": { "content": "Paid Member Bonus" },
+                                                                "metadata": {
+                                                                    "contentMetadataViewModel": {
+                                                                        "metadataRows": [
+                                                                            { "badges": [{ "badgeViewModel": { "badgeText": "Members only", "badgeStyle": "BADGE_COMMERCE" } }] }
+                                                                        ]
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "richSectionRenderer": {
+                                                "content": {
+                                                    "reelShelfRenderer": {
+                                                        "title": { "simpleText": "Shorts" },
+                                                        "items": [{
+                                                            "shortsLockupViewModel": {
+                                                                "onTap": { "innertubeCommand": { "reelWatchEndpoint": { "videoId": "SHORTVID001" } } },
+                                                                "overlayMetadata": { "primaryText": { "content": "Cool Short" } }
+                                                            }
+                                                        }]
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "continuationItemRenderer": {
+                                                "continuationEndpoint": { "continuationCommand": { "token": "HOME_NEXT_TOK" } }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let page = parse_innertube_home_json(&payload);
+        assert_eq!(page.visitor_data.as_deref(), Some("CgtWT19URVNU"));
+        assert_eq!(page.topic_chips.len(), 2);
+        assert_eq!(page.topic_chips[1].label, "New to you");
+        assert_eq!(page.topic_chips[1].continuation.as_deref(), Some("CHIP_NEW"));
+        assert_eq!(page.continuation.as_deref(), Some("HOME_NEXT_TOK"));
+
+        // Ad dropped, Shorts isolated, normal video ranked FIRST ahead of deferred members-only shelf!
+        assert_eq!(page.shorts.len(), 1);
+        assert_eq!(page.shorts[0].id, "SHORTVID001");
+        assert!(page.shorts[0].is_shorts());
+
+        let ids: Vec<&str> = page.videos.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["NORMALVID01", "MEMLOCKUP01", "MEMSHELF001"]);
+        assert!(!page.videos[0].is_members_only);
+        assert!(!page.videos[0].is_shorts()); // 45s regular video must NOT be treated as a Short
+        assert_eq!(page.videos[0].not_interested_token.as_deref(), Some("FB_NI_1"));
+        assert_eq!(
+            page.videos[0].dont_recommend_channel_token.as_deref(),
+            Some("FB_DRC_1")
+        );
+        assert!(page.videos[1].is_members_only);
+        assert!(page.videos[2].is_members_only);
+    }
+
+    #[test]
+    fn test_parse_live_chat_bootstrap_and_poll_actions() {
+        let next_payload = serde_json::json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "conversationBar": {
+                        "liveChatRenderer": {
+                            "continuations": [{
+                                "reloadContinuationData": { "continuation": "LC_INIT_TOK" }
+                            }],
+                            "header": {
+                                "liveChatHeaderRenderer": {
+                                    "viewSelector": {
+                                        "sortFilterSubMenuRenderer": {
+                                            "subMenuItems": [
+                                                { "title": "Top chat", "selected": true, "continuation": { "reloadContinuationData": { "continuation": "LC_TOP_TOK" } } },
+                                                { "title": "Live chat", "selected": false, "continuation": { "reloadContinuationData": { "continuation": "LC_ALL_TOK" } } }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let boot = parse_live_chat_bootstrap_from_json(&next_payload).expect("bootstrap");
+        assert_eq!(boot.continuation, "LC_INIT_TOK");
+        // `/next` viewSelector tokens are video-less stubs rejected with HTTP 400 by get_live_chat;
+        // real Top/Live selector tokens are delivered on the first get_live_chat poll.
+        assert_eq!(boot.top_chat_continuation, None);
+        assert_eq!(boot.live_chat_continuation, None);
+        assert!(!boot.is_replay);
+
+        let poll_payload = serde_json::json!({
+            "continuationContents": {
+                "liveChatContinuation": {
+                    "continuations": [{
+                        "invalidationContinuationData": {
+                            "continuation": "LC_NEXT_2",
+                            "timeoutMs": 2500
+                        }
+                    }],
+                    "actionPanel": {
+                        "liveChatMessageInputRenderer": {
+                            "sendButton": {
+                                "buttonRenderer": {
+                                    "serviceEndpoint": {
+                                        "sendLiveChatMessageEndpoint": { "params": "SEND_PARAMS_123" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "actions": [
+                        {
+                            "addBannerToLiveChatCommand": {
+                                "bannerRenderer": {
+                                    "liveChatBannerRenderer": {
+                                        "actionId": "pin_1",
+                                        "contents": {
+                                            "liveChatTextMessageRenderer": {
+                                                "authorName": { "simpleText": "StreamerHost" },
+                                                "authorBadges": [{ "liveChatAuthorBadgeRenderer": { "icon": { "iconType": "OWNER" } } }],
+                                                "message": { "runs": [{ "text": "Welcome to the stream!" }] }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatTextMessageRenderer": {
+                                        "id": "m1",
+                                        "authorName": { "simpleText": "ModUser" },
+                                        "authorExternalChannelId": "UC_MOD",
+                                        "authorBadges": [{ "liveChatAuthorBadgeRenderer": { "icon": { "iconType": "MODERATOR" } } }],
+                                        "message": { "runs": [{ "text": "Hey everyone " }, { "emoji": { "shortcuts": [":wave:"] } }] },
+                                        "timestampUsec": "1700000000000000"
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatPaidMessageRenderer": {
+                                        "id": "sc1",
+                                        "authorName": { "simpleText": "BigFan" },
+                                        "purchaseAmountText": { "simpleText": "$20.00" },
+                                        "bodyBackgroundColor": 4294953984u64,
+                                        "message": { "runs": [{ "text": "Amazing live show!" }] },
+                                        "timestampUsec": "1700000001000000"
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "markChatItemAsDeletedAction": { "targetItemId": "spam_99" }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let poll = parse_live_chat_poll_json(&poll_payload);
+        assert_eq!(poll.next_continuation.as_deref(), Some("LC_NEXT_2"));
+        assert_eq!(poll.timeout_ms, 2500);
+        assert_eq!(poll.send_params.as_deref(), Some("SEND_PARAMS_123"));
+        assert!(!poll.chat_ended);
+        assert_eq!(poll.deleted_ids, vec!["spam_99"]);
+        let pin = poll.pinned_banner.unwrap().unwrap();
+        assert_eq!(pin.author, "StreamerHost");
+        assert_eq!(pin.role, LiveChatAuthorRole::Owner);
+        assert_eq!(poll.messages.len(), 2);
+        assert_eq!(poll.messages[0].role, LiveChatAuthorRole::Moderator);
+        assert_eq!(poll.messages[0].text, "Hey everyone :wave:");
+        assert!(matches!(
+            poll.messages[1].kind,
+            LiveChatItemKind::SuperChat { ref amount, .. } if amount == "$20.00"
+        ));
+    }
+
+    #[test]
+    fn test_parse_live_chat_bootstrap_detects_is_replay_with_reload_continuation() {
+        // Real YouTube ended-stream shape: `isReplay: true` with `reloadContinuationData`
+        let ended_payload = serde_json::json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "conversationBar": {
+                        "liveChatRenderer": {
+                            "isReplay": true,
+                            "continuations": [{
+                                "reloadContinuationData": {
+                                    "continuation": "REPLAY_RELOAD_TOK_400"
+                                }
+                            }],
+                            "header": {
+                                "liveChatHeaderRenderer": {
+                                    "viewSelector": {
+                                        "sortFilterSubMenuRenderer": {
+                                            "subMenuItems": [
+                                                {
+                                                    "title": "Top chat replay",
+                                                    "selected": true,
+                                                    "continuation": { "reloadContinuationData": { "continuation": "REPLAY_TOP_TOK" } }
+                                                },
+                                                {
+                                                    "title": "Live chat replay",
+                                                    "selected": false,
+                                                    "continuation": { "reloadContinuationData": { "continuation": "REPLAY_ALL_TOK" } }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let boot = parse_live_chat_bootstrap_from_json(&ended_payload).expect("bootstrap");
+        assert!(boot.is_replay, "isReplay: true with reloadContinuationData must be flagged as replay");
+
+        // Also test replay detection when `isReplay` is omitted but selector says "Top chat replay"
+        let selector_only_replay = serde_json::json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "conversationBar": {
+                        "liveChatRenderer": {
+                            "continuations": [{
+                                "reloadContinuationData": {
+                                    "continuation": "REPLAY_RELOAD_TOK_2"
+                                }
+                            }],
+                            "header": {
+                                "liveChatHeaderRenderer": {
+                                    "viewSelector": {
+                                        "sortFilterSubMenuRenderer": {
+                                            "subMenuItems": [
+                                                {
+                                                    "title": "Top chat replay",
+                                                    "selected": true,
+                                                    "continuation": { "reloadContinuationData": { "continuation": "REPLAY_TOP_2" } }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let boot2 = parse_live_chat_bootstrap_from_json(&selector_only_replay).expect("bootstrap2");
+        assert!(boot2.is_replay, "Replay selector title must also flag is_replay = true");
+
+        // Error formatting helper should surface YouTube's JSON error.message
+        let msg = format_innertube_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}"#,
+        );
+        assert!(msg.contains("400"));
+        assert!(msg.contains("Request contains an invalid argument."));
     }
 }

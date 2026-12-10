@@ -12,12 +12,14 @@ mod ui;
 
 use crate::api::dislike::fetch_dislikes;
 use crate::api::innertube::{
-    browse_id_for_feed_key, fetch_channel_rss, fetch_channel_shorts, fetch_comment_replies,
-    fetch_innertube_shelf, fetch_innertube_video_details, fetch_public_guest_home_feed,
-    fetch_search_suggestions, fetch_suggested_shorts, fetch_video_card_enrichment,
-    innertube_edit_watch_later, post_comment_reply, post_video_comment,
-    report_youtube_watch_progress, search_innertube, send_video_vote, SearchChannelCard,
-    VideoComment, VideoVote,
+    bootstrap_live_chat, browse_id_for_feed_key, fetch_channel_rss, fetch_channel_shorts,
+    fetch_comment_replies, fetch_innertube_home_chip, fetch_innertube_shelf,
+    fetch_innertube_video_details, fetch_public_guest_home_feed, fetch_search_suggestions,
+    fetch_suggested_shorts, fetch_video_card_enrichment, innertube_edit_watch_later,
+    invalidate_innertube_context_cache, poll_live_chat, post_comment_reply, post_video_comment,
+    report_youtube_watch_progress, search_innertube, send_innertube_feedback,
+    send_live_chat_message, send_video_vote, LiveChatItemKind, LiveChatMessage, LiveChatMode,
+    LiveChatPinnedBanner, SearchChannelCard, VideoComment, VideoVote,
 };
 use crate::api::player::{
     build_karaoke_audio_filter_chain, build_mpv_audio_filter_chain, build_music_audio_filter_chain,
@@ -49,7 +51,8 @@ use crate::db::{delete_account, set_active_account, upsert_account};
 use crate::db::cache::{
     batch_upsert_feed, build_thumb_candidate_urls, clear_feed_cache, enrich_video_stats,
     extract_yt_url_id, get_all_cached_videos, get_feed_videos, get_thumb_blob,
-    search_cached_videos, store_thumb_blob, upsert_video, VideoItem,
+    load_home_topic_chips, save_home_topic_chips, search_cached_videos, store_thumb_blob,
+    upsert_video, VideoItem,
 };
 use crate::db::sync::{
     is_stale, last_synced, mark_synced, HISTORY, RECOMMENDED, SHORTS_SUBSCRIBED, SHORTS_SUGGESTED,
@@ -104,9 +107,9 @@ use crate::state::{
 use crate::ui::components::cover::{is_yt_grey_placeholder, prepare_16_9_thumbnail};
 use crate::ui::help::confirm_quit_button_rects;
 use crate::ui::home::{
-    compute_grid_metrics_for_size, continue_watching_row_at, effective_grid_area, footer_action_at,
-    grid_card_index_at_for_size, home_layout_for_mode, shorts_source_at, top_bar_shelf_at,
-    HomeFooterAction,
+    compute_grid_metrics_for_size, continue_watching_row_at, effective_grid_area_with_chips,
+    footer_action_at, grid_card_index_at_for_size, home_layout_for_mode, shorts_source_at,
+    top_bar_shelf_at, HomeFooterAction,
 };
 use crate::ui::settings::{filtered_hub_items, HubActionId};
 use clap::{Parser, Subcommand};
@@ -1038,6 +1041,13 @@ async fn hydrate_state_from_db(state: &mut AppState, pool: &SqlitePool) {
     if let Ok(cached_sub) = get_feed_videos(pool, SHORTS_SUBSCRIBED).await {
         state.shorts_subscribed = cached_sub;
     }
+    if let Ok(cached_chips) = load_home_topic_chips(pool).await {
+        if !cached_chips.is_empty() {
+            let sel = cached_chips.iter().position(|c| c.selected).unwrap_or(0);
+            state.home_topic_chips = cached_chips;
+            state.active_home_chip = sel;
+        }
+    }
     state.sync_active_shorts_list();
     state.purge_hidden_videos();
     karaoke_ops::hydrate_karaoke_from_db(state, pool).await;
@@ -1081,6 +1091,7 @@ fn trigger_swr_feed_refreshes(
     client: &reqwest::Client,
     force: bool,
 ) {
+    spawn_refresh_user_playlists(state, tx, client);
     let session_opt = state.auth_vault.active_account().cloned();
     let cookies = if session_opt.is_some() {
         state.config.cookies_path().ok()
@@ -1089,6 +1100,7 @@ fn trigger_swr_feed_refreshes(
     };
     let cfg_cache = state.config.cache.clone();
     let congested = state.config.network_mode.is_congested();
+    let show_members_only = state.config.show_members_only_videos;
     let id_gen_arc = state.identity_gen.clone();
     let expected_gen = id_gen_arc.load(std::sync::atomic::Ordering::Acquire);
 
@@ -1118,10 +1130,14 @@ fn trigger_swr_feed_refreshes(
         let url_s = url.to_string();
         let gen_ref = id_gen_arc.clone();
 
+        let needs_home_chips = cat == Category::Recommended
+            && session_opt.is_some()
+            && state.home_topic_chips.is_empty();
         tokio::spawn(async move {
             let force_history = key_s == HISTORY && session_clone.is_some();
             let stale = force
                 || empty
+                || needs_home_chips
                 || force_history
                 || is_stale(&p_clone, &key_s, ttl, now_unix()).await.unwrap_or(true);
             if !stale {
@@ -1152,10 +1168,20 @@ fn trigger_swr_feed_refreshes(
                     {
                         all_watched_progress.extend(page.watched_progress);
                         next_continuation = page.continuation;
+                        if key_s == RECOMMENDED && !page.topic_chips.is_empty() {
+                            if gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen {
+                                let _ = save_home_topic_chips(&p_clone, &page.topic_chips).await;
+                                let _ = tx_clone
+                                    .send(AppMessage::HomeTopicChipsLoaded {
+                                        chips: page.topic_chips,
+                                    })
+                                    .await;
+                            }
+                        }
                         if key_s == RECOMMENDED {
                             let overlay_watched: HashSet<&str> = all_watched_progress
                                 .iter()
-                                .filter(|(_, pct)| *pct > 0)
+                                .filter(|(_, pct)| *pct >= 70)
                                 .map(|(id, _)| id.as_str())
                                 .collect();
                             fetched = page
@@ -1173,11 +1199,16 @@ fn trigger_swr_feed_refreshes(
                             fetched = page.videos;
                         }
 
-                        // Automatically chain up to 2 pages (1 when congested) if initial shelf has fewer than target items
+                        // Automatically chain up to 2 pages (1 when congested) if visible shelf has fewer than target items
                         let target_min = if key_s == RECOMMENDED { 24 } else { 30 };
                         let chain_pages = if congested && !force { 1 } else { 2 };
                         for _ in 0..chain_pages {
-                            if fetched.len() >= target_min {
+                            let visible_count = if key_s == RECOMMENDED && !show_members_only {
+                                fetched.iter().filter(|v| !v.is_members_only).count()
+                            } else {
+                                fetched.len()
+                            };
+                            if visible_count >= target_min {
                                 break;
                             }
                             let Some(tok) = next_continuation.take() else {
@@ -1194,7 +1225,7 @@ fn trigger_swr_feed_refreshes(
                                 all_watched_progress.extend(page2.watched_progress);
                                 let overlay_watched: HashSet<&str> = all_watched_progress
                                     .iter()
-                                    .filter(|(_, pct)| *pct > 0)
+                                    .filter(|(_, pct)| *pct >= 70)
                                     .map(|(id, _)| id.as_str())
                                     .collect();
                                 let mut seen: HashSet<String> =
@@ -1225,6 +1256,16 @@ fn trigger_swr_feed_refreshes(
                 // Guest Mode: fetch a clean, unauthenticated public Home/Explore feed (never using user cookies).
                 if let Ok(page) = fetch_public_guest_home_feed(&client_clone, None).await {
                     next_continuation = page.continuation;
+                    if !page.topic_chips.is_empty()
+                        && gen_ref.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+                    {
+                        let _ = save_home_topic_chips(&p_clone, &page.topic_chips).await;
+                        let _ = tx_clone
+                            .send(AppMessage::HomeTopicChipsLoaded {
+                                chips: page.topic_chips,
+                            })
+                            .await;
+                    }
                     fetched = page
                         .videos
                         .into_iter()
@@ -1599,9 +1640,10 @@ fn spawn_card_metadata_enrichment(
     let missing_ids: Vec<String> = items
         .iter()
         .filter(|v| {
-            v.view_count.is_none()
-                || (v.timestamp.is_none() && v.published_text.is_none())
-                || v.display_uploader() == "Unknown"
+            !v.is_members_only
+                && (v.view_count.is_none()
+                    || (v.timestamp.is_none() && v.published_text.is_none())
+                    || v.display_uploader() == "Unknown")
         })
         .take(max_items)
         .map(|v| v.id.clone())
@@ -1611,6 +1653,7 @@ fn spawn_card_metadata_enrichment(
         return;
     }
 
+    let _ = session; // Never send user cookies on background `/next` metadata lookups (avoids polluting recommendation telemetry).
     let p_e = pool.clone();
     let tx_e = tx.clone();
     let c_e = client.clone();
@@ -1620,10 +1663,9 @@ fn spawn_card_metadata_enrichment(
         for vid in missing_ids {
             let permit = sem.clone().acquire_owned().await;
             let c_i = c_e.clone();
-            let s_i = session.clone();
             handles.push(tokio::spawn(async move {
                 let _p = permit;
-                fetch_video_card_enrichment(&c_i, s_i.as_ref(), &vid)
+                fetch_video_card_enrichment(&c_i, None, &vid)
                     .await
                     .map(|(up, vw, pt, ts)| (vid, up, vw, pt, ts))
             }));
@@ -2038,12 +2080,16 @@ async fn handle_app_message(
                     state.auth_vault.active_account().cloned(),
                     state.config.network_mode.is_congested(),
                 );
-                if let Some((_, list)) = state
-                    .categories
-                    .iter_mut()
-                    .find(|(c, _)| c.feed_key() == feed_key)
-                {
-                    *list = filtered_items;
+                let skip_wl_overwrite =
+                    feed_key == WATCH_LATER && state.active_playlist_idx != 0;
+                if !skip_wl_overwrite {
+                    if let Some((_, list)) = state
+                        .categories
+                        .iter_mut()
+                        .find(|(c, _)| c.feed_key() == feed_key)
+                    {
+                        *list = filtered_items;
+                    }
                 }
             }
             if !is_from_cache {
@@ -2181,6 +2227,55 @@ async fn handle_app_message(
                 state.exhausted_feeds.insert(feed_key);
             }
         }
+        AppMessage::HomeTopicChipsLoaded { chips } => {
+            if !chips.is_empty() {
+                let selected_idx = chips.iter().position(|c| c.selected).unwrap_or(0);
+                state.home_topic_chips = chips;
+                state.active_home_chip = selected_idx;
+            }
+        }
+        AppMessage::HomeTopicFeedLoaded {
+            generation,
+            chip_idx,
+            items,
+            continuation,
+        } => {
+            if generation == state.home_chip_generation {
+                state.loading_feeds.remove(RECOMMENDED);
+                state.active_home_chip = chip_idx;
+                if let Some(tok) = continuation {
+                    state.feed_continuations.insert(RECOMMENDED.to_string(), tok);
+                    state.exhausted_feeds.remove(RECOMMENDED);
+                } else {
+                    state.feed_continuations.remove(RECOMMENDED);
+                }
+                let filtered: Vec<VideoItem> = items
+                    .into_iter()
+                    .filter(|v| !v.is_shorts() && !state.is_video_watched(&v.id))
+                    .collect();
+                if !filtered.is_empty() {
+                    spawn_card_metadata_enrichment(
+                        &filtered,
+                        pool,
+                        tx,
+                        client,
+                        state.auth_vault.active_account().cloned(),
+                        state.config.network_mode.is_congested(),
+                    );
+                    if let Some(rec_idx) = state
+                        .categories
+                        .iter()
+                        .position(|(c, _)| *c == Category::Recommended)
+                    {
+                        state.categories[rec_idx].1 = filtered;
+                        state.category_cursors[rec_idx] = 0;
+                        state.grid_scroll_rows[rec_idx] = 0;
+                    }
+                    state.purge_hidden_videos();
+                    state.kitty_flush_needed = true;
+                }
+            }
+        }
         AppMessage::SearchResults {
             generation,
             query: _,
@@ -2290,6 +2385,7 @@ async fn handle_app_message(
                     }
                 }
                 state.detail_metadata_loading = false;
+                let now_is_live = item.is_live_stream();
                 state.detail_video = Some(item.clone());
                 state.detail_subtitles = subtitles;
                 state.detail_selected_sub_idx =
@@ -2297,6 +2393,29 @@ async fn handle_app_message(
                         &state.detail_subtitles,
                         &state.config.default_sub_lang,
                     );
+                if now_is_live
+                    && !(state.live_chat.active && state.live_chat.is_for_video(&video_id))
+                    && !(state.live_chat.fallback_to_comments
+                        && state.live_chat.is_for_video(&video_id))
+                {
+                    start_live_chat_for_video(&video_id, state.live_chat.mode, state, tx, client);
+                } else if !now_is_live
+                    && state.live_chat.active
+                    && state.live_chat.is_for_video(&video_id)
+                {
+                    if let Some(handle) = state.live_chat.poller_abort.take() {
+                        handle.abort();
+                    }
+                    state.live_chat.active = false;
+                    state.live_chat.loading = false;
+                    state.live_chat.reconnecting = false;
+                    state.live_chat.ended = true;
+                    state.live_chat.fallback_to_comments = true;
+                    if state.detail_comments.is_empty() {
+                        state.detail_comments_loading = true;
+                        spawn_overlay_comments_fetch(video_id.clone(), state, pool, tx, client);
+                    }
+                }
             }
             let _ = upsert_video(pool, &item, now_unix()).await;
             let _ = backfill_session_video_metadata(
@@ -2505,6 +2624,10 @@ async fn handle_app_message(
             }
             if matches_live {
                 sync_live_sponsorblock_segments(state);
+                let hl = crate::api::sponsorblock::find_highlight_timestamp(
+                    &state.detail_sponsor_segments,
+                );
+                state.send_player_cmd(PlayerCommand::SetHighlightTimestamp(hl));
             }
             if matches_detail || matches_live {
                 state.log_studio_event("SPONSOR", format!("SponsorBlock loaded {count} segments"));
@@ -2542,7 +2665,9 @@ async fn handle_app_message(
                 .is_some_and(|v| v.trim_start_matches("RD") == video_id.trim_start_matches("RD"))
                 && state.music.active_audio_session_id != Some(state.active_session_id);
 
-            if is_playing_vid {
+            let live_chat_owns_overlay =
+                state.live_chat.active && state.live_chat.is_for_video(&video_id);
+            if is_playing_vid && !live_chat_owns_overlay {
                 state.overlay_comments_video_id = Some(video_id.clone());
                 if create_params.is_some() {
                     state.overlay_comment_params = create_params.clone();
@@ -2725,6 +2850,43 @@ async fn handle_app_message(
                 })
                 .to_string();
                 state.send_player_cmd(PlayerCommand::PushOverlayCommentMedia { media_json });
+            }
+            if state.comment_media_cache.len() >= 96
+                && !state.comment_media_cache.contains_key(&decoded.key)
+            {
+                let mut active_keys: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                for c in &state.detail_comments {
+                    for m in &c.media {
+                        active_keys.insert(m.key.as_str());
+                    }
+                    for r in &c.replies {
+                        for m in &r.media {
+                            active_keys.insert(m.key.as_str());
+                        }
+                    }
+                }
+                for msg in &state.live_chat.messages {
+                    for m in &msg.media {
+                        active_keys.insert(m.key.as_str());
+                    }
+                }
+                let stale: Vec<String> = state
+                    .comment_media_cache
+                    .keys()
+                    .filter(|k| !active_keys.contains(k.as_str()))
+                    .cloned()
+                    .collect();
+                for k in stale {
+                    state.comment_media_cache.remove(&k);
+                }
+                while state.comment_media_cache.len() >= 96 {
+                    if let Some(any_k) = state.comment_media_cache.keys().next().cloned() {
+                        state.comment_media_cache.remove(&any_k);
+                    } else {
+                        break;
+                    }
+                }
             }
             state
                 .comment_media_cache
@@ -2916,19 +3078,47 @@ async fn handle_app_message(
                 }
                 if state.music.active_audio_session_id != Some(session_id) {
                     if let Some(vid) = state.active_playback_video_id.clone() {
-                        let matching_detail = state
+                        if state
                             .detail_video
                             .as_ref()
-                            .is_some_and(|v| v.id == vid)
-                            && !state.detail_comments.is_empty();
-                        if matching_detail {
-                            state.overlay_comments = state.detail_comments.clone();
-                            state.overlay_comment_params =
-                                state.detail_create_comment_params.clone();
-                            state.overlay_comments_video_id = Some(vid.clone());
-                            push_overlay_comments_to_mpv(state, false);
+                            .is_some_and(|v| v.clean_id() == vid.trim_start_matches("RD"))
+                        {
+                            let hl = crate::api::sponsorblock::find_highlight_timestamp(
+                                &state.detail_sponsor_segments,
+                            );
+                            if hl.is_some() {
+                                state.send_player_cmd(PlayerCommand::SetHighlightTimestamp(hl));
+                            }
+                        }
+                        let is_live_chat_stream = state.live_playback.is_live_stream
+                            || (state.live_chat.active && state.live_chat.is_for_video(&vid));
+                        if is_live_chat_stream {
+                            if state.live_chat.active && state.live_chat.is_for_video(&vid) {
+                                push_overlay_live_chat_state_to_mpv(state);
+                            } else {
+                                start_live_chat_for_video(
+                                    &vid,
+                                    state.live_chat.mode,
+                                    state,
+                                    tx,
+                                    client,
+                                );
+                            }
                         } else {
-                            spawn_overlay_comments_fetch(vid.clone(), state, pool, tx, client);
+                            let matching_detail = state
+                                .detail_video
+                                .as_ref()
+                                .is_some_and(|v| v.id == vid)
+                                && !state.detail_comments.is_empty();
+                            if matching_detail {
+                                state.overlay_comments = state.detail_comments.clone();
+                                state.overlay_comment_params =
+                                    state.detail_create_comment_params.clone();
+                                state.overlay_comments_video_id = Some(vid.clone());
+                                push_overlay_comments_to_mpv(state, false);
+                            } else {
+                                spawn_overlay_comments_fetch(vid.clone(), state, pool, tx, client);
+                            }
                         }
 
                         if !state.live_playback.is_local_file && !state.live_playback.is_live_stream
@@ -3062,27 +3252,39 @@ async fn handle_app_message(
             force_refresh,
         } => {
             if session_id == state.active_session_id {
-                state.overlay_comments_sort_newest = sort_newest;
-                if !force_refresh
-                    && !sort_newest
-                    && !state.overlay_comments.is_empty()
-                    && state
-                        .overlay_comments_video_id
-                        .as_deref()
-                        .is_some_and(|v| {
-                            v.trim_start_matches("RD") == video_id.trim_start_matches("RD")
-                        })
+                let is_live_playing = state.live_chat.active
+                    && state.live_chat.is_for_video(&video_id);
+                if is_live_playing {
+                    push_overlay_live_chat_state_to_mpv(state);
+                } else if state
+                    .detail_video
+                    .as_ref()
+                    .is_some_and(|v| v.clean_id() == video_id.trim_start_matches("RD") && v.is_live_stream())
                 {
-                    push_overlay_comments_to_mpv(state, sort_newest);
+                    start_live_chat_for_video(&video_id, state.live_chat.mode, state, tx, client);
                 } else {
-                    spawn_overlay_comments_fetch_opts(
-                        video_id,
-                        sort_newest,
-                        state,
-                        pool,
-                        tx,
-                        client,
-                    );
+                    state.overlay_comments_sort_newest = sort_newest;
+                    if !force_refresh
+                        && !sort_newest
+                        && !state.overlay_comments.is_empty()
+                        && state
+                            .overlay_comments_video_id
+                            .as_deref()
+                            .is_some_and(|v| {
+                                v.trim_start_matches("RD") == video_id.trim_start_matches("RD")
+                            })
+                    {
+                        push_overlay_comments_to_mpv(state, sort_newest);
+                    } else {
+                        spawn_overlay_comments_fetch_opts(
+                            video_id,
+                            sort_newest,
+                            state,
+                            pool,
+                            tx,
+                            client,
+                        );
+                    }
                 }
             }
         }
@@ -3093,7 +3295,229 @@ async fn handle_app_message(
             text,
         } => {
             if session_id == state.active_session_id {
-                handle_overlay_post_comment(&video_id, parent_id, text, state, pool, client).await;
+                if state.live_chat.active && state.live_chat.is_for_video(&video_id) {
+                    submit_live_chat_message(&video_id, text, true, state, tx, client);
+                } else {
+                    handle_overlay_post_comment(&video_id, parent_id, text, state, pool, client)
+                        .await;
+                }
+            }
+        }
+        AppMessage::OverlayLiveChatToggleMode {
+            session_id,
+            video_id,
+        } => {
+            if session_id == state.active_session_id {
+                let next_mode = state.live_chat.mode.toggle();
+                start_live_chat_for_video(&video_id, next_mode, state, tx, client);
+                state.show_toast(format!("Live Chat -> {}", next_mode.label()));
+            }
+        }
+        AppMessage::PlaylistsForVideoLoaded {
+            video_id,
+            playlists,
+            error,
+        } => {
+            if state
+                .playlist_picker
+                .video
+                .as_ref()
+                .is_some_and(|v| v.clean_id() == video_id.trim_start_matches("RD"))
+            {
+                state.playlist_picker.loading = false;
+                if let Some(err) = error {
+                    state.playlist_picker.status_msg = Some(err);
+                } else {
+                    state.playlist_picker.playlists = playlists;
+                    state.playlist_picker.cursor = state
+                        .playlist_picker
+                        .cursor
+                        .min(state.playlist_picker.playlists.len().saturating_sub(1));
+                }
+            }
+        }
+        AppMessage::PlaylistActionDone {
+            ok,
+            message,
+            reload_for_video,
+        } => {
+            state.playlist_picker.status_msg = Some(message.clone());
+            state.show_toast(message);
+            spawn_refresh_user_playlists(state, tx, client);
+            if ok {
+                if let Some(vid) = reload_for_video {
+                    if state.overlay == ActiveOverlay::PlaylistPicker {
+                        if let Some(v) = state.playlist_picker.video.clone() {
+                            if v.clean_id() == vid.trim_start_matches("RD") {
+                                open_playlist_picker_for_video(v, state, tx, client);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        AppMessage::UserPlaylistsLoaded(playlists) => {
+            if !playlists.is_empty() {
+                let prev_id = state
+                    .user_playlists
+                    .get(state.active_playlist_idx)
+                    .map(|p| p.id.clone());
+                state.user_playlists = playlists;
+                if let Some(pid) = prev_id {
+                    if let Some(pos) = state.user_playlists.iter().position(|p| p.id == pid) {
+                        state.active_playlist_idx = pos;
+                    } else {
+                        state.active_playlist_idx = 0;
+                    }
+                }
+            }
+        }
+        AppMessage::PlaylistVideosLoaded {
+            playlist_id,
+            videos,
+            error,
+        } => {
+            let active_pid = state
+                .user_playlists
+                .get(state.active_playlist_idx)
+                .map(|p| p.id.as_str())
+                .unwrap_or("WL");
+            if active_pid == playlist_id {
+                if let Some(err) = error {
+                    state.show_toast(format!("Playlist load error: {err}"));
+                } else {
+                    let count = videos.len();
+                    if let Some(idx) = state
+                        .categories
+                        .iter()
+                        .position(|(c, _)| *c == Category::WatchLater)
+                    {
+                        state.categories[idx].1 = videos;
+                        state.category_cursors[idx] = 0;
+                        state.grid_scroll_rows[idx] = 0;
+                    }
+                    let title = state
+                        .user_playlists
+                        .get(state.active_playlist_idx)
+                        .map(|p| p.title.as_str())
+                        .unwrap_or("Playlist");
+                    state.show_toast(format!("Loaded \"{title}\" ({count} videos)"));
+                }
+            }
+        }
+        AppMessage::LiveChatBootstrapped {
+            generation,
+            video_id,
+            bootstrap,
+        } => {
+            if generation == state.live_chat.generation {
+                match bootstrap {
+                    Some(boot) if !boot.is_replay => {
+                        state.live_chat.apply_bootstrap(&boot);
+                        state.live_chat.reconnecting = false;
+                        if state
+                            .active_playback_video_id
+                            .as_deref()
+                            .is_some_and(|v| v.trim_start_matches("RD") == video_id.trim_start_matches("RD"))
+                        {
+                            push_overlay_live_chat_state_to_mpv(state);
+                        }
+                    }
+                    other => {
+                        let was_replay = other.as_ref().is_some_and(|b| b.is_replay);
+                        if let Some(handle) = state.live_chat.poller_abort.take() {
+                            handle.abort();
+                        }
+                        state.live_chat.active = false;
+                        state.live_chat.loading = false;
+                        state.live_chat.reconnecting = false;
+                        state.live_chat.ended = true;
+                        state.live_chat.fallback_to_comments = true;
+
+                        // Reconcile stale `is_live = 1` cached on ended streams so reopening goes straight to VOD comments
+                        if was_replay {
+                            if let Some(ref mut dv) = state.detail_video {
+                                if dv.clean_id() == video_id.trim_start_matches("RD") {
+                                    dv.is_live = Some(false);
+                                    if dv
+                                        .duration_string
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case("live"))
+                                    {
+                                        dv.duration_string = None;
+                                    }
+                                    let _ = upsert_video(pool, dv, now_unix()).await;
+                                }
+                            }
+                        }
+
+                        // Fall back seamlessly to regular VOD comments in both Detail and mpv overlay
+                        state.detail_comments_loading = true;
+                        spawn_overlay_comments_fetch(video_id, state, pool, tx, client);
+                    }
+                }
+            }
+        }
+        AppMessage::LiveChatBatch {
+            generation,
+            video_id,
+            batch,
+        } => {
+            if generation == state.live_chat.generation {
+                let was_loading = state.live_chat.loading;
+                let deleted_ids = batch.deleted_ids.clone();
+                let deleted_authors = batch.deleted_author_ids.clone();
+                let pinned_update = batch.pinned_banner.clone();
+                let newly_added = state.live_chat.apply_poll_batch(batch);
+                let is_playing = state
+                    .active_playback_video_id
+                    .as_deref()
+                    .is_some_and(|v| v.trim_start_matches("RD") == video_id.trim_start_matches("RD"))
+                    && state.music.active_audio_session_id != Some(state.active_session_id);
+                if is_playing
+                    && (was_loading
+                        || !newly_added.is_empty()
+                        || !deleted_ids.is_empty()
+                        || !deleted_authors.is_empty()
+                        || pinned_update.is_some()
+                        || state.live_chat.ended)
+                {
+                    push_overlay_live_chat_batch_to_mpv(
+                        state,
+                        &newly_added,
+                        &deleted_ids,
+                        &deleted_authors,
+                        pinned_update.as_ref().map(|opt| opt.as_ref()),
+                    );
+                }
+            }
+        }
+        AppMessage::LiveChatSendResult {
+            generation,
+            video_id,
+            ok,
+            status,
+            echoed,
+        } => {
+            if generation == state.live_chat.generation {
+                if let Some(msg) = echoed {
+                    if state.live_chat.seen_ids.insert(msg.id.clone()) {
+                        state.live_chat.messages.push_back(msg);
+                    }
+                }
+                state.show_toast(status.clone());
+                let is_playing = state
+                    .active_playback_video_id
+                    .as_deref()
+                    .is_some_and(|v| v.trim_start_matches("RD") == video_id.trim_start_matches("RD"));
+                if is_playing {
+                    state.send_player_cmd(PlayerCommand::PushOverlayCommentResult {
+                        ok,
+                        status,
+                        parent_id: None,
+                        new_comment_json: String::new(),
+                    });
+                }
             }
         }
         AppMessage::OverlayTranslateComment {
@@ -3232,6 +3656,7 @@ async fn handle_app_message(
                 state.active_playback_dur = 0.0;
                 state.active_playback_synced_at = None;
                 state.reset_live_playback();
+                maybe_stop_unused_live_chat(state);
                 if state.terminal_video.active && state.terminal_video.session_id == sess {
                     state.terminal_video.stop_session();
                 }
@@ -3367,6 +3792,7 @@ async fn handle_app_message(
                 }
             }
             state.show_toast("Offline download complete!");
+            start_next_queued_download(state, pool, tx);
         }
         AppMessage::DownloadFailed { video_id, error } => {
             if let Some(ref mut job) = state.active_download {
@@ -3375,6 +3801,7 @@ async fn handle_app_message(
                 }
             }
             state.show_toast(format!("✕ Download failed: {}", error));
+            start_next_queued_download(state, pool, tx);
         }
         AppMessage::UpdateCheckResult(update_opt) => {
             let was_checking = state.is_checking_update;
@@ -4070,7 +4497,463 @@ fn open_detail_for_video(
         }
     });
 
-    spawn_overlay_comments_fetch(vid_id, state, pool, tx, client);
+    let is_live_detail = state
+        .detail_video
+        .as_ref()
+        .is_some_and(|v| v.is_live_stream());
+    if is_live_detail {
+        if !(state.live_chat.active && state.live_chat.is_for_video(&vid_id)) {
+            start_live_chat_for_video(&vid_id, state.live_chat.mode, state, tx, client);
+        }
+    } else {
+        maybe_stop_unused_live_chat(state);
+        spawn_overlay_comments_fetch(vid_id, state, pool, tx, client);
+    }
+}
+
+fn enqueue_live_chat_media(state: &mut AppState, msgs: &[LiveChatMessage]) {
+    for msg in msgs.iter().rev().take(40) {
+        for m in msg.media.iter().take(3) {
+            if let Some(decoded) = state.comment_media_cache.get(&m.key).cloned() {
+                let media_json = serde_json::json!({
+                    "key": decoded.key,
+                    "w": decoded.overlay_w,
+                    "h": decoded.overlay_h,
+                    "delay_ms": decoded.frame_delay_ms,
+                    "paths": decoded.bgra_paths,
+                })
+                .to_string();
+                state.send_player_cmd(PlayerCommand::PushOverlayCommentMedia { media_json });
+            } else {
+                state.queue_comment_media(&m.key, &m.url);
+            }
+        }
+    }
+}
+
+fn serialize_live_chat_msg_for_overlay(m: &LiveChatMessage) -> serde_json::Value {
+    let (paid_amount, member_hdr) = match &m.kind {
+        LiveChatItemKind::SuperChat { amount, .. } => (Some(amount.clone()), None),
+        LiveChatItemKind::SuperSticker { amount, .. } => (Some(amount.clone()), None),
+        LiveChatItemKind::Membership { header } | LiveChatItemKind::MembershipGift { header } => {
+            (None, Some(header.clone()))
+        }
+        LiveChatItemKind::Text => (None, None),
+    };
+    let media_arr: Vec<serde_json::Value> = m
+        .media
+        .iter()
+        .take(3)
+        .map(|cm| {
+            serde_json::json!({
+                "key": cm.key,
+                "label": cm.label,
+                "url": cm.url,
+                "animated": cm.is_animated,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": m.id,
+        "author": m.author,
+        "author_ch": m.author_channel_id,
+        "role": m.role.tag(),
+        "is_member": m.is_member,
+        "creator": m.role == crate::api::innertube::LiveChatAuthorRole::Owner,
+        "self_msg": m.is_self,
+        "text": m.text,
+        "paid_amount": paid_amount,
+        "member_hdr": member_hdr,
+        "media": media_arr,
+    })
+}
+
+fn push_overlay_live_chat_state_to_mpv(state: &mut AppState) {
+    let recent_msgs: Vec<LiveChatMessage> = state
+        .live_chat
+        .messages
+        .iter()
+        .rev()
+        .take(40)
+        .cloned()
+        .collect();
+    enqueue_live_chat_media(state, &recent_msgs);
+    let signed_in = state
+        .auth_vault
+        .active_account()
+        .is_some_and(|a| a.capabilities().innertube_cookies);
+    let can_post = signed_in && state.live_chat.send_params.is_some();
+    let pinned = state.live_chat.pinned_banner.as_ref().map(|b| {
+        serde_json::json!({
+            "id": b.id,
+            "author": b.author,
+            "role": b.role.tag(),
+            "text": b.text,
+        })
+    });
+    let items: Vec<serde_json::Value> = state
+        .live_chat
+        .messages
+        .iter()
+        .rev()
+        .take(120)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(serialize_live_chat_msg_for_overlay)
+        .collect();
+    let payload_json = serde_json::json!({
+        "mode": state.live_chat.mode.short_label(),
+        "loading": state.live_chat.loading,
+        "ended": state.live_chat.ended,
+        "signed_in": signed_in,
+        "can_post": can_post,
+        "disabled_reason": state.live_chat.disabled_reason,
+        "pinned_banner": pinned,
+        "items": items,
+    })
+    .to_string();
+    state.send_player_cmd(PlayerCommand::PushOverlayLiveChatState { payload_json });
+}
+
+fn push_overlay_live_chat_batch_to_mpv(
+    state: &mut AppState,
+    added: &[LiveChatMessage],
+    deleted_ids: &[String],
+    deleted_authors: &[String],
+    pinned_update: Option<Option<&LiveChatPinnedBanner>>,
+) {
+    enqueue_live_chat_media(state, added);
+    let signed_in = state
+        .auth_vault
+        .active_account()
+        .is_some_and(|a| a.capabilities().innertube_cookies);
+    let can_post = signed_in && state.live_chat.send_params.is_some();
+    let (pin_flag, pin_val) = match pinned_update {
+        Some(Some(b)) => (
+            Some("set"),
+            Some(serde_json::json!({
+                "id": b.id,
+                "author": b.author,
+                "role": b.role.tag(),
+                "text": b.text,
+            })),
+        ),
+        Some(None) => (Some("clear"), None),
+        None => (None, None),
+    };
+    let added_json: Vec<serde_json::Value> = added
+        .iter()
+        .map(serialize_live_chat_msg_for_overlay)
+        .collect();
+    let payload_json = serde_json::json!({
+        "mode": state.live_chat.mode.short_label(),
+        "ended": state.live_chat.ended,
+        "signed_in": signed_in,
+        "can_post": can_post,
+        "disabled_reason": state.live_chat.disabled_reason,
+        "pinned_update": pin_flag,
+        "pinned_banner": pin_val,
+        "deleted_ids": deleted_ids,
+        "deleted_authors": deleted_authors,
+        "added": added_json,
+    })
+    .to_string();
+    state.send_player_cmd(PlayerCommand::PushOverlayLiveChatBatch { payload_json });
+}
+
+fn maybe_stop_unused_live_chat(state: &mut AppState) {
+    let Some(lc_vid) = state.live_chat.video_id.clone() else {
+        return;
+    };
+    let needed_by_detail = state.screen == Screen::Detail
+        && state
+            .detail_video
+            .as_ref()
+            .is_some_and(|v| v.clean_id() == lc_vid && v.is_live_stream());
+    let needed_by_playback = state
+        .active_playback_video_id
+        .as_deref()
+        .is_some_and(|v| v.trim_start_matches("RD") == lc_vid);
+    if !needed_by_detail && !needed_by_playback {
+        state.live_chat.stop();
+    }
+}
+
+fn start_live_chat_for_video(
+    vid_id: &str,
+    mode: LiveChatMode,
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let clean_vid = vid_id.trim_start_matches("RD").to_string();
+    if clean_vid.is_empty() {
+        return;
+    }
+    let generation = state.live_chat.begin_session(&clean_vid, mode);
+    if state
+        .active_playback_video_id
+        .as_deref()
+        .is_some_and(|v| v.trim_start_matches("RD") == clean_vid)
+    {
+        push_overlay_live_chat_state_to_mpv(state);
+    }
+
+    let c = client.clone();
+    let sess = state.auth_vault.active_account().cloned();
+    let tx_lc = tx.clone();
+    let net_mode = state.config.network_mode;
+    let vid_clone = clean_vid.clone();
+
+    let handle = tokio::spawn(async move {
+        let boot_opt = bootstrap_live_chat(&c, sess.as_ref(), &vid_clone)
+            .await
+            .ok()
+            .flatten();
+        let _ = tx_lc
+            .send(AppMessage::LiveChatBootstrapped {
+                generation,
+                video_id: vid_clone.clone(),
+                bootstrap: boot_opt.clone(),
+            })
+            .await;
+
+        let Some(boot) = boot_opt else {
+            return;
+        };
+        if boot.is_replay {
+            return;
+        }
+
+        // Always start with `boot.continuation` (from `/next` `lcr.continuations[0]` or popout).
+        // After the first poll succeeds, `override_next_tok` switches to the real Top/Live
+        // view-selector token returned by `get_live_chat` if `batch.active_mode != Some(mode)`.
+        let mut next_tok = Some(boot.continuation);
+
+        let (min_ms, max_ms) = match net_mode {
+            crate::config::NetworkMode::Normal => (1_000u64, 10_000u64),
+            crate::config::NetworkMode::CongestedWifi => (3_000u64, 12_000u64),
+            crate::config::NetworkMode::UltraSaver => (5_000u64, 15_000u64),
+        };
+        let mut consecutive_errs = 0u32;
+        let mut rebootstrap_attempts = 0u32;
+        let mut switched_mode_once = false;
+        let mut poll_sess = sess;
+
+        while let Some(tok) = next_tok.take() {
+            match poll_live_chat(&c, poll_sess.as_ref(), &tok).await {
+                Ok(batch) => {
+                    consecutive_errs = 0;
+                    // On first poll, always deliver messages immediately, then switch to preferred Live/Top token only if needed.
+                    let mut override_next_tok: Option<String> = None;
+                    if !switched_mode_once {
+                        switched_mode_once = true;
+                        if batch.active_mode != Some(mode) {
+                            let preferred = match mode {
+                                LiveChatMode::LiveChat => batch.live_chat_continuation.as_ref(),
+                                LiveChatMode::TopChat => batch.top_chat_continuation.as_ref(),
+                            };
+                            if let Some(pref_tok) = preferred {
+                                if pref_tok != &tok {
+                                    override_next_tok = Some(pref_tok.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    let ended = batch.chat_ended && override_next_tok.is_none();
+                    let wait_ms = if override_next_tok.is_some() {
+                        400
+                    } else {
+                        batch.timeout_ms.clamp(min_ms, max_ms)
+                    };
+                    next_tok = override_next_tok.or_else(|| batch.next_continuation.clone());
+                    if tx_lc
+                        .send(AppMessage::LiveChatBatch {
+                            generation,
+                            video_id: vid_clone.clone(),
+                            batch,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if ended || next_tok.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    let is_bad_request = err_str.contains("400") || err_str.contains("invalid argument");
+                    let is_auth_err = err_str.contains("401") || err_str.contains("403");
+
+                    // Never retry a dead HTTP 400 token: immediately re-bootstrap a fresh continuation (or detect replay/ended)
+                    if is_bad_request || is_auth_err || consecutive_errs >= 1 {
+                        if rebootstrap_attempts < 3 {
+                            rebootstrap_attempts += 1;
+                            if is_auth_err || rebootstrap_attempts >= 2 {
+                                poll_sess = None;
+                            }
+                            let fresh = match bootstrap_live_chat(&c, poll_sess.as_ref(), &vid_clone).await {
+                                Ok(Some(b)) => Some(b),
+                                _ if poll_sess.is_some() => {
+                                    poll_sess = None;
+                                    bootstrap_live_chat(&c, None, &vid_clone).await.ok().flatten()
+                                }
+                                _ => None,
+                            };
+                            match fresh {
+                                Some(b) if !b.is_replay => {
+                                    next_tok = Some(b.continuation);
+                                    switched_mode_once = false;
+                                    let wait = (rebootstrap_attempts as u64 * 1_500).min(5_000);
+                                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                                    continue;
+                                }
+                                other => {
+                                    // Stream ended or became a replay — transition cleanly to VOD comments!
+                                    let _ = tx_lc
+                                        .send(AppMessage::LiveChatBootstrapped {
+                                            generation,
+                                            video_id: vid_clone.clone(),
+                                            bootstrap: other,
+                                        })
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    consecutive_errs += 1;
+                    if consecutive_errs >= 3 {
+                        let _ = tx_lc
+                            .send(AppMessage::LiveChatBatch {
+                                generation,
+                                video_id: vid_clone.clone(),
+                                batch: crate::api::innertube::LiveChatPollResult {
+                                    disabled_reason: Some(format!("Live chat unavailable ({e})")),
+                                    chat_ended: true,
+                                    ..Default::default()
+                                },
+                            })
+                            .await;
+                        break;
+                    }
+                    next_tok = Some(tok);
+                    let backoff = (consecutive_errs as u64 * 2_000).min(8_000);
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                }
+            }
+        }
+    });
+    state.live_chat.poller_abort = Some(handle.abort_handle());
+}
+
+fn submit_live_chat_message(
+    vid_id: &str,
+    body: String,
+    from_overlay: bool,
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let trimmed = body.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(sess) = state.auth_vault.active_account().cloned() else {
+        let msg = "Sign in ([L] in Phaenna TUI) to send Live Chat messages".to_string();
+        state.show_toast(msg.clone());
+        if from_overlay {
+            state.send_player_cmd(PlayerCommand::PushOverlayCommentResult {
+                ok: false,
+                status: msg,
+                parent_id: None,
+                new_comment_json: String::new(),
+            });
+        }
+        return;
+    };
+    let Some(send_params) = state.live_chat.send_params.clone() else {
+        let msg = state
+            .live_chat
+            .disabled_reason
+            .clone()
+            .unwrap_or_else(|| "Live chat sending unavailable (waiting for chat sync or restricted)".into());
+        state.show_toast(msg.clone());
+        if from_overlay {
+            state.send_player_cmd(PlayerCommand::PushOverlayCommentResult {
+                ok: false,
+                status: msg,
+                parent_id: None,
+                new_comment_json: String::new(),
+            });
+        }
+        return;
+    };
+
+    let author = if sess.display_name.trim().is_empty() {
+        sess.channel_handle
+            .clone()
+            .unwrap_or_else(|| sess.email.clone())
+    } else {
+        sess.display_name.clone()
+    };
+    let now = now_unix();
+    let opt_msg = LiveChatMessage {
+        id: format!("optimistic-{now}-{}", rand::random::<u16>()),
+        author,
+        author_channel_id: sess.channel_id.clone().unwrap_or_default(),
+        role: crate::api::innertube::LiveChatAuthorRole::Normal,
+        is_member: false,
+        is_verified: false,
+        is_self: true,
+        text: trimmed.clone(),
+        kind: LiveChatItemKind::Text,
+        media: Vec::new(),
+        timestamp_usec: now * 1_000_000,
+        timestamp_text: "Just now".to_string(),
+    };
+    state.live_chat.push_optimistic_self_message(opt_msg.clone());
+    if from_overlay
+        || state
+            .active_playback_video_id
+            .as_deref()
+            .is_some_and(|v| v.trim_start_matches("RD") == vid_id.trim_start_matches("RD"))
+    {
+        let new_json = serialize_live_chat_msg_for_overlay(&opt_msg).to_string();
+        state.send_player_cmd(PlayerCommand::PushOverlayCommentResult {
+            ok: true,
+            status: "Sending to Live Chat…".to_string(),
+            parent_id: None,
+            new_comment_json: new_json,
+        });
+    }
+
+    let c = client.clone();
+    let tx_s = tx.clone();
+    let generation = state.live_chat.generation;
+    let vid_s = vid_id.trim_start_matches("RD").to_string();
+    tokio::spawn(async move {
+        let (ok, status, echoed) =
+            match send_live_chat_message(&c, &sess, &send_params, &trimmed).await {
+                Ok(echo) => (true, "Sent to Live Chat!".to_string(), echo),
+                Err(e) => (false, format!("Live Chat send failed: {e}"), None),
+            };
+        let _ = tx_s
+            .send(AppMessage::LiveChatSendResult {
+                generation,
+                video_id: vid_s,
+                ok,
+                status,
+                echoed,
+            })
+            .await;
+    });
 }
 
 fn enqueue_overlay_comments_media(state: &mut AppState, comments: &[VideoComment]) {
@@ -5012,6 +5895,15 @@ async fn start_nonblocking_playback_with_live_opts(
             let ts = now_unix();
             let _ = touch_watch_history(pool, Some(video), &video.id, ts).await;
             state.mark_video_watched(video);
+            if video.is_live_stream() {
+                if state.live_chat.active && state.live_chat.is_for_video(&video.id) {
+                    push_overlay_live_chat_state_to_mpv(state);
+                } else {
+                    start_live_chat_for_video(&video.id, state.live_chat.mode, state, tx, client);
+                }
+            } else {
+                maybe_stop_unused_live_chat(state);
+            }
 
             if let Some((_, hist_list)) = state
                 .categories
@@ -8003,8 +8895,243 @@ fn open_music_download_modal(track: &crate::api::ytmusic::YtmTrack, state: &mut 
         track.artist.clone()
     };
     state.download_modal.cursor = 0;
+    state.download_modal_tab = 0;
     state.overlay = ActiveOverlay::Download;
     state.kitty_flush_needed = true;
+}
+
+fn spawn_refresh_user_playlists(
+    state: &AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let Some(sess) = state.auth_vault.active_account().cloned() else {
+        return;
+    };
+    if !sess.capabilities().innertube_cookies {
+        return;
+    }
+    let c = client.clone();
+    let tx_p = tx.clone();
+    tokio::spawn(async move {
+        if let Ok(list) = crate::api::innertube::fetch_user_playlists_catalog(&c, &sess).await {
+            let _ = tx_p.send(AppMessage::UserPlaylistsLoaded(list)).await;
+        }
+    });
+}
+
+fn select_watch_later_playlist(
+    idx: usize,
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let Some(pl) = state.user_playlists.get(idx).cloned() else {
+        return;
+    };
+    state.active_playlist_idx = idx;
+    let Some(sess) = state.auth_vault.active_account().cloned() else {
+        state.show_toast("Sign in with YouTube cookies ([L]) to browse playlists");
+        return;
+    };
+    state.show_toast(format!("Loading playlist \"{}\"...", pl.title));
+    let c = client.clone();
+    let tx_p = tx.clone();
+    let pid = pl.id.clone();
+    tokio::spawn(async move {
+        match crate::api::innertube::fetch_playlist_videos(&c, &sess, &pid).await {
+            Ok(videos) => {
+                let _ = tx_p
+                    .send(AppMessage::PlaylistVideosLoaded {
+                        playlist_id: pid,
+                        videos,
+                        error: None,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx_p
+                    .send(AppMessage::PlaylistVideosLoaded {
+                        playlist_id: pid,
+                        videos: Vec::new(),
+                        error: Some(e.to_string()),
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
+fn move_watch_later_item(video_id: &str, direction: isize, state: &mut AppState) -> bool {
+    let Some(cat_idx) = state
+        .categories
+        .iter()
+        .position(|(c, _)| *c == Category::WatchLater)
+    else {
+        return false;
+    };
+    let list = &mut state.categories[cat_idx].1;
+    let clean = video_id.trim_start_matches("RD");
+    let Some(pos) = list.iter().position(|v| v.clean_id() == clean) else {
+        return false;
+    };
+    let target = (pos as isize + direction).clamp(0, list.len().saturating_sub(1) as isize) as usize;
+    if target == pos {
+        return false;
+    }
+    list.swap(pos, target);
+    state.category_cursors[cat_idx] = target;
+    true
+}
+
+fn delete_active_user_playlist(
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let idx = state.active_playlist_idx;
+    let Some(pl) = state.user_playlists.get(idx).cloned() else {
+        return;
+    };
+    if pl.id == "WL" || pl.id == "LL" {
+        state.show_toast("Watch Later cannot be deleted");
+        return;
+    }
+    let Some(sess) = state.auth_vault.active_account().cloned() else {
+        state.show_toast("Sign in with YouTube cookies ([L]) to delete playlists");
+        return;
+    };
+    state.user_playlists.remove(idx);
+    state.active_playlist_idx = 0;
+    select_watch_later_playlist(0, state, tx, client);
+    let c = client.clone();
+    let tx_p = tx.clone();
+    let pid = pl.id.clone();
+    let ptitle = pl.title.clone();
+    state.show_toast(format!("Deleting playlist \"{ptitle}\"..."));
+    tokio::spawn(async move {
+        let (ok, msg) = match crate::api::innertube::delete_youtube_playlist(&c, &sess, &pid).await
+        {
+            Ok(()) => (true, format!("Deleted playlist \"{ptitle}\"")),
+            Err(e) => (false, format!("Delete playlist failed: {e}")),
+        };
+        let _ = tx_p
+            .send(AppMessage::PlaylistActionDone {
+                ok,
+                message: msg,
+                reload_for_video: None,
+            })
+            .await;
+    });
+}
+
+fn remove_video_from_active_playlist(
+    video: &VideoItem,
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let clean = video.clean_id().to_string();
+    let pl = state.user_playlists.get(state.active_playlist_idx).cloned();
+    let pid = pl.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| "WL".to_string());
+    let ptitle = pl
+        .as_ref()
+        .map(|p| p.title.clone())
+        .unwrap_or_else(|| "Watch Later".to_string());
+
+    if let Some(cat_idx) = state
+        .categories
+        .iter()
+        .position(|(c, _)| *c == Category::WatchLater)
+    {
+        state.categories[cat_idx]
+            .1
+            .retain(|v| v.clean_id() != clean);
+        let new_len = state.categories[cat_idx].1.len();
+        if new_len > 0 {
+            state.category_cursors[cat_idx] = state.category_cursors[cat_idx].min(new_len - 1);
+        } else {
+            state.category_cursors[cat_idx] = 0;
+        }
+    }
+
+    if let Some(sess) = state.auth_vault.active_account().cloned() {
+        let c = client.clone();
+        let tx_p = tx.clone();
+        let vtitle = video.title.clone();
+        state.show_toast(format!("Removing \"{vtitle}\" from {ptitle}..."));
+        tokio::spawn(async move {
+            let (ok, msg) = match crate::api::innertube::edit_youtube_playlist(
+                &c, &sess, &pid, &clean, false,
+            )
+            .await
+            {
+                Ok(()) => (true, format!("Removed from {ptitle}")),
+                Err(e) => (false, format!("Remove failed: {e}")),
+            };
+            let _ = tx_p
+                .send(AppMessage::PlaylistActionDone {
+                    ok,
+                    message: msg,
+                    reload_for_video: None,
+                })
+                .await;
+        });
+    } else {
+        state.show_toast(format!("Removed locally from {ptitle}"));
+    }
+}
+
+fn open_playlist_picker_for_video(
+    video: VideoItem,
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let vid_id = video.clean_id().to_string();
+    state.playlist_picker = crate::state::PlaylistPickerState {
+        video: Some(video),
+        playlists: Vec::new(),
+        loading: true,
+        cursor: 0,
+        creating_new: false,
+        new_name_input: String::new(),
+        new_privacy_idx: 0,
+        status_msg: None,
+    };
+    state.overlay = ActiveOverlay::PlaylistPicker;
+    state.kitty_flush_needed = true;
+
+    let Some(sess) = state.auth_vault.active_account().cloned() else {
+        state.playlist_picker.loading = false;
+        state.playlist_picker.status_msg =
+            Some("Sign in with YouTube cookies ([L]) to manage playlists.".into());
+        return;
+    };
+    let c = client.clone();
+    let tx_p = tx.clone();
+    tokio::spawn(async move {
+        match crate::api::innertube::fetch_playlists_for_video(&c, &sess, &vid_id).await {
+            Ok(playlists) => {
+                let _ = tx_p
+                    .send(AppMessage::PlaylistsForVideoLoaded {
+                        video_id: vid_id,
+                        playlists,
+                        error: None,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx_p
+                    .send(AppMessage::PlaylistsForVideoLoaded {
+                        video_id: vid_id,
+                        playlists: Vec::new(),
+                        error: Some(format!("Could not load playlists: {e}")),
+                    })
+                    .await;
+            }
+        }
+    });
 }
 
 fn spawn_offline_download(video: &VideoItem, state: &mut AppState, _pool: &SqlitePool, _tx: &mpsc::Sender<AppMessage>) {
@@ -8015,6 +9142,7 @@ fn spawn_offline_download(video: &VideoItem, state: &mut AppState, _pool: &Sqlit
     state.download_modal.channel_name = video.display_uploader().to_string();
     state.download_modal.video_quality_idx = state.play_quality_idx.min(Quality::ALL.len() - 1);
     state.download_modal.cursor = 0;
+    state.download_modal_tab = 0;
     state.overlay = ActiveOverlay::Download;
     state.kitty_flush_needed = true;
 }
@@ -8053,36 +9181,63 @@ fn launch_configured_download(state: &mut AppState, pool: &SqlitePool, tx: &mpsc
     } else {
         None
     };
-    state.active_download = Some(DownloadJobState {
+    let task = DownloadTask {
         video_id: dm.video_id.clone(),
         title: dm.title.clone(),
-        percent: 0.0,
-        speed: String::new(),
-        done_path: None,
-        error: None,
-    });
+        channel_name: dm.channel_name,
+        quality_format,
+        is_music,
+        container_ext,
+        audio_bitrate,
+        embed_subtitles: dm.embed_subtitles,
+        embed_chapters: dm.embed_chapters,
+        embed_metadata: dm.embed_metadata,
+        cookies_path: state.config.cookies_path().ok(),
+        force_ipv4: state.config.force_ipv4,
+        concurrent_fragments,
+        rate_limit,
+    };
+    let busy = state
+        .active_download
+        .as_ref()
+        .is_some_and(|j| j.done_path.is_none() && j.error.is_none());
+    state.download_modal_tab = 0;
     state.download_modal.step = crate::state::DownloadModalStep::Progress;
     state.overlay = ActiveOverlay::Download;
-    spawn_download_task(
-        DownloadTask {
+    if busy {
+        state.download_queue.push_back(task);
+        let pos = state.download_queue.len();
+        state.show_toast(format!("[WAIT] Queued download (#{pos}): {}", dm.title));
+    } else {
+        state.active_download = Some(DownloadJobState {
             video_id: dm.video_id,
             title: dm.title,
-            channel_name: dm.channel_name,
-            quality_format,
-            is_music,
-            container_ext,
-            audio_bitrate,
-            embed_subtitles: dm.embed_subtitles,
-            embed_chapters: dm.embed_chapters,
-            embed_metadata: dm.embed_metadata,
-            cookies_path: state.config.cookies_path().ok(),
-            force_ipv4: state.config.force_ipv4,
-            concurrent_fragments,
-            rate_limit,
-        },
-        pool.clone(),
-        tx.clone(),
-    );
+            percent: 0.0,
+            speed: String::new(),
+            done_path: None,
+            error: None,
+        });
+        spawn_download_task(task, pool.clone(), tx.clone());
+    }
+}
+
+fn start_next_queued_download(
+    state: &mut AppState,
+    pool: &SqlitePool,
+    tx: &mpsc::Sender<AppMessage>,
+) {
+    if let Some(next_task) = state.download_queue.pop_front() {
+        state.active_download = Some(DownloadJobState {
+            video_id: next_task.video_id.clone(),
+            title: next_task.title.clone(),
+            percent: 0.0,
+            speed: String::new(),
+            done_path: None,
+            error: None,
+        });
+        state.show_toast(format!("[DL] Starting queued download: {}", next_task.title));
+        spawn_download_task(next_task, pool.clone(), tx.clone());
+    }
 }
 
 async fn apply_settings_dropdown_pick(
@@ -8347,6 +9502,70 @@ async fn execute_hub_action(
         HubActionId::AmbilightBorders => {
             state.config.ambilight_enabled = !state.config.ambilight_enabled;
             let _ = state.config.save();
+        }
+        HubActionId::SponsorCatSponsor
+        | HubActionId::SponsorCatIntro
+        | HubActionId::SponsorCatOutro
+        | HubActionId::SponsorCatSelfPromo
+        | HubActionId::SponsorCatInteraction
+        | HubActionId::SponsorCatFiller => {
+            let (cat, label) = match id {
+                HubActionId::SponsorCatSponsor => ("sponsor", "Sponsor"),
+                HubActionId::SponsorCatIntro => ("intro", "Intro / Intermission"),
+                HubActionId::SponsorCatOutro => ("outro", "Outro / Endcards"),
+                HubActionId::SponsorCatSelfPromo => ("selfpromo", "Self-Promotion"),
+                HubActionId::SponsorCatInteraction => ("interaction", "Interaction Reminder"),
+                _ => ("filler", "Filler / Tangent"),
+            };
+            state.config.sponsorblock_mode = crate::config::SponsorBlockMode::Custom;
+            let next = state.config.sponsor_rules.cycle_category(cat);
+            if cat == "outro" {
+                state.config.skip_outro = next == crate::config::SponsorCategoryPolicy::AutoSkip;
+            }
+            let _ = state.config.save();
+            state.show_toast(format!("SponsorBlock {label}: {} (Custom mode)", next.label()));
+        }
+        HubActionId::ShowMembersOnlyVideos => {
+            state.config.show_members_only_videos = !state.config.show_members_only_videos;
+            let _ = state.config.save();
+            if let Some(rec_idx) = state
+                .categories
+                .iter()
+                .position(|(c, _)| *c == Category::Recommended)
+            {
+                let vis_len = state.categories[rec_idx]
+                    .1
+                    .iter()
+                    .filter(|v| {
+                        !v.is_shorts()
+                            && !state.is_video_watched(&v.id)
+                            && (state.config.show_members_only_videos || !v.is_members_only)
+                    })
+                    .count();
+                if state.category_cursors[rec_idx] >= vis_len {
+                    state.category_cursors[rec_idx] = vis_len.saturating_sub(1);
+                }
+                if state.grid_scroll_rows[rec_idx] >= vis_len {
+                    state.grid_scroll_rows[rec_idx] = 0;
+                }
+                if !state.config.show_members_only_videos && vis_len < 12 && !state.is_fetching_more
+                {
+                    maybe_trigger_infinite_scroll_for(
+                        Category::Recommended,
+                        state,
+                        pool,
+                        tx,
+                        client,
+                        false,
+                    );
+                }
+            }
+            state.kitty_flush_needed = true;
+            state.show_toast(if state.config.show_members_only_videos {
+                "Home Feed: Members-only videos shown ([MEMBERS])"
+            } else {
+                "Home Feed: Members-only videos hidden"
+            });
         }
         HubActionId::GridCardSize => {
             state.config.grid_card_size = state.config.grid_card_size.next();
@@ -11381,9 +12600,18 @@ async fn execute_context_menu_action(
             let _ = crate::db::user::dismiss_video(pool, &video.id, now_unix()).await;
             state.dismissed_video_ids.insert(video.id.clone());
             state.dismissed_video_ids.insert(video.clean_id().to_string());
+            if let (Some(tok), Some(sess)) = (
+                video.not_interested_token.clone(),
+                state.auth_vault.active_account().cloned(),
+            ) {
+                let c_fb = client.clone();
+                tokio::spawn(async move {
+                    let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
+                });
+            }
             state.purge_hidden_videos();
             state.kitty_flush_needed = true;
-            state.show_toast("Removed video from feed");
+            state.show_toast("Removed video from feed (synced to YouTube)");
         }
         ContextMenuAction::DontRecommendChannel => {
             let ch_name = video.display_uploader().to_string();
@@ -11401,9 +12629,18 @@ async fn execute_context_menu_action(
             if name_key != "name:" {
                 state.muted_channel_keys.insert(name_key);
             }
+            if let (Some(tok), Some(sess)) = (
+                video.dont_recommend_channel_token.clone(),
+                state.auth_vault.active_account().cloned(),
+            ) {
+                let c_fb = client.clone();
+                tokio::spawn(async move {
+                    let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
+                });
+            }
             state.purge_hidden_videos();
             state.kitty_flush_needed = true;
-            state.show_toast(format!("Won't recommend {ch_name} again"));
+            state.show_toast(format!("Won't recommend {ch_name} again (synced to YouTube)"));
         }
     }
 }
@@ -13350,6 +14587,47 @@ async fn handle_mouse_event(
                                 state.detail_comment_sort = sort;
                                 state.detail_comment_cursor = 0;
                             }
+                            DetailHit::LiveChatMode(mode) => {
+                                state.detail_focus_pane = 2;
+                                if let Some(v) = state.detail_video.clone() {
+                                    start_live_chat_for_video(&v.id, mode, state, tx, client);
+                                    state.show_toast(format!("Live Chat -> {}", mode.label()));
+                                }
+                            }
+                            DetailHit::LiveChatJumpLive => {
+                                state.detail_focus_pane = 2;
+                                state.live_chat.jump_to_live();
+                            }
+                            DetailHit::LiveChatRetry => {
+                                state.detail_focus_pane = 2;
+                                if let Some(v) = state.detail_video.clone() {
+                                    start_live_chat_for_video(
+                                        &v.id,
+                                        state.live_chat.mode,
+                                        state,
+                                        tx,
+                                        client,
+                                    );
+                                    state.show_toast("Reconnecting to YouTube Live Chat…");
+                                }
+                            }
+                            DetailHit::JumpHighlight(hl_ts) => {
+                                if let Some(v) = state.detail_video.clone() {
+                                    let mm = (hl_ts as u64) / 60;
+                                    let ss = (hl_ts as u64) % 60;
+                                    if state.has_live_ipc()
+                                        && state
+                                            .active_playback_video_id
+                                            .as_deref()
+                                            .is_some_and(|id| id.trim_start_matches("RD") == v.clean_id())
+                                    {
+                                        state.send_player_cmd(PlayerCommand::SeekAbsolute(hl_ts));
+                                    } else {
+                                        start_nonblocking_playback(&v, Some(hl_ts), state, pool, tx, client).await;
+                                    }
+                                    state.show_toast(format!("★ Jumped to Community Highlight ({mm}:{ss:02})"));
+                                }
+                            }
                             DetailHit::EditTranslateLang => {
                                 state.detail_focus_pane = 2;
                                 state.detail_comment_composing = false;
@@ -13442,6 +14720,15 @@ async fn handle_mouse_event(
                     }
                 }
                 MouseEventKind::ScrollDown if in_rect(state.detail_comments_panel_rect) => {
+                    if state.live_chat.active
+                        && state
+                            .detail_video
+                            .as_ref()
+                            .is_some_and(|v| state.live_chat.is_for_video(&v.id))
+                    {
+                        state.live_chat.scroll_down(3);
+                        return true;
+                    }
                     let n = state.build_comment_tree().len();
                     if n > 0 {
                         state.detail_comment_cursor = (state.detail_comment_cursor + 1).min(n - 1);
@@ -13449,6 +14736,15 @@ async fn handle_mouse_event(
                     return true;
                 }
                 MouseEventKind::ScrollUp if in_rect(state.detail_comments_panel_rect) => {
+                    if state.live_chat.active
+                        && state
+                            .detail_video
+                            .as_ref()
+                            .is_some_and(|v| state.live_chat.is_for_video(&v.id))
+                    {
+                        state.live_chat.scroll_up(3);
+                        return true;
+                    }
                     state.detail_comment_cursor = state.detail_comment_cursor.saturating_sub(1);
                     return true;
                 }
@@ -13678,7 +14974,72 @@ async fn handle_mouse_event(
                         return true;
                     }
                 }
-                let card_grid = effective_grid_area(grid_area, active_cat);
+                if active_cat == Category::Subscriptions && !state.subs_live_strip_hitboxes.is_empty() {
+                    if let Some((_, vid_id)) = state.subs_live_strip_hitboxes.iter().find(|(r, _)| {
+                        r.width > 0
+                            && r.height > 0
+                            && mouse.column >= r.x
+                            && mouse.column < r.x + r.width
+                            && mouse.row >= r.y
+                            && mouse.row < r.y + r.height
+                    }) {
+                        let target_id = vid_id.clone();
+                        let live_subs = state.live_subscriptions();
+                        if let Some((idx, vid)) = live_subs.into_iter().enumerate().find(|(_, v)| v.id == target_id) {
+                            state.subs_live_focus = true;
+                            state.subs_live_cursor = idx;
+                            open_detail_for_video(vid, state, pool, tx, client);
+                            return true;
+                        }
+                    }
+                }
+                if active_cat == Category::WatchLater {
+                    if let Some(r) = state.playlist_delete_hitbox {
+                        if r.width > 0
+                            && r.height > 0
+                            && mouse.column >= r.x
+                            && mouse.column < r.x + r.width
+                            && mouse.row >= r.y
+                            && mouse.row < r.y + r.height
+                        {
+                            delete_active_user_playlist(state, tx, client);
+                            return true;
+                        }
+                    }
+                    if !state.playlist_chip_hitboxes.is_empty() {
+                        if let Some(&(_, pl_idx)) =
+                            state.playlist_chip_hitboxes.iter().find(|(r, _)| {
+                                r.width > 0
+                                    && r.height > 0
+                                    && mouse.column >= r.x
+                                    && mouse.column < r.x + r.width
+                                    && mouse.row >= r.y
+                                    && mouse.row < r.y + r.height
+                            })
+                        {
+                            select_watch_later_playlist(pl_idx, state, tx, client);
+                            return true;
+                        }
+                    }
+                }
+                if active_cat == Category::Recommended && !state.home_chip_hitboxes.is_empty() {
+                    if let Some(&(_, chip_idx)) = state.home_chip_hitboxes.iter().find(|(r, _)| {
+                        r.width > 0
+                            && r.height > 0
+                            && mouse.column >= r.x
+                            && mouse.column < r.x + r.width
+                            && mouse.row >= r.y
+                            && mouse.row < r.y + r.height
+                    }) {
+                        select_home_topic_chip(chip_idx, state, pool, tx, client);
+                        return true;
+                    }
+                }
+                let card_grid = effective_grid_area_with_chips(
+                    grid_area,
+                    active_cat,
+                    !state.home_topic_chips.is_empty(),
+                );
                 let total = state.current_filtered_videos().len();
                 let scroll = state.grid_scroll_rows[state.active_category];
                 let hit = if cw_deck {
@@ -13857,7 +15218,11 @@ async fn handle_mouse_event(
                         })
                         .map(|(_, idx)| *idx)
                         .or_else(|| {
-                            let card_grid = effective_grid_area(grid_area, active_cat);
+                            let card_grid = effective_grid_area_with_chips(
+                                grid_area,
+                                active_cat,
+                                !state.home_topic_chips.is_empty(),
+                            );
                             grid_card_index_at_for_size(
                                 card_grid,
                                 mouse.column,
@@ -13889,7 +15254,11 @@ async fn handle_mouse_event(
                     return true;
                 }
             } else {
-                let card_grid = effective_grid_area(grid_area, active_cat);
+                let card_grid = effective_grid_area_with_chips(
+                    grid_area,
+                    active_cat,
+                    !state.home_topic_chips.is_empty(),
+                );
                 let cols = compute_grid_metrics_for_size(card_grid, state.config.grid_card_size).cols;
                 scroll_down_grid_and_prefetch(state, pool, tx, client, cols, 1, len);
                 return true;
@@ -13903,7 +15272,11 @@ async fn handle_mouse_event(
                 let cur = &mut state.category_cursors[state.active_category];
                 *cur = cur.saturating_sub(1);
             } else {
-                let card_grid = effective_grid_area(grid_area, active_cat);
+                let card_grid = effective_grid_area_with_chips(
+                    grid_area,
+                    active_cat,
+                    !state.home_topic_chips.is_empty(),
+                );
                 let cols = compute_grid_metrics_for_size(card_grid, state.config.grid_card_size).cols;
                 let cur = &mut state.category_cursors[state.active_category];
                 *cur = cur.saturating_sub(cols);
@@ -14263,6 +15636,17 @@ async fn handle_key_event(
                                     } else {
                                         state.show_toast("Reply saved locally (Sign in [L] to sync to YouTube)");
                                     }
+                                } else if state.live_chat.active
+                                    && state.live_chat.is_for_video(&vid_id)
+                                {
+                                    submit_live_chat_message(
+                                        &vid_id,
+                                        body,
+                                        false,
+                                        state,
+                                        tx,
+                                        client,
+                                    );
                                 } else {
                                     let _ = save_user_video_comment(
                                         pool,
@@ -14401,6 +15785,7 @@ async fn handle_key_event(
                         state.detail_subtitles.clear();
                         state.detail_selected_sub_idx = 0;
                         state.screen = Screen::Home;
+                        maybe_stop_unused_live_chat(state);
                     }
                 }
                 KeyCode::Tab => {
@@ -14460,10 +15845,19 @@ async fn handle_key_event(
                             }
                         }
                         2 => {
-                            let n = state.build_comment_tree().len();
-                            if n > 0 {
-                                state.detail_comment_cursor =
-                                    (state.detail_comment_cursor + 1).min(n - 1);
+                            if state.live_chat.active
+                                && state
+                                    .detail_video
+                                    .as_ref()
+                                    .is_some_and(|v| state.live_chat.is_for_video(&v.id))
+                            {
+                                state.live_chat.scroll_down(2);
+                            } else {
+                                let n = state.build_comment_tree().len();
+                                if n > 0 {
+                                    state.detail_comment_cursor =
+                                        (state.detail_comment_cursor + 1).min(n - 1);
+                                }
                             }
                         }
                         _ => {
@@ -14478,12 +15872,68 @@ async fn handle_key_event(
                                 state.detail_chapter_cursor.saturating_sub(1);
                         }
                         2 => {
-                            state.detail_comment_cursor =
-                                state.detail_comment_cursor.saturating_sub(1);
+                            if state.live_chat.active
+                                && state
+                                    .detail_video
+                                    .as_ref()
+                                    .is_some_and(|v| state.live_chat.is_for_video(&v.id))
+                            {
+                                state.live_chat.scroll_up(2);
+                            } else {
+                                state.detail_comment_cursor =
+                                    state.detail_comment_cursor.saturating_sub(1);
+                            }
                         }
                         _ => {
                             state.detail_scroll = state.detail_scroll.saturating_sub(2);
                         }
+                    }
+                }
+                KeyCode::Char('G') if state.live_chat.active => {
+                    state.live_chat.jump_to_live();
+                }
+                KeyCode::Char('r')
+                    if state.detail_focus_pane == 2
+                        && state
+                            .detail_video
+                            .as_ref()
+                            .is_some_and(|v| v.is_live_stream())
+                        && !state.live_chat.fallback_to_comments =>
+                {
+                    if let Some(v) = state.detail_video.clone() {
+                        start_live_chat_for_video(&v.id, state.live_chat.mode, state, tx, client);
+                        state.show_toast("Reconnecting to YouTube Live Chat…");
+                    }
+                }
+                KeyCode::Char('P') => {
+                    if let Some(v) = state.detail_video.clone() {
+                        open_playlist_picker_for_video(v, state, tx, client);
+                    }
+                }
+                KeyCode::Char('H') => {
+                    if let Some(hl_ts) = crate::api::sponsorblock::find_highlight_timestamp(
+                        &state.detail_sponsor_segments,
+                    ) {
+                        if let Some(v) = state.detail_video.clone() {
+                            let mm = (hl_ts as u64) / 60;
+                            let ss = (hl_ts as u64) % 60;
+                            if state.has_live_ipc()
+                                && state
+                                    .active_playback_video_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.trim_start_matches("RD") == v.clean_id())
+                            {
+                                state.send_player_cmd(PlayerCommand::SeekAbsolute(hl_ts));
+                            } else {
+                                start_nonblocking_playback(&v, Some(hl_ts), state, pool, tx, client)
+                                    .await;
+                            }
+                            state.show_toast(format!(
+                                "★ Jumped to Community Highlight ({mm}:{ss:02})"
+                            ));
+                        }
+                    } else {
+                        state.show_toast("No community highlight available for this video");
                     }
                 }
                 KeyCode::Char('r') if state.detail_focus_pane == 2 => {
@@ -14662,7 +16112,11 @@ async fn handle_key_event(
                 ratatui::layout::Rect::new(0, 0, w, h),
                 state.is_lite_mode(),
             );
-            let card_grid = effective_grid_area(grid_area, active_cat);
+            let card_grid = effective_grid_area_with_chips(
+                grid_area,
+                active_cat,
+                !state.home_topic_chips.is_empty(),
+            );
             let m = compute_grid_metrics_for_size(card_grid, grid_size);
             (m.cols, m.visible_rows)
         })
@@ -14715,6 +16169,34 @@ async fn handle_key_event(
         KeyCode::Char('n') | KeyCode::Char(']') => {
             maybe_trigger_infinite_scroll(state, pool, tx, client, true);
         }
+        KeyCode::Char('<')
+            if active_cat == Category::WatchLater && state.user_playlists.len() > 1 =>
+        {
+            let len = state.user_playlists.len();
+            let prev = (state.active_playlist_idx + len - 1) % len;
+            select_watch_later_playlist(prev, state, tx, client);
+        }
+        KeyCode::Char('>')
+            if active_cat == Category::WatchLater && state.user_playlists.len() > 1 =>
+        {
+            let len = state.user_playlists.len();
+            let next = (state.active_playlist_idx + 1) % len;
+            select_watch_later_playlist(next, state, tx, client);
+        }
+        KeyCode::Char('<')
+            if active_cat == Category::Recommended && state.home_topic_chips.len() > 1 =>
+        {
+            let len = state.home_topic_chips.len();
+            let prev = (state.active_home_chip + len - 1) % len;
+            select_home_topic_chip(prev, state, pool, tx, client);
+        }
+        KeyCode::Char('>')
+            if active_cat == Category::Recommended && state.home_topic_chips.len() > 1 =>
+        {
+            let len = state.home_topic_chips.len();
+            let next = (state.active_home_chip + 1) % len;
+            select_home_topic_chip(next, state, pool, tx, client);
+        }
         KeyCode::Char('S') => {
             if let Some(shorts_idx) = state.categories.iter().position(|(c, _)| *c == Category::Shorts)
             {
@@ -14747,6 +16229,16 @@ async fn handle_key_event(
                 "Continue Watching: Queue Deck View"
             });
         }
+        KeyCode::Char('X') if active_cat == Category::WatchLater => {
+            delete_active_user_playlist(state, tx, client);
+        }
+        KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace
+            if active_cat == Category::WatchLater =>
+        {
+            if let Some(v) = state.current_home_video() {
+                remove_video_from_active_playlist(&v, state, tx, client);
+            }
+        }
         KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete
             if active_cat == Category::ContinueWatching =>
         {
@@ -14765,34 +16257,144 @@ async fn handle_key_event(
                 state.show_toast(format!("Cleared {cleared} finished videos from Continue Watching"));
             }
         }
-        KeyCode::Char('K') if active_cat == Category::ContinueWatching => {
+        KeyCode::Char('P') => {
             if let Some(v) = state.current_home_video() {
-                if move_continue_watching_item(pool, &v.id, -1).await.unwrap_or(false) {
-                    refresh_continue_watching_state(state, pool).await;
-                    let c = &mut state.category_cursors[state.active_category];
-                    *c = c.saturating_sub(1);
+                open_playlist_picker_for_video(v, state, tx, client);
+            }
+        }
+        KeyCode::Char('E')
+            if active_cat == Category::ContinueWatching || active_cat == Category::WatchLater =>
+        {
+            let vids: Vec<String> = state
+                .current_filtered_videos()
+                .iter()
+                .take(50)
+                .map(|v| v.clean_id().to_string())
+                .collect();
+            let src_label = if active_cat == Category::WatchLater {
+                "Watch Later"
+            } else {
+                "Continue Watching"
+            };
+            if vids.is_empty() {
+                state.show_toast(format!("{src_label} is empty"));
+            } else if let Some(sess) = state.auth_vault.active_account().cloned() {
+                let c = client.clone();
+                let tx_p = tx.clone();
+                let n = vids.len();
+                let pl_title = format!("Phaenna {src_label} ({n})");
+                state.show_toast(format!("Saving {n} videos to private playlist \"{pl_title}\"..."));
+                tokio::spawn(async move {
+                    let (ok, msg) = match crate::api::innertube::create_youtube_playlist(
+                        &c, &sess, &pl_title, "PRIVATE", &vids,
+                    )
+                    .await
+                    {
+                        Ok(_) => (
+                            true,
+                            format!(
+                                "Saved {n} videos to \"{pl_title}\" — open Watch Later [6] to browse!"
+                            ),
+                        ),
+                        Err(e) => (false, format!("Could not save playlist: {e}")),
+                    };
+                    let _ = tx_p
+                        .send(AppMessage::PlaylistActionDone {
+                            ok,
+                            message: msg,
+                            reload_for_video: None,
+                        })
+                        .await;
+                });
+            } else {
+                state.show_toast("Sign in with YouTube cookies ([L]) to save as a playlist");
+            }
+        }
+        KeyCode::Up
+            if (active_cat == Category::ContinueWatching || active_cat == Category::WatchLater)
+                && modifiers.contains(KeyModifiers::SHIFT) =>
+        {
+            if let Some(v) = state.current_home_video() {
+                if active_cat == Category::ContinueWatching {
+                    if move_continue_watching_item(pool, &v.id, -1).await.unwrap_or(false) {
+                        refresh_continue_watching_state(state, pool).await;
+                        let c = &mut state.category_cursors[state.active_category];
+                        *c = c.saturating_sub(1);
+                    }
+                } else if move_watch_later_item(&v.id, -1, state) {
+                    state.show_toast("Moved video earlier in list");
                 }
             }
         }
-        KeyCode::Char('J') if active_cat == Category::ContinueWatching => {
+        KeyCode::Down
+            if (active_cat == Category::ContinueWatching || active_cat == Category::WatchLater)
+                && modifiers.contains(KeyModifiers::SHIFT) =>
+        {
             if let Some(v) = state.current_home_video() {
-                if move_continue_watching_item(pool, &v.id, 1).await.unwrap_or(false) {
-                    refresh_continue_watching_state(state, pool).await;
-                    let len = state.current_filtered_videos().len();
-                    if len > 0 {
-                        let c = &mut state.category_cursors[state.active_category];
-                        *c = (*c + 1).min(len - 1);
+                if active_cat == Category::ContinueWatching {
+                    if move_continue_watching_item(pool, &v.id, 1).await.unwrap_or(false) {
+                        refresh_continue_watching_state(state, pool).await;
+                        let len = state.current_filtered_videos().len();
+                        if len > 0 {
+                            let c = &mut state.category_cursors[state.active_category];
+                            *c = (*c + 1).min(len - 1);
+                        }
                     }
+                } else if move_watch_later_item(&v.id, 1, state) {
+                    state.show_toast("Moved video later in list");
+                }
+            }
+        }
+        KeyCode::Char('K')
+            if active_cat == Category::ContinueWatching || active_cat == Category::WatchLater =>
+        {
+            if let Some(v) = state.current_home_video() {
+                if active_cat == Category::ContinueWatching {
+                    if move_continue_watching_item(pool, &v.id, -1).await.unwrap_or(false) {
+                        refresh_continue_watching_state(state, pool).await;
+                        let c = &mut state.category_cursors[state.active_category];
+                        *c = c.saturating_sub(1);
+                    }
+                } else if move_watch_later_item(&v.id, -1, state) {
+                    state.show_toast("Moved video earlier in list");
+                }
+            }
+        }
+        KeyCode::Char('J')
+            if active_cat == Category::ContinueWatching || active_cat == Category::WatchLater =>
+        {
+            if let Some(v) = state.current_home_video() {
+                if active_cat == Category::ContinueWatching {
+                    if move_continue_watching_item(pool, &v.id, 1).await.unwrap_or(false) {
+                        refresh_continue_watching_state(state, pool).await;
+                        let len = state.current_filtered_videos().len();
+                        if len > 0 {
+                            let c = &mut state.category_cursors[state.active_category];
+                            *c = (*c + 1).min(len - 1);
+                        }
+                    }
+                } else if move_watch_later_item(&v.id, 1, state) {
+                    state.show_toast("Moved video later in list");
                 }
             }
         }
         KeyCode::Char('i') => {
-            if let Some(v) = state.current_home_video() {
+            if active_cat == Category::Subscriptions && state.subs_live_focus {
+                let live_subs = state.live_subscriptions();
+                if let Some(v) = live_subs.get(state.subs_live_cursor).cloned() {
+                    open_detail_for_video(v, state, pool, tx, client);
+                }
+            } else if let Some(v) = state.current_home_video() {
                 open_detail_for_video(v, state, pool, tx, client);
             }
         }
         KeyCode::Enter => {
-            if let Some(v) = state.current_home_video() {
+            if active_cat == Category::Subscriptions && state.subs_live_focus {
+                let live_subs = state.live_subscriptions();
+                if let Some(v) = live_subs.get(state.subs_live_cursor).cloned() {
+                    start_nonblocking_playback(&v, None, state, pool, tx, client).await;
+                }
+            } else if let Some(v) = state.current_home_video() {
                 if active_cat == Category::ContinueWatching {
                     start_nonblocking_playback(&v, None, state, pool, tx, client).await;
                 } else {
@@ -14838,19 +16440,28 @@ async fn handle_key_event(
             }
         }
         KeyCode::Char('l') | KeyCode::Right => {
-            if list_len > 0 && !cw_deck {
+            if active_cat == Category::Subscriptions && state.subs_live_focus {
+                let live_len = state.live_subscriptions().len();
+                if live_len > 0 {
+                    state.subs_live_cursor = (state.subs_live_cursor + 1).min(live_len - 1);
+                }
+            } else if list_len > 0 && !cw_deck {
                 let c = &mut state.category_cursors[state.active_category];
                 *c = (*c + 1).min(list_len - 1);
             }
         }
         KeyCode::Char('h') | KeyCode::Left => {
-            if !cw_deck {
+            if active_cat == Category::Subscriptions && state.subs_live_focus {
+                state.subs_live_cursor = state.subs_live_cursor.saturating_sub(1);
+            } else if !cw_deck {
                 let c = &mut state.category_cursors[state.active_category];
                 *c = c.saturating_sub(1);
             }
         }
         KeyCode::Char('j') | KeyCode::Down => {
-            if cw_deck {
+            if active_cat == Category::Subscriptions && state.subs_live_focus {
+                state.subs_live_focus = false;
+            } else if cw_deck {
                 if list_len > 0 {
                     let c = &mut state.category_cursors[state.active_category];
                     *c = (*c + 1).min(list_len - 1);
@@ -14863,7 +16474,13 @@ async fn handle_key_event(
             if cw_deck {
                 let c = &mut state.category_cursors[state.active_category];
                 *c = c.saturating_sub(1);
-            } else {
+            } else if active_cat == Category::Subscriptions
+                && !state.subs_live_focus
+                && state.category_cursors[state.active_category] < cols
+                && !state.live_subscriptions().is_empty()
+            {
+                state.subs_live_focus = true;
+            } else if !(active_cat == Category::Subscriptions && state.subs_live_focus) {
                 let c = &mut state.category_cursors[state.active_category];
                 *c = c.saturating_sub(cols);
             }
@@ -16561,7 +18178,63 @@ async fn handle_overlay_key(
             _ => {}
         },
         ActiveOverlay::Download => {
-            if state.download_modal.step == crate::state::DownloadModalStep::Configure
+            if matches!(code, KeyCode::Tab | KeyCode::BackTab) {
+                state.download_modal_tab = (state.download_modal_tab + 1) % 2;
+                return;
+            }
+            if state.download_modal_tab == 1 {
+                let entries = state.offline_library_entries();
+                match code {
+                    KeyCode::Esc | KeyCode::Char('D') => {
+                        state.overlay = ActiveOverlay::None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        state.download_library_cursor =
+                            state.download_library_cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !entries.is_empty() {
+                            state.download_library_cursor =
+                                (state.download_library_cursor + 1).min(entries.len() - 1);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some((vid_id, path)) = entries.get(state.download_library_cursor) {
+                            let fname = std::path::Path::new(path)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(vid_id.as_str())
+                                .to_string();
+                            let v = VideoItem {
+                                id: vid_id.clone(),
+                                title: fname,
+                                ..Default::default()
+                            };
+                            state.overlay = ActiveOverlay::None;
+                            start_nonblocking_playback(&v, None, state, pool, tx, client).await;
+                        }
+                    }
+                    KeyCode::Char('x') | KeyCode::Delete => {
+                        if let Some((vid_id, path)) = entries.get(state.download_library_cursor) {
+                            let _ = std::fs::remove_file(path);
+                            state.offline_paths.remove(vid_id);
+                            let _ = sqlx::query("DELETE FROM offline_downloads WHERE video_id = ?")
+                                .bind(vid_id)
+                                .execute(pool)
+                                .await;
+                            let rem = state.offline_library_entries().len();
+                            if rem == 0 {
+                                state.download_library_cursor = 0;
+                            } else {
+                                state.download_library_cursor =
+                                    state.download_library_cursor.min(rem - 1);
+                            }
+                            state.show_toast("Deleted offline download");
+                        }
+                    }
+                    _ => {}
+                }
+            } else if state.download_modal.step == crate::state::DownloadModalStep::Configure
                 && !state.download_modal.video_id.is_empty()
             {
                 let is_music = state.download_modal.kind == crate::state::DownloadMediaKind::Music;
@@ -16666,8 +18339,183 @@ async fn handle_overlay_key(
                     }
                     _ => {}
                 }
+            } else if code == KeyCode::Char('c') && !state.download_queue.is_empty() {
+                let n = state.download_queue.len();
+                state.download_queue.clear();
+                state.show_toast(format!("Cleared {n} pending downloads from queue"));
             } else if matches!(code, KeyCode::Esc | KeyCode::Char('D')) {
                 state.overlay = ActiveOverlay::None;
+            }
+        }
+        ActiveOverlay::PlaylistPicker => {
+            if state.playlist_picker.creating_new {
+                match code {
+                    KeyCode::Esc => {
+                        state.playlist_picker.creating_new = false;
+                        state.playlist_picker.new_name_input.clear();
+                    }
+                    KeyCode::Tab => {
+                        state.playlist_picker.new_privacy_idx =
+                            (state.playlist_picker.new_privacy_idx + 1) % 3;
+                    }
+                    KeyCode::Backspace => {
+                        state.playlist_picker.new_name_input.pop();
+                    }
+                    KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                        if state.playlist_picker.new_name_input.chars().count() < 80 {
+                            state.playlist_picker.new_name_input.push(ch);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let title = state.playlist_picker.new_name_input.trim().to_string();
+                        let privacy = state.playlist_picker.privacy_api_str().to_string();
+                        let vid_opt = state
+                            .playlist_picker
+                            .video
+                            .as_ref()
+                            .map(|v| v.clean_id().to_string());
+                        if title.is_empty() {
+                            state.playlist_picker.status_msg =
+                                Some("Enter a playlist name first.".into());
+                        } else if let Some(sess) = state.auth_vault.active_account().cloned() {
+                            state.playlist_picker.creating_new = false;
+                            state.playlist_picker.new_name_input.clear();
+                            state.playlist_picker.status_msg =
+                                Some(format!("Creating playlist \"{title}\"..."));
+                            let c = client.clone();
+                            let tx_p = tx.clone();
+                            let init_vids = vid_opt.clone().into_iter().collect::<Vec<_>>();
+                            tokio::spawn(async move {
+                                let (ok, msg) = match crate::api::innertube::create_youtube_playlist(
+                                    &c, &sess, &title, &privacy, &init_vids,
+                                )
+                                .await
+                                {
+                                    Ok(_) => (true, format!("Created playlist \"{title}\"")),
+                                    Err(e) => (false, format!("Create failed: {e}")),
+                                };
+                                let _ = tx_p
+                                    .send(AppMessage::PlaylistActionDone {
+                                        ok,
+                                        message: msg,
+                                        reload_for_video: vid_opt,
+                                    })
+                                    .await;
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match code {
+                    KeyCode::Esc | KeyCode::Char('P') => {
+                        state.overlay = ActiveOverlay::None;
+                        state.kitty_flush_needed = true;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        state.playlist_picker.cursor =
+                            state.playlist_picker.cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let len = state.playlist_picker.playlists.len();
+                        if len > 0 {
+                            state.playlist_picker.cursor =
+                                (state.playlist_picker.cursor + 1).min(len - 1);
+                        }
+                    }
+                    KeyCode::Char('n') => {
+                        state.playlist_picker.creating_new = true;
+                        state.playlist_picker.new_name_input.clear();
+                    }
+                    KeyCode::Char(' ') | KeyCode::Enter => {
+                        let idx = state.playlist_picker.cursor;
+                        if let (Some(pl), Some(vid), Some(sess)) = (
+                            state.playlist_picker.playlists.get_mut(idx),
+                            state
+                                .playlist_picker
+                                .video
+                                .as_ref()
+                                .map(|v| v.clean_id().to_string()),
+                            state.auth_vault.active_account().cloned(),
+                        ) {
+                            let add = !pl.contains_video;
+                            pl.contains_video = add;
+                            let pid = pl.id.clone();
+                            let ptitle = pl.title.clone();
+                            let c = client.clone();
+                            let tx_p = tx.clone();
+                            state.playlist_picker.status_msg = Some(if add {
+                                format!("Adding to \"{ptitle}\"...")
+                            } else {
+                                format!("Removing from \"{ptitle}\"...")
+                            });
+                            tokio::spawn(async move {
+                                let (ok, msg) = match crate::api::innertube::edit_youtube_playlist(
+                                    &c, &sess, &pid, &vid, add,
+                                )
+                                .await
+                                {
+                                    Ok(()) => (
+                                        true,
+                                        if add {
+                                            format!("Added to \"{ptitle}\"")
+                                        } else {
+                                            format!("Removed from \"{ptitle}\"")
+                                        },
+                                    ),
+                                    Err(e) => (false, format!("Playlist update failed: {e}")),
+                                };
+                                let _ = tx_p
+                                    .send(AppMessage::PlaylistActionDone {
+                                        ok,
+                                        message: msg,
+                                        reload_for_video: if ok { None } else { Some(vid) },
+                                    })
+                                    .await;
+                            });
+                        }
+                    }
+                    KeyCode::Delete | KeyCode::Backspace => {
+                        let idx = state.playlist_picker.cursor;
+                        if let (Some(pl), Some(sess)) = (
+                            state.playlist_picker.playlists.get(idx).cloned(),
+                            state.auth_vault.active_account().cloned(),
+                        ) {
+                            if pl.id == "WL" || pl.id == "LL" {
+                                state.playlist_picker.status_msg =
+                                    Some("Watch Later cannot be deleted.".into());
+                            } else {
+                                let vid_opt = state
+                                    .playlist_picker
+                                    .video
+                                    .as_ref()
+                                    .map(|v| v.clean_id().to_string());
+                                let c = client.clone();
+                                let tx_p = tx.clone();
+                                state.playlist_picker.status_msg =
+                                    Some(format!("Deleting \"{}\"...", pl.title));
+                                tokio::spawn(async move {
+                                    let (ok, msg) = match crate::api::innertube::delete_youtube_playlist(
+                                        &c, &sess, &pl.id,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => (true, format!("Deleted playlist \"{}\"", pl.title)),
+                                        Err(e) => (false, format!("Delete failed: {e}")),
+                                    };
+                                    let _ = tx_p
+                                        .send(AppMessage::PlaylistActionDone {
+                                            ok,
+                                            message: msg,
+                                            reload_for_video: vid_opt,
+                                        })
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         ActiveOverlay::Update => {
@@ -16686,6 +18534,9 @@ async fn handle_overlay_key(
                     KeyCode::Char('4') if count >= 4 => Some(3),
                     KeyCode::Char('5') if count >= 5 => Some(4),
                     KeyCode::Char('6') if count >= 6 => Some(5),
+                    KeyCode::Char('7') if count >= 7 => Some(6),
+                    KeyCode::Char('8') if count >= 8 => Some(7),
+                    KeyCode::Char('9') if count >= 9 => Some(8),
                     KeyCode::Left => Some((state.update_modal_preview_idx + count - 1) % count),
                     KeyCode::Right => Some((state.update_modal_preview_idx + 1) % count),
                     _ => None,
@@ -17576,6 +19427,67 @@ fn spawn_brand_profile_sync(
     });
 }
 
+fn select_home_topic_chip(
+    chip_idx: usize,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let Some(chip) = state.home_topic_chips.get(chip_idx).cloned() else {
+        return;
+    };
+    state.active_home_chip = chip_idx;
+    state.home_chip_generation = state.home_chip_generation.wrapping_add(1);
+    let generation = state.home_chip_generation;
+    state.loading_feeds.insert(RECOMMENDED.to_string());
+    state.show_toast(format!("Home Topic: {}", chip.label));
+
+    let sess = state.auth_vault.active_account().cloned();
+    let client_clone = client.clone();
+    let tx_clone = tx.clone();
+    let p_clone = pool.clone();
+    let id_gen = state.identity_gen.clone();
+    let expected_gen = id_gen.load(std::sync::atomic::Ordering::Acquire);
+    let cont_tok = chip.continuation.clone();
+
+    tokio::spawn(async move {
+        let watched_set = get_watched_ids(&p_clone).await.unwrap_or_default();
+        if let Ok(page) =
+            fetch_innertube_home_chip(&client_clone, sess.as_ref(), cont_tok.as_deref()).await
+        {
+            if id_gen.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
+            }
+            let overlay_watched: HashSet<&str> = page
+                .watched_progress
+                .iter()
+                .filter(|(_, pct)| *pct >= 70)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            let items: Vec<VideoItem> = page
+                .videos
+                .into_iter()
+                .filter(|v| {
+                    !v.is_shorts()
+                        && !watched_set.contains(&v.id)
+                        && !watched_set.contains(v.clean_id())
+                        && !overlay_watched.contains(v.id.as_str())
+                        && !overlay_watched.contains(v.clean_id())
+                })
+                .collect();
+            let _ = tx_clone
+                .send(AppMessage::HomeTopicFeedLoaded {
+                    generation,
+                    chip_idx,
+                    items,
+                    continuation: page.continuation,
+                })
+                .await;
+        }
+    });
+}
+
 async fn reload_feeds_and_music_for_identity_change(
     state: &mut AppState,
     pool: &SqlitePool,
@@ -17587,7 +19499,17 @@ async fn reload_feeds_and_music_for_identity_change(
         .identity_gen
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
-    // Clear cached YouTube Music pages so the previous account/channel never bleeds through.
+    // Clear cached YouTube Music pages & user playlists so previous account never bleeds through.
+    state.user_playlists = vec![crate::api::innertube::UserPlaylistSummary {
+        id: "WL".to_string(),
+        title: "Watch Later".to_string(),
+        privacy: "PRIVATE".to_string(),
+        contains_video: false,
+    }];
+    state.active_playlist_idx = 0;
+    state.subs_live_focus = false;
+    state.subs_live_cursor = 0;
+    state.playlist_picker = crate::state::PlaylistPickerState::default();
     state.music.home_page = None;
     state.music.library_page = None;
     state.music.liked_page = None;
@@ -17595,10 +19517,15 @@ async fn reload_feeds_and_music_for_identity_change(
     state.music.browse_stack.clear();
     state.music.liked_ids.clear();
 
-    // Clear stale pagination tokens, exhausted-feed locks, loading flags, and Shorts buffers across identity switches.
+    // Clear stale pagination tokens, exhausted-feed locks, loading flags, Home chips, Live Chat, and Shorts buffers across identity switches.
+    invalidate_innertube_context_cache().await;
+    state.live_chat.stop();
     state.loading_feeds.clear();
     state.feed_continuations.clear();
     state.exhausted_feeds.clear();
+    state.home_topic_chips.clear();
+    state.active_home_chip = 0;
+    state.home_chip_generation = state.home_chip_generation.wrapping_add(1);
     state.is_fetching_more = false;
     state.pagination_progress = None;
     state.shorts_suggested.clear();

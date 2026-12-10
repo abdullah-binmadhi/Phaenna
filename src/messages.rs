@@ -1,7 +1,10 @@
 //! Central asynchronous message bus for background workers and TUI event loop.
 
 use crate::api::dislike::DislikeInfo;
-use crate::api::innertube::{SearchChannelCard, VideoComment, VideoVote};
+use crate::api::innertube::{
+    HomeTopicChip, LiveChatBootstrap, LiveChatMessage, LiveChatPollResult, SearchChannelCard,
+    VideoComment, VideoVote,
+};
 use crate::api::sponsorblock::SponsorSegment;
 use crate::api::subtitles::SubtitleTrack;
 use crate::api::ytdlp::ResolvedStreamLadder;
@@ -26,6 +29,15 @@ pub enum AppMessage {
     },
     MoreFeedLoaded {
         feed_key: String,
+        items: Vec<VideoItem>,
+        continuation: Option<String>,
+    },
+    HomeTopicChipsLoaded {
+        chips: Vec<HomeTopicChip>,
+    },
+    HomeTopicFeedLoaded {
+        generation: u64,
+        chip_idx: usize,
         items: Vec<VideoItem>,
         continuation: Option<String>,
     },
@@ -234,6 +246,43 @@ pub enum AppMessage {
         video_id: String,
         root_id: String,
         continuation: Option<String>,
+    },
+    OverlayLiveChatToggleMode {
+        session_id: u64,
+        video_id: String,
+    },
+    LiveChatBootstrapped {
+        generation: u64,
+        video_id: String,
+        bootstrap: Option<LiveChatBootstrap>,
+    },
+    PlaylistsForVideoLoaded {
+        video_id: String,
+        playlists: Vec<crate::api::innertube::UserPlaylistSummary>,
+        error: Option<String>,
+    },
+    PlaylistActionDone {
+        ok: bool,
+        message: String,
+        reload_for_video: Option<String>,
+    },
+    UserPlaylistsLoaded(Vec<crate::api::innertube::UserPlaylistSummary>),
+    PlaylistVideosLoaded {
+        playlist_id: String,
+        videos: Vec<VideoItem>,
+        error: Option<String>,
+    },
+    LiveChatBatch {
+        generation: u64,
+        video_id: String,
+        batch: LiveChatPollResult,
+    },
+    LiveChatSendResult {
+        generation: u64,
+        video_id: String,
+        ok: bool,
+        status: String,
+        echoed: Option<LiveChatMessage>,
     },
     SponsorSkipped {
         video_id: String,

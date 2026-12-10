@@ -99,7 +99,7 @@ pub fn decode_comment_media_bytes(key: &str, bytes: &[u8]) -> Option<DecodedComm
                     }
                     frames.push(DynamicImage::ImageRgba8(frame.into_buffer()));
                     idx += 1;
-                    if idx >= 24 {
+                    if idx >= 36 {
                         break;
                     }
                 }
@@ -118,8 +118,30 @@ pub fn decode_comment_media_bytes(key: &str, bytes: &[u8]) -> Option<DecodedComm
                         }
                         frames.push(DynamicImage::ImageRgba8(frame.into_buffer()));
                         idx += 1;
-                        if idx >= 24 {
+                        if idx >= 36 {
                             break;
+                        }
+                    }
+                }
+            }
+        }
+        ImageFormat::Png => {
+            if let Ok(dec) = image::codecs::png::PngDecoder::new(Cursor::new(bytes)) {
+                if dec.is_apng().unwrap_or(false) {
+                    if let Ok(apng) = dec.apng() {
+                        let mut iter = apng.into_frames();
+                        let mut idx = 0usize;
+                        while let Some(Ok(frame)) = iter.next() {
+                            if idx == 0 {
+                                let (num, den) = frame.delay().numer_denom_ms();
+                                let ms = if den > 0 { (num / den) as u64 } else { 95 };
+                                delay_ms = ms.clamp(45, 320);
+                            }
+                            frames.push(DynamicImage::ImageRgba8(frame.into_buffer()));
+                            idx += 1;
+                            if idx >= 36 {
+                                break;
+                            }
                         }
                     }
                 }

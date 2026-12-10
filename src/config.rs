@@ -707,6 +707,14 @@ impl SponsorCategoryPolicy {
             Self::Ignore => "[IGNR]",
         }
     }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoSkip => "Auto-Skip",
+            Self::NotifyOnly => "Notify Only",
+            Self::Ignore => "Ignore",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,7 +931,7 @@ pub struct CacheConfig {
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            recommended_ttl: 60 * 30,      // 30 minutes
+            recommended_ttl: 60 * 5,       // 5 minutes (fresh Home Feed parity)
             subscriptions_ttl: 60 * 15,    // 15 minutes
             history_ttl: 60 * 60,          // 1 hour
             watch_later_ttl: 60 * 60 * 6,  // 6 hours
@@ -2782,6 +2790,8 @@ pub struct Config {
     #[serde(default)]
     pub grid_card_size: GridCardSize,
     #[serde(default)]
+    pub show_members_only_videos: bool,
+    #[serde(default)]
     pub thumbnail_style: ThumbnailStyle,
     #[serde(default)]
     pub video_display_mode: VideoDisplayMode,
@@ -2849,6 +2859,7 @@ impl Default for Config {
             ambilight_enabled: true,
             theme_index: default_theme_index(),
             grid_card_size: GridCardSize::default(),
+            show_members_only_videos: false,
             thumbnail_style: ThumbnailStyle::default(),
             video_display_mode: VideoDisplayMode::default(),
             google_oauth: GoogleOAuthConfig::default(),

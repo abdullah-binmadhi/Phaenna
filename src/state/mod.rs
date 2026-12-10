@@ -1,7 +1,10 @@
 //! Central Application State — single source of truth for screens, overlays, cache & playback.
 
 use crate::api::dislike::DislikeInfo;
-use crate::api::innertube::{SearchChannelCard, VideoComment, VideoVote};
+use crate::api::innertube::{
+    LiveChatBootstrap, LiveChatMessage, LiveChatMode, LiveChatPinnedBanner, LiveChatPollResult,
+    SearchChannelCard, VideoComment, VideoVote,
+};
 pub use crate::api::player::KaraokeVocalMode;
 use crate::api::sponsorblock::SponsorSegment;
 use crate::api::subtitles::SubtitleTrack;
@@ -350,6 +353,36 @@ pub enum DetailViewMode {
     Chapters,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PlaylistPickerState {
+    pub video: Option<VideoItem>,
+    pub playlists: Vec<crate::api::innertube::UserPlaylistSummary>,
+    pub loading: bool,
+    pub cursor: usize,
+    pub creating_new: bool,
+    pub new_name_input: String,
+    pub new_privacy_idx: usize,
+    pub status_msg: Option<String>,
+}
+
+impl PlaylistPickerState {
+    pub fn privacy_api_str(&self) -> &'static str {
+        match self.new_privacy_idx % 3 {
+            0 => "PRIVATE",
+            1 => "UNLISTED",
+            _ => "PUBLIC",
+        }
+    }
+
+    pub fn privacy_label(&self) -> &'static str {
+        match self.new_privacy_idx % 3 {
+            0 => "Private",
+            1 => "Unlisted",
+            _ => "Public",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
     None,
@@ -367,6 +400,7 @@ pub enum ActiveOverlay {
     Remote,
     Cast,
     Download,
+    PlaylistPicker,
     Update,
     ConfirmQuit,
     ModePicker,
@@ -1997,6 +2031,7 @@ pub struct AppState {
     pub detail_translate_input: String,
     pub detail_comment_translations: HashMap<String, CommentTranslation>,
     pub detail_comment_translating: HashSet<String>,
+    pub live_chat: LiveChatState,
     pub detail_comments_loading: bool,
     pub detail_metadata_loading: bool,
     pub detail_create_comment_params: Option<String>,
@@ -2119,6 +2154,21 @@ pub struct AppState {
     pub playlist_prompt: Option<PlaylistPromptState>,
     pub home_card_hitboxes: Vec<(Rect, usize)>,
     pub home_hovered_index: Option<usize>,
+    pub home_topic_chips: Vec<crate::api::innertube::HomeTopicChip>,
+    pub active_home_chip: usize,
+    pub home_chip_generation: u64,
+    pub home_chip_hitboxes: Vec<(Rect, usize)>,
+    pub subs_live_strip_hitboxes: Vec<(Rect, String)>,
+    pub subs_live_focus: bool,
+    pub subs_live_cursor: usize,
+    pub playlist_picker: PlaylistPickerState,
+    pub user_playlists: Vec<crate::api::innertube::UserPlaylistSummary>,
+    pub active_playlist_idx: usize,
+    pub playlist_chip_hitboxes: Vec<(Rect, usize)>,
+    pub playlist_delete_hitbox: Option<Rect>,
+    pub download_queue: VecDeque<crate::services::downloader::DownloadTask>,
+    pub download_modal_tab: usize,
+    pub download_library_cursor: usize,
     pub channel_subscribe_hitbox: Option<Rect>,
     pub channel_list_rect: Rect,
     pub channel_list_scroll: usize,
@@ -2268,6 +2318,7 @@ impl AppState {
             detail_translate_input: String::new(),
             detail_comment_translations: HashMap::new(),
             detail_comment_translating: HashSet::new(),
+            live_chat: LiveChatState::new(),
             detail_comments_loading: false,
             detail_metadata_loading: false,
             detail_create_comment_params: None,
@@ -2387,6 +2438,26 @@ impl AppState {
             playlist_prompt: None,
             home_card_hitboxes: Vec::new(),
             home_hovered_index: None,
+            home_topic_chips: Vec::new(),
+            active_home_chip: 0,
+            home_chip_generation: 0,
+            home_chip_hitboxes: Vec::new(),
+            subs_live_strip_hitboxes: Vec::new(),
+            subs_live_focus: false,
+            subs_live_cursor: 0,
+            playlist_picker: PlaylistPickerState::default(),
+            user_playlists: vec![crate::api::innertube::UserPlaylistSummary {
+                id: "WL".to_string(),
+                title: "Watch Later".to_string(),
+                privacy: "PRIVATE".to_string(),
+                contains_video: false,
+            }],
+            active_playlist_idx: 0,
+            playlist_chip_hitboxes: Vec::new(),
+            playlist_delete_hitbox: None,
+            download_queue: VecDeque::new(),
+            download_modal_tab: 0,
+            download_library_cursor: 0,
             channel_subscribe_hitbox: None,
             channel_list_rect: Rect::default(),
             channel_list_scroll: 0,
@@ -2920,6 +2991,36 @@ impl AppState {
         }
     }
 
+    /// Sorted list of `(video_id, file_path)` for downloaded files present on disk.
+    pub fn offline_library_entries(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .offline_paths
+            .iter()
+            .filter(|(_, p)| std::path::Path::new(p).exists())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+
+    /// Currently live streams from the user's Subscriptions feed, sorted by live viewer count descending.
+    pub fn live_subscriptions(&self) -> Vec<VideoItem> {
+        let Some((_, list)) = self
+            .categories
+            .iter()
+            .find(|(c, _)| *c == Category::Subscriptions)
+        else {
+            return Vec::new();
+        };
+        let mut live: Vec<VideoItem> = list
+            .iter()
+            .filter(|v| v.is_live_stream())
+            .cloned()
+            .collect();
+        live.sort_by_key(|v| std::cmp::Reverse(v.view_count.unwrap_or(0)));
+        live
+    }
+
     pub fn current_filtered_videos(&self) -> Vec<VideoItem> {
         let (cat, raw_list) = if self.active_category < self.categories.len() {
             (self.categories[self.active_category].0, &self.categories[self.active_category].1)
@@ -2931,10 +3032,21 @@ impl AppState {
             return raw_list.clone();
         }
 
+        let hide_subs_live = cat == Category::Subscriptions
+            && raw_list.iter().any(|v| v.is_live_stream())
+            && raw_list.iter().any(|v| !v.is_live_stream());
+
         let mut filtered: Vec<VideoItem> = raw_list
             .iter()
             .filter(|v| {
-                if cat == Category::Recommended && (self.is_video_watched(&v.id) || v.is_shorts()) {
+                if hide_subs_live && v.is_live_stream() {
+                    return false;
+                }
+                if cat == Category::Recommended
+                    && (self.is_video_watched(&v.id)
+                        || v.is_shorts()
+                        || (!self.config.show_members_only_videos && v.is_members_only))
+                {
                     return false;
                 }
                 if cat == Category::Shorts {
@@ -3899,6 +4011,211 @@ impl SearchSortOrder {
     }
 }
 
+pub const MAX_LIVE_CHAT_MESSAGES: usize = 400;
+
+/// Real-time YouTube Live Chat ring buffer, poller handle, and UI scroll state shared by TUI Detail & mpv Overlay.
+#[derive(Debug, Default)]
+pub struct LiveChatState {
+    pub video_id: Option<String>,
+    pub active: bool,
+    pub loading: bool,
+    pub ended: bool,
+    pub fallback_to_comments: bool,
+    pub reconnecting: bool,
+    pub mode: LiveChatMode,
+    pub top_chat_token: Option<String>,
+    pub live_chat_token: Option<String>,
+    pub send_params: Option<String>,
+    pub disabled_reason: Option<String>,
+    pub pinned_banner: Option<LiveChatPinnedBanner>,
+    pub messages: std::collections::VecDeque<LiveChatMessage>,
+    pub seen_ids: HashSet<String>,
+    pub follow_live: bool,
+    pub scroll_from_bottom: usize,
+    pub generation: u64,
+    pub poller_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl LiveChatState {
+    pub fn new() -> Self {
+        Self {
+            follow_live: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn is_for_video(&self, vid: &str) -> bool {
+        let clean = vid.trim_start_matches("RD");
+        self.video_id
+            .as_deref()
+            .is_some_and(|cur| cur.trim_start_matches("RD") == clean)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(handle) = self.poller_abort.take() {
+            handle.abort();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.active = false;
+        self.loading = false;
+        self.ended = false;
+        self.fallback_to_comments = false;
+        self.reconnecting = false;
+        self.video_id = None;
+        self.top_chat_token = None;
+        self.live_chat_token = None;
+        self.send_params = None;
+        self.disabled_reason = None;
+        self.pinned_banner = None;
+        self.messages.clear();
+        self.seen_ids.clear();
+        self.follow_live = true;
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn begin_session(&mut self, video_id: &str, mode: LiveChatMode) -> u64 {
+        if let Some(handle) = self.poller_abort.take() {
+            handle.abort();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.video_id = Some(video_id.trim_start_matches("RD").to_string());
+        self.active = true;
+        self.loading = true;
+        self.ended = false;
+        self.fallback_to_comments = false;
+        self.reconnecting = false;
+        self.mode = mode;
+        self.top_chat_token = None;
+        self.live_chat_token = None;
+        self.send_params = None;
+        self.disabled_reason = None;
+        self.pinned_banner = None;
+        self.messages.clear();
+        self.seen_ids.clear();
+        self.follow_live = true;
+        self.scroll_from_bottom = 0;
+        self.generation
+    }
+
+    pub fn apply_bootstrap(&mut self, boot: &LiveChatBootstrap) {
+        if boot.top_chat_continuation.is_some() {
+            self.top_chat_token = boot.top_chat_continuation.clone();
+        }
+        if boot.live_chat_continuation.is_some() {
+            self.live_chat_token = boot.live_chat_continuation.clone();
+        }
+        if boot.send_params.is_some() {
+            self.send_params = boot.send_params.clone();
+        }
+        if boot.disabled_reason.is_some() {
+            self.disabled_reason = boot.disabled_reason.clone();
+        }
+    }
+
+    pub fn push_optimistic_self_message(&mut self, msg: LiveChatMessage) {
+        if !self.seen_ids.insert(msg.id.clone()) {
+            return;
+        }
+        self.messages.push_back(msg);
+        self.enforce_cap();
+        self.follow_live = true;
+        self.scroll_from_bottom = 0;
+    }
+
+    /// Apply an incremental poll batch, returning newly accepted messages for incremental IPC push.
+    pub fn apply_poll_batch(&mut self, batch: LiveChatPollResult) -> Vec<LiveChatMessage> {
+        self.loading = false;
+        self.reconnecting = false;
+        if batch.top_chat_continuation.is_some() {
+            self.top_chat_token = batch.top_chat_continuation;
+        }
+        if batch.live_chat_continuation.is_some() {
+            self.live_chat_token = batch.live_chat_continuation;
+        }
+        if batch.send_params.is_some() {
+            self.send_params = batch.send_params;
+            self.disabled_reason = None;
+        } else if batch.disabled_reason.is_some() {
+            self.disabled_reason = batch.disabled_reason;
+        }
+        if let Some(pin_update) = batch.pinned_banner {
+            self.pinned_banner = pin_update;
+        }
+        if batch.chat_ended {
+            self.ended = true;
+        }
+
+        if !batch.deleted_ids.is_empty() || !batch.deleted_author_ids.is_empty() {
+            let del_id_set: HashSet<&str> =
+                batch.deleted_ids.iter().map(String::as_str).collect();
+            let del_auth_set: HashSet<&str> =
+                batch.deleted_author_ids.iter().map(String::as_str).collect();
+            self.messages.retain(|m| {
+                !del_id_set.contains(m.id.as_str())
+                    && (m.author_channel_id.is_empty()
+                        || !del_auth_set.contains(m.author_channel_id.as_str()))
+            });
+            for id in &batch.deleted_ids {
+                self.seen_ids.remove(id);
+            }
+        }
+
+        let mut newly_added = Vec::new();
+        for mut msg in batch.messages {
+            if let Some(opt_idx) = self.messages.iter().rposition(|existing| {
+                existing.is_self
+                    && existing.id.starts_with("optimistic-")
+                    && existing.text.trim() == msg.text.trim()
+            }) {
+                msg.is_self = true;
+                if let Some(old) = self.messages.remove(opt_idx) {
+                    self.seen_ids.remove(&old.id);
+                }
+            }
+            if self.seen_ids.insert(msg.id.clone()) {
+                newly_added.push(msg.clone());
+                self.messages.push_back(msg);
+            }
+        }
+        self.enforce_cap();
+        if !self.follow_live && !newly_added.is_empty() {
+            self.scroll_from_bottom = self
+                .scroll_from_bottom
+                .saturating_add(newly_added.len())
+                .min(self.messages.len().saturating_sub(1));
+        }
+        newly_added
+    }
+
+    fn enforce_cap(&mut self) {
+        while self.messages.len() > MAX_LIVE_CHAT_MESSAGES {
+            if let Some(evicted) = self.messages.pop_front() {
+                self.seen_ids.remove(&evicted.id);
+            }
+        }
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        let max_off = self.messages.len().saturating_sub(1);
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(lines).min(max_off);
+        if self.scroll_from_bottom > 0 {
+            self.follow_live = false;
+        }
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
+        if self.scroll_from_bottom == 0 {
+            self.follow_live = true;
+        }
+    }
+
+    pub fn jump_to_live(&mut self) {
+        self.follow_live = true;
+        self.scroll_from_bottom = 0;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommentSort {
     Top,
@@ -3961,6 +4278,10 @@ pub enum DetailHit {
     SelectUpNext(VideoItem),
     SelectChapter(usize),
     SortComments(CommentSort),
+    LiveChatMode(LiveChatMode),
+    LiveChatJumpLive,
+    LiveChatRetry,
+    JumpHighlight(f64),
     EditTranslateLang,
     TranslateNode(usize),
     FocusPane(usize),
@@ -4729,6 +5050,7 @@ pub fn active_modal_rect(frame_area: Rect, overlay: ActiveOverlay) -> Option<Rec
         ActiveOverlay::Remote => (64, 78),
         ActiveOverlay::Cast => (68, 60),
         ActiveOverlay::Download => return Some(download_modal_rect(frame_area)),
+        ActiveOverlay::PlaylistPicker => return Some(centered_rect(64, 62, frame_area)),
         ActiveOverlay::Update => (78, 74),
         ActiveOverlay::ConfirmQuit => return Some(confirm_quit_modal_rect(frame_area)),
         ActiveOverlay::ModePicker => return Some(mode_picker_modal_rect(frame_area)),
@@ -4982,10 +5304,11 @@ mod tests {
             duration: Some(1200),
             ..Default::default()
         };
-        let short_by_dur = VideoItem {
-            id: "short_dur_1".into(),
-            title: "45s Clip".into(),
+        let short_by_flag = VideoItem {
+            id: "short_flg_1".into(),
+            title: "45s Reel Short".into(),
             duration: Some(45),
+            is_short_flag: true,
             ..Default::default()
         };
         let short_by_url = VideoItem {
@@ -5008,7 +5331,7 @@ mod tests {
         {
             *rec = vec![
                 long_vid.clone(),
-                short_by_dur.clone(),
+                short_by_flag.clone(),
                 short_by_url.clone(),
                 short_by_label.clone(),
             ];
@@ -5026,7 +5349,7 @@ mod tests {
         st.prune_watched_from_recommended();
         assert_eq!(st.categories[st.active_category].1.len(), 1);
 
-        st.shorts_suggested = vec![short_by_dur, short_by_url, short_by_label];
+        st.shorts_suggested = vec![short_by_flag, short_by_url, short_by_label];
         st.sync_active_shorts_list();
         st.active_category = st
             .categories
@@ -5215,5 +5538,105 @@ mod tests {
         assert!(!st.search_pending_suggest);
         assert!(!st.search_pending_remote);
         assert!(st.search_suggestions.is_empty());
+    }
+
+    #[test]
+    fn test_members_only_toggle_filters_home_feed_and_keeps_short_standard_videos() {
+        let mut st = AppState::new(Config::default());
+        assert!(!st.config.show_members_only_videos);
+        let rec_idx = st
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::Recommended)
+            .unwrap();
+        st.active_category = rec_idx;
+        st.categories[rec_idx].1 = vec![
+            VideoItem {
+                id: "mem_vid_001".into(),
+                title: "Members Only Perk".into(),
+                duration: Some(900),
+                is_members_only: true,
+                ..Default::default()
+            },
+            VideoItem {
+                id: "norm_short_".into(),
+                title: "45s Trailer".into(),
+                duration: Some(45),
+                ..Default::default()
+            },
+            VideoItem {
+                id: "real_short_".into(),
+                title: "Vertical Short".into(),
+                duration: Some(30),
+                duration_string: Some("SHORT".into()),
+                is_short_flag: true,
+                ..Default::default()
+            },
+        ];
+
+        // Default OFF: members-only & real Shorts hidden, regular 45s video kept.
+        let hidden = st.current_filtered_videos();
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].id, "norm_short_");
+
+        // Toggle ON: members-only revealed immediately; Shorts remain excluded.
+        st.config.show_members_only_videos = true;
+        let shown = st.current_filtered_videos();
+        let ids: Vec<&str> = shown.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["mem_vid_001", "norm_short_"]);
+    }
+
+    #[test]
+    fn test_live_chat_ring_buffer_dedup_deletions_and_follow_live() {
+        let mut lc = LiveChatState::new();
+        lc.begin_session("LIVEVID0001", LiveChatMode::LiveChat);
+        assert!(lc.follow_live);
+
+        lc.push_optimistic_self_message(LiveChatMessage {
+            id: "optimistic-1".into(),
+            author: "Me".into(),
+            is_self: true,
+            text: "hello live!".into(),
+            ..Default::default()
+        });
+        assert_eq!(lc.messages.len(), 1);
+
+        // Echoed server message with identical text replaces optimistic entry cleanly
+        let added = lc.apply_poll_batch(LiveChatPollResult {
+            messages: vec![
+                LiveChatMessage {
+                    id: "srv-1".into(),
+                    author: "Me".into(),
+                    text: "hello live!".into(),
+                    ..Default::default()
+                },
+                LiveChatMessage {
+                    id: "srv-2".into(),
+                    author: "Troll".into(),
+                    author_channel_id: "UC_TROLL".into(),
+                    text: "bad msg".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(added.len(), 2);
+        assert_eq!(lc.messages.len(), 2);
+        assert_eq!(lc.messages[0].id, "srv-1");
+        assert!(lc.messages[0].is_self);
+
+        // Scrolling up pauses follow_live; jump_to_live resumes
+        lc.scroll_up(1);
+        assert!(!lc.follow_live);
+        lc.jump_to_live();
+        assert!(lc.follow_live);
+
+        // Moderation author deletion removes matching messages
+        lc.apply_poll_batch(LiveChatPollResult {
+            deleted_author_ids: vec!["UC_TROLL".into()],
+            ..Default::default()
+        });
+        assert_eq!(lc.messages.len(), 1);
+        assert_eq!(lc.messages[0].id, "srv-1");
     }
 }

@@ -236,6 +236,7 @@ pub enum PlayerCommand {
     ReloadSubtitles,
     UpdateSkipSegments(Vec<SponsorSegment>),
     UndoLastSkip,
+    SetHighlightTimestamp(Option<f64>),
     SetSponsorOsdToast(bool),
     SetShaderMode(VideoShaderMode, VideoMasteringProfile, PerformanceMode),
     SetPerformanceMode(PerformanceMode, VideoShaderMode, VideoMasteringProfile),
@@ -299,6 +300,12 @@ pub enum PlayerCommand {
         ytdl_format: Option<String>,
     },
     PushOverlayComments {
+        payload_json: String,
+    },
+    PushOverlayLiveChatState {
+        payload_json: String,
+    },
+    PushOverlayLiveChatBatch {
         payload_json: String,
     },
     PushOverlayCommentResult {
@@ -823,6 +830,12 @@ impl PlayerCommand {
             Self::PushOverlayComments { payload_json } => {
                 vec![json!({"command": ["script-message", "phaenna-overlay-comments-data", payload_json]}).to_string()]
             }
+            Self::PushOverlayLiveChatState { payload_json } => {
+                vec![json!({"command": ["script-message", "phaenna-overlay-live-chat-state", payload_json]}).to_string()]
+            }
+            Self::PushOverlayLiveChatBatch { payload_json } => {
+                vec![json!({"command": ["script-message", "phaenna-overlay-live-chat-batch", payload_json]}).to_string()]
+            }
             Self::PushOverlayCommentResult {
                 ok,
                 status,
@@ -864,6 +877,10 @@ impl PlayerCommand {
             }
             Self::PushOverlayCommentMedia { media_json } => {
                 vec![json!({"command": ["script-message", "phaenna-overlay-comment-media", media_json]}).to_string()]
+            }
+            Self::SetHighlightTimestamp(ts) => {
+                let val = ts.map(|t| format!("{t:.2}")).unwrap_or_default();
+                vec![json!({ "command": ["script-message", "phaenna-set-highlight", val] }).to_string()]
             }
             Self::UpdateSkipSegments(_) | Self::UndoLastSkip | Self::SetSponsorOsdToast(_) => {
                 Vec::new()
@@ -1324,7 +1341,7 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
         let mut skip_segments = config.skip_segments.clone();
         let mut pending_reset_start = false;
         let mut pending_unpause = false;
-        let mut sb_rx: Option<oneshot::Receiver<Vec<SponsorSegment>>> = None;
+        let mut sb_rx: Option<oneshot::Receiver<(Vec<SponsorSegment>, Option<f64>)>> = None;
 
         // Persistent YouTube playback + watchtime tracking session (one cpn/plid for entire watch)
         let mut yt_watch_rx: Option<oneshot::Receiver<Option<YouTubeWatchSession>>> = None;
@@ -1359,9 +1376,10 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                 .unwrap_or_default(),
                         };
                         if !raw.is_empty() {
+                            let hl_ts = crate::api::sponsorblock::find_highlight_timestamp(&raw);
                             let filtered =
                                 filter_segments_for_mode_with_outro(&raw, sb_mode, skip_outro);
-                            let _ = sb_tx.send(filtered);
+                            let _ = sb_tx.send((filtered, hl_ts));
                         }
                     });
                     sb_rx = Some(rx);
@@ -1402,8 +1420,14 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                     }
                 }, if sb_rx.is_some() => {
                     sb_rx = None;
-                    if let Some(segs) = sb_res {
+                    if let Some((segs, hl_ts)) = sb_res {
                         skip_segments = segs;
+                        if hl_ts.is_some() {
+                            for raw in PlayerCommand::SetHighlightTimestamp(hl_ts).to_mpv_json_commands() {
+                                let line = format!("{raw}\n");
+                                let _ = writer.write_all(line.as_bytes()).await;
+                            }
+                        }
                     }
                 }
                 yt_res = async {
@@ -1546,6 +1570,16 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                         video_id: config.video_id.clone(),
                                         sort_newest,
                                         force_refresh,
+                                    })
+                                    .await;
+                                continue;
+                            }
+                            "phaenna-ipc-toggle-live-chat-mode" => {
+                                let _ = config
+                                    .tx
+                                    .send(AppMessage::OverlayLiveChatToggleMode {
+                                        session_id: config.session_id,
+                                        video_id: config.video_id.clone(),
                                     })
                                     .await;
                                 continue;

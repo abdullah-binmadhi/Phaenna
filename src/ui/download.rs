@@ -22,10 +22,10 @@ pub fn render_download_modal(frame: &mut Frame, state: &AppState) {
     let dm = &state.download_modal;
     let is_music = dm.kind == DownloadMediaKind::Music;
     let title = match (dm.step, is_music) {
-        (DownloadModalStep::Configure, false) => " ⬇ DOWNLOAD VIDEO ",
-        (DownloadModalStep::Configure, true) => " ⬇ DOWNLOAD MUSIC ",
-        (DownloadModalStep::Progress, false) => " ⬇ DOWNLOADING VIDEO ",
-        (DownloadModalStep::Progress, true) => " ⬇ DOWNLOADING MUSIC ",
+        (DownloadModalStep::Configure, false) => " [DL] DOWNLOAD VIDEO & OFFLINE VAULT ",
+        (DownloadModalStep::Configure, true) => " [DL] DOWNLOAD MUSIC & OFFLINE VAULT ",
+        (DownloadModalStep::Progress, false) => " [DL] DOWNLOAD QUEUE & OFFLINE LIBRARY ",
+        (DownloadModalStep::Progress, true) => " [DL] MUSIC DOWNLOAD QUEUE & LIBRARY ",
     };
 
     let outer = Block::default()
@@ -43,11 +43,135 @@ pub fn render_download_modal(frame: &mut Frame, state: &AppState) {
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
-    if dm.step == DownloadModalStep::Configure && !dm.video_id.is_empty() {
-        render_configure_step(frame, inner, state);
-    } else {
-        render_progress_step(frame, inner, state);
+    if inner.height < 6 || inner.width < 20 {
+        return;
     }
+    let tab_area = ratatui::layout::Rect::new(inner.x, inner.y, inner.width, 1);
+    let body_area = ratatui::layout::Rect::new(
+        inner.x,
+        inner.y + 1,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    let q_count = state.download_queue.len()
+        + usize::from(
+            state
+                .active_download
+                .as_ref()
+                .is_some_and(|j| j.done_path.is_none() && j.error.is_none()),
+        );
+    let lib_count = state.offline_library_entries().len();
+    let t0_active = state.download_modal_tab == 0;
+    let t0 = if t0_active {
+        format!("[1] Download & Queue ({q_count})")
+    } else {
+        format!(" 1  Download & Queue ({q_count}) ")
+    };
+    let t1 = if !t0_active {
+        format!("[2] Offline Library ({lib_count})")
+    } else {
+        format!(" 2  Offline Library ({lib_count}) ")
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                t0,
+                Style::default()
+                    .fg(if t0_active { theme.primary } else { theme.text_dim })
+                    .add_modifier(if t0_active { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                t1,
+                Style::default()
+                    .fg(if !t0_active { theme.primary } else { theme.text_dim })
+                    .add_modifier(if !t0_active { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled("   [Tab] Switch", Style::default().fg(theme.text_dim)),
+        ]))
+        .alignment(Alignment::Center),
+        tab_area,
+    );
+
+    if state.download_modal_tab == 1 {
+        render_offline_library_tab(frame, body_area, state);
+    } else if dm.step == DownloadModalStep::Configure && !dm.video_id.is_empty() {
+        render_configure_step(frame, body_area, state);
+    } else {
+        render_progress_step(frame, body_area, state);
+    }
+}
+
+fn render_offline_library_tab(
+    frame: &mut Frame,
+    inner: ratatui::layout::Rect,
+    state: &AppState,
+) {
+    let theme = state.base_theme();
+    let emerald = Color::Rgb(52, 211, 153);
+    let entries = state.offline_library_entries();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .split(inner);
+
+    if entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No offline files downloaded yet.\nPress [Tab] to configure and queue a download.")
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(theme.text_dim)),
+            rows[0],
+        );
+    } else {
+        let cur = state.download_library_cursor.min(entries.len().saturating_sub(1));
+        let vis_h = rows[0].height as usize;
+        let scroll = if cur >= vis_h { cur + 1 - vis_h } else { 0 };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (idx, (_, path)) in entries.iter().enumerate().skip(scroll).take(vis_h) {
+            let sel = idx == cur;
+            let fname = std::path::Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path.as_str());
+            let size_mb = std::fs::metadata(path)
+                .map(|m| format!("{:.1} MB", m.len() as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|_| "? MB".to_string());
+            let max_name = rows[0].width.saturating_sub(22) as usize;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if sel { "▸ " } else { "  " },
+                    Style::default()
+                        .fg(if sel { theme.primary } else { theme.text_dim })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("[OK] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    crate::ui::bidi::truncate_to_width(fname, max_name),
+                    Style::default()
+                        .fg(if sel { theme.primary } else { theme.text })
+                        .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(format!("  ({size_mb})"), Style::default().fg(theme.text_dim)),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines), rows[0]);
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("[Enter] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled("Play Offline · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[x] ", Style::default().fg(Color::Rgb(248, 113, 113)).add_modifier(Modifier::BOLD)),
+            Span::styled("Delete File · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Tab] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Queue · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Close", Style::default().fg(theme.text_dim)),
+        ]))
+        .alignment(Alignment::Center),
+        rows[1],
+    );
 }
 
 fn render_configure_step(frame: &mut Frame, inner: ratatui::layout::Rect, state: &AppState) {
@@ -297,7 +421,32 @@ fn render_progress_step(frame: &mut Frame, inner: ratatui::layout::Rect, state: 
                 Style::default().fg(theme.text_dim),
             )
         };
-        frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: true }), rows[2]);
+        let mut status_lines = vec![Line::from(status)];
+        if !state.download_queue.is_empty() {
+            status_lines.push(Line::from(""));
+            status_lines.push(Line::from(Span::styled(
+                format!("Pending Queue ({}) — [c] Clear Queue:", state.download_queue.len()),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for (qi, item) in state.download_queue.iter().take(4).enumerate() {
+                status_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  [WAIT #{}] ", qi + 1),
+                        Style::default().fg(Color::Rgb(251, 191, 36)),
+                    ),
+                    Span::styled(
+                        crate::ui::bidi::truncate_to_width(
+                            &item.title,
+                            rows[2].width.saturating_sub(14) as usize,
+                        ),
+                        Style::default().fg(theme.text),
+                    ),
+                ]));
+            }
+        }
+        frame.render_widget(Paragraph::new(status_lines).wrap(Wrap { trim: true }), rows[2]);
     } else {
         frame.render_widget(
             Paragraph::new("Select any video or song and press [D] to choose quality & format and download.")
@@ -313,6 +462,170 @@ fn render_progress_step(frame: &mut Frame, inner: ratatui::layout::Rect, state: 
             " [Esc] Minimize to background & continue browsing ",
             Style::default().fg(theme.primary),
         )))
+        .alignment(Alignment::Center),
+        rows[3],
+    );
+}
+
+/// Interactive YouTube Playlist Picker modal (`[P]` on any video) — zero emojis, crisp TUI layout.
+pub fn render_playlist_picker_modal(frame: &mut Frame, state: &AppState) {
+    let theme = state.base_theme();
+    let area = active_modal_rect(frame.area(), ActiveOverlay::PlaylistPicker)
+        .unwrap_or_else(|| crate::state::centered_rect(64, 62, frame.area()));
+    frame.render_widget(Clear, area);
+
+    let pp = &state.playlist_picker;
+    let emerald = Color::Rgb(52, 211, 153);
+    let amber = Color::Rgb(251, 191, 36);
+
+    let blk = Block::default()
+        .title(Span::styled(
+            " Save to YouTube Playlist ",
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border_focus));
+    let inner = blk.inner(area);
+    frame.render_widget(blk, area);
+    if inner.width < 20 || inner.height < 8 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(2), // Video header
+            Constraint::Min(5),    // Playlist checkboxes
+            Constraint::Length(3), // Inline new playlist creator / status
+            Constraint::Length(1), // Footer keybinds
+        ])
+        .split(inner);
+
+    let vtitle = pp
+        .video
+        .as_ref()
+        .map(|v| v.title.as_str())
+        .unwrap_or("Selected Video");
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("Video: ", Style::default().fg(theme.text_dim)),
+            Span::styled(
+                crate::ui::bidi::truncate_to_width(vtitle, rows[0].width.saturating_sub(8) as usize),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        rows[0],
+    );
+
+    if pp.loading {
+        frame.render_widget(
+            Paragraph::new("Loading your YouTube playlists...")
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(theme.text_dim)),
+            rows[1],
+        );
+    } else if pp.playlists.is_empty() {
+        let msg = pp
+            .status_msg
+            .as_deref()
+            .unwrap_or("No playlists found — press [n] to create one or [L] to sign in.");
+        frame.render_widget(
+            Paragraph::new(msg)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true })
+                .style(Style::default().fg(theme.text_dim)),
+            rows[1],
+        );
+    } else {
+        let cur = pp.cursor.min(pp.playlists.len().saturating_sub(1));
+        let vis_h = rows[1].height as usize;
+        let scroll = if cur >= vis_h { cur + 1 - vis_h } else { 0 };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (idx, pl) in pp.playlists.iter().enumerate().skip(scroll).take(vis_h) {
+            let sel = !pp.creating_new && idx == cur;
+            let mark = if sel { "▸ " } else { "  " };
+            let box_str = if pl.contains_video { "[✓] " } else { "[ ] " };
+            let priv_tag = format!("  ({})", pl.privacy.to_lowercase());
+            let max_name = rows[1].width.saturating_sub(18) as usize;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    mark,
+                    Style::default()
+                        .fg(if sel { theme.primary } else { theme.text_dim })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    box_str,
+                    Style::default()
+                        .fg(if pl.contains_video { emerald } else { theme.text_dim })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    crate::ui::bidi::truncate_to_width(&pl.title, max_name),
+                    Style::default()
+                        .fg(if sel { theme.primary } else { theme.text })
+                        .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(priv_tag, Style::default().fg(theme.text_dim)),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines), rows[1]);
+    }
+
+    let create_blk = Block::default()
+        .title(Span::styled(
+            if pp.creating_new {
+                format!(
+                    " New Playlist [Tab: {}] (Enter Create · Esc Cancel) ",
+                    pp.privacy_label()
+                )
+            } else {
+                " [n] + New Playlist ".to_string()
+            },
+            Style::default()
+                .fg(if pp.creating_new { amber } else { theme.text_dim })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if pp.creating_new {
+            amber
+        } else {
+            theme.border_idle
+        }));
+    let c_inner = create_blk.inner(rows[2]);
+    frame.render_widget(create_blk, rows[2]);
+    if pp.creating_new {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(&pp.new_name_input, Style::default().fg(theme.text)),
+                Span::styled("_", Style::default().fg(amber).add_modifier(Modifier::BOLD)),
+            ])),
+            c_inner,
+        );
+    } else if let Some(ref st_msg) = pp.status_msg {
+        frame.render_widget(
+            Paragraph::new(st_msg.as_str()).style(Style::default().fg(emerald)),
+            c_inner,
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("[Space/Enter] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled("Toggle · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[n] ", Style::default().fg(amber).add_modifier(Modifier::BOLD)),
+            Span::styled("New · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Del] ", Style::default().fg(Color::Rgb(248, 113, 113)).add_modifier(Modifier::BOLD)),
+            Span::styled("Delete · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Close", Style::default().fg(theme.text_dim)),
+        ]))
         .alignment(Alignment::Center),
         rows[3],
     );

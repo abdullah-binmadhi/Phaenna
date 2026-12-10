@@ -97,6 +97,7 @@ pub fn render_app(frame: &mut Frame, state: &mut AppState) {
         ActiveOverlay::Remote => remote::render_remote_modal(frame, state),
         ActiveOverlay::Cast => cast::render_cast_modal(frame, state),
         ActiveOverlay::Download => download::render_download_modal(frame, state),
+        ActiveOverlay::PlaylistPicker => download::render_playlist_picker_modal(frame, state),
         ActiveOverlay::Update => update_modal::render_update_modal(frame, state),
         ActiveOverlay::ConfirmQuit => help::render_confirm_quit_modal(frame, state),
         ActiveOverlay::ModePicker => help::render_mode_picker_modal(frame, state),

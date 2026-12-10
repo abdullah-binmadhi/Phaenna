@@ -62,6 +62,14 @@ pub struct VideoItem {
     pub channel_verified: bool,
     #[serde(default)]
     pub yt_rank: Option<usize>,
+    #[serde(default)]
+    pub is_members_only: bool,
+    #[serde(default)]
+    pub is_short_flag: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_interested_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dont_recommend_channel_token: Option<String>,
 }
 
 /// Returns true if `id` is a valid 11-character YouTube video ID.
@@ -365,13 +373,13 @@ impl VideoItem {
     }
 
     pub fn is_shorts(&self) -> bool {
-        self.duration_string.as_deref() == Some("SHORT")
+        self.is_short_flag
+            || self.duration_string.as_deref() == Some("SHORT")
             || self
                 .webpage_url
                 .as_deref()
                 .map(|u| u.contains("/shorts/"))
                 .unwrap_or(false)
-            || self.duration.map(|d| d <= 60).unwrap_or(false)
     }
 }
 
@@ -449,8 +457,9 @@ where
         "INSERT INTO videos (
             id, channel_id, channel_name, title, description, duration_secs, duration_text,
             view_count, like_count, dislike_count, published_at, published_text, webpage_url,
-            chapters_json, tags_json, thumbnails_json, thumb_url, is_live, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            chapters_json, tags_json, thumbnails_json, thumb_url, is_live, is_members_only,
+            is_short, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             channel_id      = COALESCE(excluded.channel_id, videos.channel_id),
             channel_name    = CASE WHEN excluded.channel_name != 'Unknown' THEN excluded.channel_name ELSE videos.channel_name END,
@@ -469,6 +478,8 @@ where
             thumbnails_json = CASE WHEN excluded.thumbnails_json != '[]' THEN excluded.thumbnails_json ELSE videos.thumbnails_json END,
             thumb_url       = COALESCE(excluded.thumb_url, videos.thumb_url),
             is_live         = excluded.is_live,
+            is_members_only = MAX(videos.is_members_only, excluded.is_members_only),
+            is_short        = MAX(videos.is_short, excluded.is_short),
             updated_at      = excluded.updated_at",
     )
     .bind(v.clean_id())
@@ -489,6 +500,8 @@ where
     .bind(thumbs_json)
     .bind(thumb_url)
     .bind(if v.is_live == Some(true) { 1i64 } else { 0i64 })
+    .bind(if v.is_members_only { 1i64 } else { 0i64 })
+    .bind(if v.is_shorts() { 1i64 } else { 0i64 })
     .bind(now)
     .execute(executor)
     .await?;
@@ -544,6 +557,11 @@ pub async fn clear_feed_cache(pool: &SqlitePool, feed_keys: &[&str]) -> Result<(
             .bind(key)
             .execute(&mut *tx)
             .await?;
+        if *key == crate::db::sync::RECOMMENDED {
+            let _ = sqlx::query("DELETE FROM home_topic_chips")
+                .execute(&mut *tx)
+                .await;
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -567,6 +585,8 @@ pub(crate) fn row_to_video(row: &sqlx::sqlite::SqliteRow) -> VideoItem {
     let tags_raw: String = row.try_get("tags_json").unwrap_or_else(|_| "[]".into());
     let thumbs_raw: String = row.try_get("thumbnails_json").unwrap_or_else(|_| "[]".into());
     let is_live_num: i64 = row.try_get("is_live").unwrap_or(0);
+    let is_members_only_num: i64 = row.try_get("is_members_only").unwrap_or(0);
+    let is_short_num: i64 = row.try_get("is_short").unwrap_or(0);
 
     let chapters: Option<Vec<VideoChapter>> =
         serde_json::from_str::<Vec<VideoChapter>>(&chapters_raw)
@@ -601,6 +621,10 @@ pub(crate) fn row_to_video(row: &sqlx::sqlite::SqliteRow) -> VideoItem {
         search_snippet: None,
         channel_verified: false,
         yt_rank: None,
+        is_members_only: is_members_only_num != 0,
+        is_short_flag: is_short_num != 0,
+        not_interested_token: None,
+        dont_recommend_channel_token: None,
     }
 }
 
@@ -616,6 +640,50 @@ pub async fn get_feed_videos(pool: &SqlitePool, feed_key: &str) -> Result<Vec<Vi
     .await?;
 
     Ok(rows.iter().map(row_to_video).collect())
+}
+
+/// Persist YouTube Home Feed topic filter chips (`feedFilterChipBarRenderer`) for instant cold-boot display.
+pub async fn save_home_topic_chips(
+    pool: &SqlitePool,
+    chips: &[crate::api::innertube::HomeTopicChip],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM home_topic_chips")
+        .execute(&mut *tx)
+        .await?;
+    for (pos, c) in chips.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO home_topic_chips (position, label, continuation, selected) VALUES (?, ?, ?, ?)",
+        )
+        .bind(pos as i64)
+        .bind(&c.label)
+        .bind(&c.continuation)
+        .bind(if c.selected { 1i64 } else { 0i64 })
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Load persisted YouTube Home Feed topic filter chips in YouTube order.
+pub async fn load_home_topic_chips(
+    pool: &SqlitePool,
+) -> Result<Vec<crate::api::innertube::HomeTopicChip>> {
+    let rows = sqlx::query(
+        "SELECT label, continuation, selected FROM home_topic_chips ORDER BY position ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| crate::api::innertube::HomeTopicChip {
+            label: r.try_get("label").unwrap_or_default(),
+            continuation: r.try_get("continuation").unwrap_or(None),
+            selected: r.try_get::<i64, _>("selected").unwrap_or(0) != 0,
+        })
+        .filter(|c| !c.label.is_empty())
+        .collect())
 }
 
 #[allow(dead_code)]

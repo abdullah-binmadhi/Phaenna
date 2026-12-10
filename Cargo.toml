@@ -1,6 +1,6 @@
 [package]
 name = "phaenna"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2021"
 description = "Phaenna — High-definition terminal YouTube theatre, discovery crucible, SponsorBlock companion, and analytics engine"
 authors = ["Abdullah Binmadhi"]

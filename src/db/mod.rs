@@ -183,6 +183,20 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 100",
     )
     .await?;
+    ensure_column_exists(
+        pool,
+        "videos",
+        "is_members_only",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
+    ensure_column_exists(
+        pool,
+        "videos",
+        "is_short",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS dismissed_videos (
             video_id TEXT PRIMARY KEY,
@@ -196,6 +210,16 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             channel_key TEXT PRIMARY KEY,
             channel_name TEXT NOT NULL,
             muted_at INTEGER NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS home_topic_chips (
+            position INTEGER PRIMARY KEY,
+            label TEXT NOT NULL,
+            continuation TEXT,
+            selected INTEGER NOT NULL DEFAULT 0
         )",
     )
     .execute(pool)

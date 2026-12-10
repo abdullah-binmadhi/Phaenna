@@ -2405,6 +2405,12 @@ local chat_can_post = false
 local chat_signed_in = false
 local chat_items = {}
 local chat_loading = false
+local chat_live_mode = false
+local chat_live_ended = false
+local chat_follow_live = true
+local chat_pinned_banner = nil
+local chat_disabled_reason = nil
+local chat_drip_queue = {}
 local chat_scroll = 1
 local chat_cursor = 1
 local chat_loading_replies = {}
@@ -2679,36 +2685,75 @@ local function render_chat_overlay()
     end
 
     local style_lbl = (chat_style == "ink" and "TRANSPARENT") or (chat_style == "glass" and "GLASS") or "COMPACT"
-    local mode_lbl = chat_replay and "VOD" or chat_sort_label
+    local mode_lbl = chat_live_mode and (chat_live_ended and "ENDED" or chat_sort_label) or (chat_replay and "VOD" or chat_sort_label)
     local count_n = #chat_items
+    local hdr_prefix = chat_live_mode and "{\\1c&H5252FF&}● {\\1c&HF8BD38&}LIVE CHAT" or "◈ CHAT"
     local hdr_text = string.format(
-        "{\\an7\\pos(%d,18)\\bord1.6\\shad1.4\\3c&H000000&\\3a&H28&\\4c&H000000&\\4a&H38&\\fs15\\b1\\1c&HF8BD38&}◈ CHAT {\\1c&H24BFFB&}[%s:%d] {\\1c&H99D334&}[%s] {\\1c&HFFE87C&}[Write ;] {\\1c&HC8B8A4&}[✕]",
-        tx, mode_lbl, count_n, style_lbl
+        "{\\an7\\pos(%d,18)\\bord1.6\\shad1.4\\3c&H000000&\\3a&H28&\\4c&H000000&\\4a&H38&\\fs15\\b1\\1c&HF8BD38&}%s {\\1c&H24BFFB&}[%s:%d] {\\1c&H99D334&}[%s] {\\1c&HFFE87C&}[Write ;] {\\1c&HC8B8A4&}[✕]",
+        tx, hdr_prefix, mode_lbl, count_n, style_lbl
     )
     table.insert(parts, hdr_text)
-    -- Clickable header controls (Sort / Style / Write / Close)
-    add_hitbox(tx + 72, 16, tx + 152, 40, "toggle_sort", nil)
-    add_hitbox(tx + 154, 16, tx + 260, 40, "cycle_style", nil)
-    add_hitbox(tx + 262, 16, tx + 344, 40, "compose", nil)
-    add_hitbox(tx + 346, 16, x1 - 4, 40, "hide", nil)
+    -- Clickable header controls (Sort/Mode / Style / Write / Close)
+    add_hitbox(tx + 72, 16, tx + 168, 40, "toggle_sort", nil)
+    add_hitbox(tx + 170, 16, tx + 266, 40, "cycle_style", nil)
+    add_hitbox(tx + 268, 16, tx + 348, 40, "compose", nil)
+    add_hitbox(tx + 350, 16, x1 - 4, 40, "hide", nil)
+
+    local list_top_y = 50
+    if chat_live_mode and type(chat_pinned_banner) == "table" and chat_pinned_banner.text and chat_pinned_banner.text ~= "" then
+        local pin_txt = esc_ass(chat_pinned_banner.author or "Pinned") .. ": " .. esc_ass(chat_pinned_banner.text)
+        if #pin_txt > max_cols + 4 then
+            pin_txt = string.sub(pin_txt, 1, max_cols + 3) .. "…"
+        end
+        table.insert(parts, string.format(
+            "{\\an7\\pos(0,0)\\bord1\\3c&H38BDF8&\\1c&H221A0E&\\1a&H58&\\p1}m %d 46 l %d 46 l %d 72 l %d 72{\\p0}",
+            x0 + 8, x1 - 8, x1 - 8, x0 + 8
+        ))
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,51)\\bord1.2\\shad1\\3c&H000000&\\fs13\\b1\\1c&HFFE87C&}★ PIN: {\\b0\\1c&HFAF7F2&}%s",
+            tx + 4, pin_txt
+        ))
+        list_top_y = 78
+    end
 
     local rows = build_visible_chat_rows()
     if #rows == 0 then
-        local msg = chat_loading and "Loading live comments…" or (chat_replay and "Waiting for timestamped comments…" or "No comments loaded ([Alt+s] refresh)")
+        local msg = chat_loading and (chat_live_mode and "Connecting to YouTube Live Chat…" or "Loading live comments…")
+            or (chat_live_mode and "Waiting for live chat messages…" or (chat_replay and "Waiting for timestamped comments…" or "No comments loaded ([Alt+s] refresh)"))
         table.insert(parts, string.format(
-            "{\\an7\\pos(%d,56)\\bord1.5\\shad1.2\\3c&H000000&\\fs15\\1c&HDAD4CE&}%s",
-            tx, msg
+            "{\\an7\\pos(%d,%d)\\bord1.5\\shad1.2\\3c&H000000&\\fs15\\1c&HDAD4CE&}%s",
+            tx, list_top_y + 6, msg
         ))
     else
-        if chat_cursor < 1 then chat_cursor = 1 end
-        if chat_cursor > #rows then chat_cursor = #rows end
-        if chat_cursor < chat_scroll then chat_scroll = chat_cursor end
-        if chat_replay and not chat_compose then
-            chat_scroll = math.max(1, #rows - 7)
+        local bottom_limit_y = chat_compose and 606 or (chat_live_mode and not chat_follow_live and 646 or 672)
+        if chat_live_mode and chat_follow_live and not chat_compose then
+            -- Bottom-anchored window: walk backward from newest message to fill panel cleanly
+            local avail_h = math.max(80, bottom_limit_y - list_top_y)
+            local used_h = 0
+            local start_idx = #rows
+            for i = #rows, 1, -1 do
+                local c = rows[i].comment
+                local bl = wrap_lines(c and c.text or "", max_cols)
+                local media_h = (c and type(c.media) == "table" and #c.media > 0) and 54 or 0
+                local h = 25 + math.max(1, #bl) * 19 + media_h
+                if used_h + h > avail_h and i < #rows then
+                    break
+                end
+                used_h = used_h + h
+                start_idx = i
+            end
+            chat_scroll = start_idx
+            chat_cursor = #rows
+        else
+            if chat_cursor < 1 then chat_cursor = 1 end
+            if chat_cursor > #rows then chat_cursor = #rows end
+            if chat_cursor < chat_scroll then chat_scroll = chat_cursor end
+            if chat_replay and not chat_compose then
+                chat_scroll = math.max(1, #rows - 7)
+            end
         end
 
-        local bottom_limit_y = chat_compose and 606 or 672
-        local cur_y = 50
+        local cur_y = list_top_y
         local line_budget = max_msg_lines
 
         for idx = chat_scroll, #rows do
@@ -2740,12 +2785,24 @@ local function render_chat_overlay()
                 local indent_px = is_sub and 18 or 0
                 local sub_rail = is_sub and "{\\1c&H78FFA8&}├─ {\\1c&HFFFFFF&}" or ""
                 local author = esc_ass(c.author or "@user")
-                local acol = c.creator and "&H4FD5FF&" or (c.self_msg and "&H8CEB78&" or hash_author_color(author))
+                local role_s = tostring(c.role or "")
+                local acol = (c.creator or role_s == "OWNER") and "&H38BDF8&"
+                    or (role_s == "MOD" and "&HFFB84D&")
+                    or (role_s == "MEMBER" and "&H71CC2E&")
+                    or (c.self_msg and "&H8CEB78&")
+                    or hash_author_color(author)
 
                 local badge = ""
-                if c.creator then badge = badge .. "{\\1c&H4FD5FF&\\b1} [CREATOR]{\\b0}" end
+                if c.creator or role_s == "OWNER" then badge = badge .. "{\\1c&H38BDF8&\\b1} [OWNER]{\\b0}" end
+                if role_s == "MOD" then badge = badge .. "{\\1c&HFFB84D&\\b1} [MOD]{\\b0}" end
+                if role_s == "MEMBER" or c.is_member then badge = badge .. "{\\1c&H71CC2E&\\b1} [MEM]{\\b0}" end
                 if c.pinned then badge = badge .. "{\\1c&H24BFFB&\\b1} [PIN]{\\b0}" end
                 if c.self_msg then badge = badge .. "{\\1c&H8CEB78&\\b1} [YOU]{\\b0}" end
+                if type(c.paid_amount) == "string" and c.paid_amount ~= "" then
+                    badge = badge .. string.format("{\\1c&H00D4FF&\\b1} [%s]{\\b0}", esc_ass(c.paid_amount))
+                elseif type(c.member_hdr) == "string" and c.member_hdr ~= "" then
+                    badge = badge .. string.format("{\\1c&H71CC2E&\\b1} [%s]{\\b0}", esc_ass(c.member_hdr))
+                end
                 if type(c.ts) == "number" then
                     badge = badge .. string.format("{\\1c&HF8BD38&} [%s]", fmt_clock(c.ts))
                 end
@@ -2847,6 +2904,14 @@ local function render_chat_overlay()
         end
     end
 
+    if chat_live_mode and not chat_follow_live and not chat_compose then
+        table.insert(parts, string.format(
+            "{\\an7\\pos(%d,650)\\bord1.6\\shad1.4\\3c&H000000&\\fs13\\b1\\1c&H38BDF8&}[↓ Jump to Live Chat]",
+            tx
+        ))
+        add_hitbox(tx, 646, tx + 190, 670, "jump_live", nil)
+    end
+
     if chat_status_msg and mp.get_time() < chat_status_until then
         table.insert(parts, string.format(
             "{\\an7\\pos(%d,%d)\\bord1.6\\shad1.4\\3c&H000000&\\fs14\\b1\\1c&H99D334&}%s",
@@ -2860,11 +2925,12 @@ local function render_chat_overlay()
             "{\\an7\\pos(0,0)\\bord1.5\\3c&HF8BD38&\\1c&H14100D&\\1a&H42&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
             x0 + 6, box_y, x1 - 6, box_y, x1 - 6, box_y + 78, x0 + 6, box_y + 78
         ))
-        local target_lbl = (chat_compose_reply_mode and chat_compose_target_author)
-            and ("Reply to " .. esc_ass(chat_compose_target_author) .. "  [Tab: New]")
-            or "New Comment  [Tab: Reply]"
+        local target_lbl = chat_live_mode and (chat_disabled_reason and ("Chat: " .. esc_ass(chat_disabled_reason)) or "Send to Live Chat")
+            or ((chat_compose_reply_mode and chat_compose_target_author)
+                and ("Reply to " .. esc_ass(chat_compose_target_author) .. "  [Tab: New]")
+                or "New Comment  [Tab: Reply]")
         table.insert(parts, string.format(
-            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs13\\b1\\1c&HF8BD38&}✎ %s   {\\1c&HC8B8A4&\\b0}[Enter] Post · [Esc] Cancel",
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs13\\b1\\1c&HF8BD38&}✎ %s   {\\1c&HC8B8A4&\\b0}[Enter] Send · [Esc] Cancel",
             tx, box_y + 8, target_lbl
         ))
         local shown_txt = esc_ass(chat_compose_buf)
@@ -2877,9 +2943,12 @@ local function render_chat_overlay()
         ))
         add_hitbox(x0 + 6, box_y, x1 - 6, box_y + 78, "compose_box", nil)
     else
+        local footer_hint = chat_live_mode
+            and "[Alt+s] Live/Top · [;] Chat · [↑↓/Wheel] Scroll · [Alt+c] Style · [C] Hide"
+            or "[Click] Replies · [DblClick] Reply · [↑↓/Wheel] Scroll · [-/+] Vol"
         table.insert(parts, string.format(
-            "{\\an7\\pos(%d,692)\\bord1.5\\shad1.2\\3c&H000000&\\fs12\\1c&HB8B0A6&}[Click] Replies · [DblClick] Reply · [↑↓/Wheel] Scroll · [-/+] Vol",
-            tx
+            "{\\an7\\pos(%d,692)\\bord1.5\\shad1.2\\3c&H000000&\\fs12\\1c&HB8B0A6&}%s",
+            tx, footer_hint
         ))
     end
 
@@ -2899,10 +2968,27 @@ local function ensure_chat_timer()
         chat_timer = mp.add_periodic_timer(0.12, function()
             if not chat_visible then return end
             local now = mp.get_time()
+            local dripped = false
+            if chat_live_mode and #chat_drip_queue > 0 then
+                local take = (#chat_drip_queue > 18) and 4 or ((#chat_drip_queue > 6) and 2 or 1)
+                for _ = 1, take do
+                    local nxt = table.remove(chat_drip_queue, 1)
+                    if not nxt then break end
+                    table.insert(chat_items, nxt)
+                    dripped = true
+                end
+                while #chat_items > 350 do
+                    table.remove(chat_items, 1)
+                    if not chat_follow_live and chat_scroll > 1 then
+                        chat_scroll = math.max(1, chat_scroll - 1)
+                        chat_cursor = math.max(1, chat_cursor - 1)
+                    end
+                end
+            end
             if #chat_active_sprites > 0 then
                 step_chat_media_frames()
             end
-            if now - chat_last_ass_sync >= 0.85 then
+            if dripped or (now - chat_last_ass_sync >= 0.85) then
                 chat_last_ass_sync = now
                 render_chat_overlay()
             end
@@ -3069,6 +3155,13 @@ local function toggle_chat_side()
 end
 
 local function toggle_chat_sort()
+    if chat_live_mode then
+        chat_loading = true
+        if not chat_visible then chat_visible = true end
+        mp.commandv("script-message", "phaenna-ipc-toggle-live-chat-mode")
+        set_chat_status("Switching Live/Top Chat…", 2.5)
+        return
+    end
     chat_sort_newest = not chat_sort_newest
     chat_loading = true
     if not chat_visible then chat_visible = true end
@@ -3077,6 +3170,12 @@ local function toggle_chat_sort()
 end
 
 local function refresh_chat_comments()
+    if chat_live_mode then
+        chat_follow_live = true
+        render_chat_overlay()
+        set_chat_status("Live Chat synced", 2.0)
+        return
+    end
     chat_sort_newest = true
     chat_loading = true
     if not chat_visible then chat_visible = true end
@@ -3089,6 +3188,21 @@ local function chat_scroll_delta(d)
     local rows = build_visible_chat_rows()
     if #rows == 0 then return end
     chat_replay = false
+    if chat_live_mode then
+        if d < 0 then
+            chat_follow_live = false
+            chat_scroll = math.max(1, chat_scroll + d)
+            chat_cursor = math.max(1, math.min(#rows, chat_cursor + d))
+        else
+            chat_cursor = math.min(#rows, chat_cursor + d)
+            chat_scroll = math.min(#rows, chat_scroll + d)
+            if chat_cursor >= #rows then
+                chat_follow_live = true
+            end
+        end
+        render_chat_overlay()
+        return
+    end
     chat_cursor = math.max(1, math.min(#rows, chat_cursor + d))
     if chat_cursor < chat_scroll then
         chat_scroll = chat_cursor
@@ -3181,6 +3295,9 @@ local function handle_chat_left_click(is_dbl)
                     elseif hb.action == "translate_row" and hb.payload then
                         chat_cursor = hb.payload.index or chat_cursor
                         chat_translate_selected()
+                    elseif hb.action == "jump_live" then
+                        chat_follow_live = true
+                        render_chat_overlay()
                     elseif hb.action == "compose_box" then
                         -- already inside compose box; keep focus safely
                     end
@@ -3239,6 +3356,11 @@ mp.register_script_message("phaenna-overlay-comments-data", function(payload_str
     local parsed = utils.parse_json(payload_str or "")
     chat_loading = false
     if type(parsed) == "table" then
+        chat_live_mode = false
+        chat_live_ended = false
+        chat_pinned_banner = nil
+        chat_disabled_reason = nil
+        chat_drip_queue = {}
         chat_sort_label = parsed.sort or "Top"
         chat_can_post = parsed.can_post == true
         chat_signed_in = parsed.signed_in == true
@@ -3249,6 +3371,79 @@ mp.register_script_message("phaenna-overlay-comments-data", function(payload_str
             set_chat_status("Loaded " .. tostring(#chat_items) .. " comments (" .. chat_sort_label .. ")", 2.5)
         end
     end
+end)
+
+mp.register_script_message("phaenna-overlay-live-chat-state", function(payload_str)
+    local parsed = utils.parse_json(payload_str or "")
+    if type(parsed) ~= "table" then return end
+    chat_live_mode = true
+    chat_loading = parsed.loading == true
+    chat_live_ended = parsed.ended == true
+    chat_sort_label = parsed.mode or "Live"
+    chat_can_post = parsed.can_post == true
+    chat_signed_in = parsed.signed_in == true
+    chat_disabled_reason = (type(parsed.disabled_reason) == "string" and parsed.disabled_reason ~= "") and parsed.disabled_reason or nil
+    chat_pinned_banner = (type(parsed.pinned_banner) == "table") and parsed.pinned_banner or nil
+    chat_drip_queue = {}
+    chat_items = type(parsed.items) == "table" and parsed.items or {}
+    chat_follow_live = true
+    chat_cursor = math.max(1, #chat_items)
+    ensure_chat_timer()
+    if chat_visible then
+        render_chat_overlay()
+    end
+end)
+
+mp.register_script_message("phaenna-overlay-live-chat-batch", function(payload_str)
+    local parsed = utils.parse_json(payload_str or "")
+    if type(parsed) ~= "table" then return end
+    chat_live_mode = true
+    chat_loading = false
+    if parsed.ended ~= nil then chat_live_ended = parsed.ended == true end
+    if type(parsed.mode) == "string" and parsed.mode ~= "" then chat_sort_label = parsed.mode end
+    if parsed.can_post ~= nil then chat_can_post = parsed.can_post == true end
+    if parsed.signed_in ~= nil then chat_signed_in = parsed.signed_in == true end
+    if parsed.disabled_reason ~= nil then
+        chat_disabled_reason = (type(parsed.disabled_reason) == "string" and parsed.disabled_reason ~= "") and parsed.disabled_reason or nil
+    end
+    if parsed.pinned_update == "set" and type(parsed.pinned_banner) == "table" then
+        chat_pinned_banner = parsed.pinned_banner
+    elseif parsed.pinned_update == "clear" then
+        chat_pinned_banner = nil
+    end
+
+    if type(parsed.deleted_ids) == "table" and #parsed.deleted_ids > 0 then
+        local del_set = {}
+        for _, id in ipairs(parsed.deleted_ids) do del_set[tostring(id)] = true end
+        local kept = {}
+        for _, it in ipairs(chat_items) do
+            if not del_set[tostring(it.id or "")] then table.insert(kept, it) end
+        end
+        chat_items = kept
+    end
+    if type(parsed.deleted_authors) == "table" and #parsed.deleted_authors > 0 then
+        local del_a = {}
+        for _, ch in ipairs(parsed.deleted_authors) do del_a[tostring(ch)] = true end
+        local kept = {}
+        for _, it in ipairs(chat_items) do
+            if not del_a[tostring(it.author_ch or "")] then table.insert(kept, it) end
+        end
+        chat_items = kept
+    end
+
+    if type(parsed.added) == "table" and #parsed.added > 0 then
+        for _, msg in ipairs(parsed.added) do
+            if chat_visible then
+                table.insert(chat_drip_queue, msg)
+            else
+                table.insert(chat_items, msg)
+            end
+        end
+        while #chat_items > 350 do table.remove(chat_items, 1) end
+        while #chat_drip_queue > 120 do table.remove(chat_drip_queue, 1) end
+        ensure_chat_timer()
+    end
+    if chat_visible then render_chat_overlay() end
 end)
 
 mp.register_script_message("phaenna-overlay-comment-result", function(payload_str)
@@ -3268,9 +3463,16 @@ mp.register_script_message("phaenna-overlay-comment-result", function(payload_st
                     end
                 end
             else
-                table.insert(chat_items, 1, c)
-                chat_cursor = 1
-                chat_scroll = 1
+                if chat_live_mode then
+                    table.insert(chat_items, c)
+                    while #chat_items > 350 do table.remove(chat_items, 1) end
+                    chat_follow_live = true
+                    chat_cursor = #chat_items
+                else
+                    table.insert(chat_items, 1, c)
+                    chat_cursor = 1
+                    chat_scroll = 1
+                end
             end
         end
     end
@@ -3318,6 +3520,27 @@ mp.register_script_message("phaenna-overlay-comment-translation", function(paylo
     if type(tr) == "table" and tr.comment_id and tr.translated_text then
         chat_translations[tr.comment_id] = tr.translated_text
         if chat_visible then render_chat_overlay() end
+    end
+end)
+
+local chat_highlight_ts = nil
+mp.register_script_message("phaenna-set-highlight", function(ts_str)
+    local n = tonumber(ts_str or "")
+    if n and n >= 0 then
+        chat_highlight_ts = n
+    else
+        chat_highlight_ts = nil
+    end
+end)
+
+mp.add_forced_key_binding("H", "phaenna-jump-highlight", function()
+    if chat_highlight_ts then
+        mp.commandv("seek", tostring(chat_highlight_ts), "absolute")
+        local mm = math.floor(chat_highlight_ts / 60)
+        local ss = math.floor(chat_highlight_ts % 60)
+        mp.osd_message(string.format("★ Jumped to Community Highlight (%d:%02d)", mm, ss), 2.5)
+    else
+        mp.osd_message("No community highlight available for this video", 1.8)
     end
 end)
 

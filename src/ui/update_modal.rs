@@ -22,6 +22,16 @@ const CYAN: Color = Color::Rgb(56, 189, 248);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const CORAL: Color = Color::Rgb(248, 113, 113);
 
+const WHATS_NEW_V2_4_1_LIVE_SPLIT_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_4_1_live_split.jpg");
+const WHATS_NEW_V2_4_1_MPV_CHAT_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_4_1_mpv_chat.jpg");
+const WHATS_NEW_V2_4_1_TOPIC_CHIPS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_4_1_topic_chips.jpg");
+const WHATS_NEW_V2_4_1_PLAYLISTS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_4_1_playlists.jpg");
+const WHATS_NEW_V2_4_1_DOWNLOADS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_4_1_downloads.jpg");
 const WHATS_NEW_V2_4_HUD_JPG: &[u8] =
     include_bytes!("../../assets/whats_new_v2_4_preview.jpg");
 const WHATS_NEW_V2_4_DECODE_JPG: &[u8] =
@@ -35,7 +45,7 @@ const WHATS_NEW_V2_4_YTM_BAR_JPG: &[u8] =
 const WHATS_NEW_V2_4_YTM_FULL_JPG: &[u8] =
     include_bytes!("../../assets/whats_new_v2_4_preview_6.jpg");
 
-pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 6;
+pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 11;
 pub const UPDATE_MODAL_PREVIEW_HITBOX_COUNT: usize = UPDATE_MODAL_PREVIEW_COUNT + 2;
 
 /// Render release notes alongside a single large interactive 1–3 preview gallery when the
@@ -69,32 +79,57 @@ fn render_notes_with_previews(
 
         let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_PREVIEW_COUNT] = [
             (
-                " Preview 1/6 · Responsive Tiled-Window Info HUD ",
+                " Preview 1/11 · Sprout Split Live Chat ",
+                "__whats_new_v2_4_1_live_split__",
+                WHATS_NEW_V2_4_1_LIVE_SPLIT_JPG,
+            ),
+            (
+                " Preview 2/11 · mpv Twitch Live Chat ",
+                "__whats_new_v2_4_1_mpv_chat__",
+                WHATS_NEW_V2_4_1_MPV_CHAT_JPG,
+            ),
+            (
+                " Preview 3/11 · Home Topic Chips ",
+                "__whats_new_v2_4_1_topic_chips__",
+                WHATS_NEW_V2_4_1_TOPIC_CHIPS_JPG,
+            ),
+            (
+                " Preview 4/11 · YouTube Playlists Bar ",
+                "__whats_new_v2_4_1_playlists__",
+                WHATS_NEW_V2_4_1_PLAYLISTS_JPG,
+            ),
+            (
+                " Preview 5/11 · Offline Download Library ",
+                "__whats_new_v2_4_1_downloads__",
+                WHATS_NEW_V2_4_1_DOWNLOADS_JPG,
+            ),
+            (
+                " Preview 6/11 · Adaptive Tiled HUD ",
                 "__whats_new_v2_4_hud__",
                 WHATS_NEW_V2_4_HUD_JPG,
             ),
             (
-                " Preview 2/6 · Cross-Platform Decoding Recipes ",
+                " Preview 7/11 · Decoding Recipes ",
                 "__whats_new_v2_4_decode__",
                 WHATS_NEW_V2_4_DECODE_JPG,
             ),
             (
-                " Preview 3/6 · Video Decoding Guide ",
+                " Preview 8/11 · Video Decoding Guide ",
                 "__whats_new_v2_4_guide__",
                 WHATS_NEW_V2_4_GUIDE_JPG,
             ),
             (
-                " Preview 4/6 · YouTube Music 3-Column Grid Toggle ",
+                " Preview 9/11 · Music Grid Toggle ",
                 "__whats_new_v2_4_ytm_grid__",
                 WHATS_NEW_V2_4_YTM_GRID_JPG,
             ),
             (
-                " Preview 5/6 · Enlarged Zero-Dead-Space Player Bar ",
+                " Preview 10/11 · Compact Player Bar ",
                 "__whats_new_v2_4_ytm_bar__",
                 WHATS_NEW_V2_4_YTM_BAR_JPG,
             ),
             (
-                " Preview 6/6 · YouTube Music Workspace & Synced Lyrics ",
+                " Preview 11/11 · Music & Synced Lyrics ",
                 "__whats_new_v2_4_ytm_full__",
                 WHATS_NEW_V2_4_YTM_FULL_JPG,
             ),
@@ -108,9 +143,36 @@ fn render_notes_with_previews(
             .constraints([Constraint::Min(8), Constraint::Length(2)])
             .split(cols[2]);
 
+        let max_title_w = right_chunks[0].width.saturating_sub(2) as usize;
+        let fitted_title = if title.chars().count() <= max_title_w {
+            title.to_string()
+        } else {
+            let trimmed = title.trim();
+            let mut out = String::new();
+            for word in trimmed.split_whitespace() {
+                let candidate_len = if out.is_empty() {
+                    word.chars().count()
+                } else {
+                    out.chars().count() + 1 + word.chars().count()
+                };
+                if candidate_len + 3 > max_title_w {
+                    break;
+                }
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(word);
+            }
+            if out.is_empty() {
+                format!(" {} ", trimmed.chars().take(max_title_w.saturating_sub(2)).collect::<String>())
+            } else {
+                format!(" {out}… ")
+            }
+        };
+
         let block = Block::default()
             .title(Span::styled(
-                title,
+                fitted_title,
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
@@ -123,17 +185,22 @@ fn render_notes_with_previews(
             frame, img_area, cache_id, bytes, state,
         );
 
-        // Interactive gallery pager:  [ ◀ ] [1] [2] [3] [4] [5] [6] [ ▶ ]
+        // Interactive gallery pager:  ◀ [1] 2 3 4 5 6 7 8 9 10 11 ▶
         let pager_area = right_chunks[1];
-        let prev_lbl = " ◀ ";
-        let next_lbl = " ▶ ";
+        let prev_lbl = "◀";
+        let next_lbl = "▶";
         let num_lbls: [&str; UPDATE_MODAL_PREVIEW_COUNT] = [
-            if idx == 0 { "[1]" } else { " 1 " },
-            if idx == 1 { "[2]" } else { " 2 " },
-            if idx == 2 { "[3]" } else { " 3 " },
-            if idx == 3 { "[4]" } else { " 4 " },
-            if idx == 4 { "[5]" } else { " 5 " },
-            if idx == 5 { "[6]" } else { " 6 " },
+            if idx == 0 { "[1]" } else { "1" },
+            if idx == 1 { "[2]" } else { "2" },
+            if idx == 2 { "[3]" } else { "3" },
+            if idx == 3 { "[4]" } else { "4" },
+            if idx == 4 { "[5]" } else { "5" },
+            if idx == 5 { "[6]" } else { "6" },
+            if idx == 6 { "[7]" } else { "7" },
+            if idx == 7 { "[8]" } else { "8" },
+            if idx == 8 { "[9]" } else { "9" },
+            if idx == 9 { "[10]" } else { "10" },
+            if idx == 10 { "[11]" } else { "11" },
         ];
         let gap: u16 = 1;
         let parts: [&str; UPDATE_MODAL_PREVIEW_HITBOX_COUNT] = [
@@ -144,6 +211,11 @@ fn render_notes_with_previews(
             num_lbls[3],
             num_lbls[4],
             num_lbls[5],
+            num_lbls[6],
+            num_lbls[7],
+            num_lbls[8],
+            num_lbls[9],
+            num_lbls[10],
             next_lbl,
         ];
         let last_part_idx = parts.len() - 1;
@@ -175,7 +247,7 @@ fn render_notes_with_previews(
             Paragraph::new(vec![
                 Line::from(spans),
                 Line::from(Span::styled(
-                    "Press 1–6 or ← / → to flip previews",
+                    "Press ← / → or click 1–11 to flip previews",
                     Style::default().fg(Color::Rgb(130, 138, 160)),
                 )),
             ])
@@ -209,27 +281,35 @@ fn notes_for_info(info: &crate::services::updater::UpdateInfo) -> Vec<String> {
 }
 
 fn append_body_with_how_to_use(spans: &mut Vec<Span<'static>>, body: &str) {
+    let soft_body = Style::default().fg(Color::Rgb(215, 222, 238));
     if let Some((desc, guide)) = body.split_once("How to use:") {
         if !desc.is_empty() {
-            spans.push(Span::styled(
-                desc.to_string(),
-                Style::default().fg(Color::White),
-            ));
+            append_title_and_desc(spans, desc, soft_body);
         }
         spans.push(Span::styled(
             "How to use:",
             Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::styled(
-            guide.to_string(),
-            Style::default().fg(Color::Rgb(215, 225, 240)),
-        ));
+        spans.push(Span::styled(guide.to_string(), soft_body));
     } else {
-        spans.push(Span::styled(
-            body.to_string(),
-            Style::default().fg(Color::White),
-        ));
+        append_title_and_desc(spans, body, soft_body);
     }
+}
+
+fn append_title_and_desc(spans: &mut Vec<Span<'static>>, text: &str, desc_style: Style) {
+    if let Some((title, rest)) = text.split_once(": ") {
+        if !title.is_empty() && title.chars().count() <= 64 {
+            spans.push(Span::styled(
+                format!("{title}: "),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(rest.to_string(), desc_style));
+            return;
+        }
+    }
+    spans.push(Span::styled(text.to_string(), desc_style));
 }
 
 fn format_plain_english_bullet(note: &str) -> Line<'static> {
@@ -972,16 +1052,21 @@ mod tests {
         assert!(shout_scrolled.contains("Ba77yogurt"));
         assert!(shout_scrolled.contains("Budget_Confection498"));
 
-        // Verify all 6 v2.4.0 showcase slides and gallery pager hitboxes render cleanly.
+        // Verify all 11 v2.5.0 showcase slides and gallery pager hitboxes render cleanly.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.4".to_string(), default_current_release_notes());
+        st.open_post_update_welcome("v2.5.0".to_string(), default_current_release_notes());
         for (idx, expected_title) in [
-            (0, "Preview 1/6"),
-            (1, "Preview 2/6"),
-            (2, "Preview 3/6"),
-            (3, "Preview 4/6"),
-            (4, "Preview 5/6"),
-            (5, "Preview 6/6"),
+            (0, "Preview 1/11"),
+            (1, "Preview 2/11"),
+            (2, "Preview 3/11"),
+            (3, "Preview 4/11"),
+            (4, "Preview 5/11"),
+            (5, "Preview 6/11"),
+            (6, "Preview 7/11"),
+            (7, "Preview 8/11"),
+            (8, "Preview 9/11"),
+            (9, "Preview 10/11"),
+            (10, "Preview 11/11"),
         ] {
             st.update_modal_preview_idx = idx;
             term.draw(|f| render_update_modal(f, &mut st)).unwrap();
@@ -989,7 +1074,7 @@ mod tests {
             assert!(text.contains(expected_title), "missing {expected_title}");
             assert!(
                 st.update_modal_preview_hitboxes.iter().all(|h| h.is_some()),
-                "all 8 gallery pager hitboxes should be populated"
+                "all 13 gallery pager hitboxes should be populated"
             );
         }
     }

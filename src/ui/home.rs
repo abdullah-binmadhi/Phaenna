@@ -400,9 +400,20 @@ pub fn home_layout_for_mode(frame_area: Rect, hide_spotlight: bool) -> [Rect; 4]
     [chunks[0], chunks[1], chunks[2], chunks[3]]
 }
 
-/// Effective grid area after reserving the 1-row Shorts source selector bar when on the Shorts shelf.
+/// Effective grid area after reserving a 1-row bar for Shorts source selector or Home topic chips.
 pub fn effective_grid_area(grid_area: Rect, active_cat: Category) -> Rect {
-    if active_cat == Category::Shorts && grid_area.height >= 4 {
+    effective_grid_area_with_chips(grid_area, active_cat, false)
+}
+
+pub fn effective_grid_area_with_chips(
+    grid_area: Rect,
+    active_cat: Category,
+    has_home_chips: bool,
+) -> Rect {
+    let reserve_bar = (active_cat == Category::Shorts
+        || (active_cat == Category::Recommended && has_home_chips))
+        && grid_area.height >= 4;
+    if reserve_bar {
         Rect::new(
             grid_area.x,
             grid_area.y + 1,
@@ -480,6 +491,77 @@ fn render_shorts_filter_bar(frame: &mut Frame, bar_area: Rect, state: &AppState)
     );
 }
 
+fn render_home_topic_chip_bar(frame: &mut Frame, bar_area: Rect, state: &mut AppState) {
+    state.home_chip_hitboxes.clear();
+    if state.home_topic_chips.is_empty() || bar_area.width < 12 || bar_area.height == 0 {
+        return;
+    }
+    let theme = state.base_theme().clone();
+    let max_x = bar_area.x.saturating_add(bar_area.width.saturating_sub(1));
+    let mut cur_x = bar_area.x.saturating_add(1);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+
+    let prefix = " Topics: ";
+    let prefix_w = prefix.chars().count() as u16;
+    if cur_x + prefix_w < max_x {
+        spans.push(Span::styled(prefix, Style::default().fg(theme.text_dim)));
+        cur_x += prefix_w;
+    }
+
+    let hint = "  [<]/[>]";
+    let hint_w = hint.chars().count() as u16;
+    let chips_limit_x = max_x.saturating_sub(hint_w);
+
+    let active_idx = state
+        .active_home_chip
+        .min(state.home_topic_chips.len().saturating_sub(1));
+
+    // Keep the active chip in view by starting a window around it when many chips exist.
+    let start_idx = if active_idx >= 4 {
+        active_idx.saturating_sub(2)
+    } else {
+        0
+    };
+
+    for (idx, chip) in state.home_topic_chips.iter().enumerate().skip(start_idx) {
+        let is_active = idx == active_idx;
+        let pill = if is_active {
+            format!(" [{}] ", chip.label)
+        } else {
+            format!(" {} ", chip.label)
+        };
+        let w = crate::ui::bidi::display_width(&pill) as u16;
+        if cur_x + w > chips_limit_x {
+            break;
+        }
+        let st = if is_active {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_dim)
+        };
+        state
+            .home_chip_hitboxes
+            .push((Rect::new(cur_x, bar_area.y, w, 1), idx));
+        spans.push(Span::styled(pill, st));
+        cur_x += w;
+        if cur_x + 1 < chips_limit_x {
+            spans.push(Span::raw(" "));
+            cur_x += 1;
+        }
+    }
+
+    if cur_x + hint_w <= max_x {
+        spans.push(Span::styled(hint, Style::default().fg(theme.text_dim)));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect::new(bar_area.x + 1, bar_area.y, bar_area.width.saturating_sub(2), 1),
+    );
+}
+
 pub fn render_home_screen(frame: &mut Frame, state: &mut AppState, modal_rect: Option<Rect>) {
     state.home_channel_hitboxes.clear();
     let active_cat = state
@@ -532,15 +614,62 @@ pub fn render_home_screen(frame: &mut Frame, state: &mut AppState, modal_rect: O
     };
 
     if active_cat == Category::ContinueWatching && !state.continue_watching_grid_mode {
+        state.home_chip_hitboxes.clear();
+        state.subs_live_strip_hitboxes.clear();
+        state.playlist_chip_hitboxes.clear();
         render_continue_watching_deck(frame, grid_area, state, modal_rect);
     } else {
-        let card_grid_area = effective_grid_area(grid_area, active_cat);
+        let has_home_chips = !state.home_topic_chips.is_empty();
+        let mut card_grid_area =
+            effective_grid_area_with_chips(grid_area, active_cat, has_home_chips);
+        state.subs_live_strip_hitboxes.clear();
+        state.playlist_chip_hitboxes.clear();
         if active_cat == Category::Shorts && grid_area.height >= 4 {
+            state.home_chip_hitboxes.clear();
             render_shorts_filter_bar(
                 frame,
                 Rect::new(grid_area.x, grid_area.y, grid_area.width, 1),
                 state,
             );
+        } else if active_cat == Category::Recommended && has_home_chips && grid_area.height >= 4 {
+            render_home_topic_chip_bar(
+                frame,
+                Rect::new(grid_area.x, grid_area.y, grid_area.width, 1),
+                state,
+            );
+        } else if active_cat == Category::WatchLater && grid_area.height >= 6 {
+            state.home_chip_hitboxes.clear();
+            state.subs_live_focus = false;
+            render_watch_later_playlist_bar(
+                frame,
+                Rect::new(grid_area.x, grid_area.y, grid_area.width, 1),
+                state,
+            );
+            card_grid_area = Rect::new(
+                grid_area.x,
+                grid_area.y + 1,
+                grid_area.width,
+                grid_area.height.saturating_sub(1),
+            );
+        } else if active_cat == Category::Subscriptions && grid_area.height >= 12 {
+            state.home_chip_hitboxes.clear();
+            let live_subs = state.live_subscriptions();
+            if !live_subs.is_empty() {
+                let strip_h = 5u16;
+                let strip_rect = Rect::new(grid_area.x, grid_area.y, grid_area.width, strip_h);
+                render_subscriptions_live_strip(frame, strip_rect, state, &live_subs);
+                card_grid_area = Rect::new(
+                    grid_area.x,
+                    grid_area.y + strip_h,
+                    grid_area.width,
+                    grid_area.height.saturating_sub(strip_h),
+                );
+            } else {
+                state.subs_live_focus = false;
+            }
+        } else {
+            state.home_chip_hitboxes.clear();
+            state.subs_live_focus = false;
         }
         render_video_grid(frame, card_grid_area, state, modal_rect);
     }
@@ -1372,6 +1501,229 @@ fn render_vertical_scrollbar(
     }
 }
 
+fn render_watch_later_playlist_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    state.playlist_chip_hitboxes.clear();
+    state.playlist_delete_hitbox = None;
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+    let theme = *state.base_theme();
+    let playlists = state.user_playlists.clone();
+    let active_idx = state
+        .active_playlist_idx
+        .min(playlists.len().saturating_sub(1));
+    let can_delete = playlists
+        .get(active_idx)
+        .is_some_and(|p| p.id != "WL" && p.id != "LL");
+    let del_pill = "[✕ Del (X)]";
+    let del_w = if can_delete {
+        del_pill.chars().count() as u16 + 1
+    } else {
+        0
+    };
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(
+        " Playlists: ",
+        Style::default().fg(theme.text_dim),
+    )];
+    let mut cx = area.x + 12;
+    let right_hint = " [<]/[>] · [x] Rm · [Shift+K/J] Move ";
+    let hint_w = right_hint.chars().count() as u16;
+    let reserved_right = del_w + hint_w.min(area.width / 2);
+    let limit_x = (area.x + area.width).saturating_sub(reserved_right);
+
+    // Sliding window so the active playlist chip is always visible even when you own many playlists
+    let mut start_idx = 0usize;
+    let avail_w = limit_x.saturating_sub(cx);
+    let active_w = playlists
+        .get(active_idx)
+        .map(|p| p.title.chars().count() as u16 + 3)
+        .unwrap_or(0);
+    if active_idx > 0 {
+        let mut needed = active_w;
+        let mut s = active_idx;
+        while s > 0 {
+            let prev_w = playlists[s - 1].title.chars().count() as u16 + 3;
+            if needed + prev_w > avail_w {
+                break;
+            }
+            needed = needed.saturating_add(prev_w);
+            s -= 1;
+        }
+        start_idx = s;
+    }
+
+    for (idx, pl) in playlists.iter().enumerate().skip(start_idx) {
+        let is_active = idx == active_idx;
+        let label = if is_active {
+            format!("[{}]", pl.title)
+        } else {
+            format!(" {} ", pl.title)
+        };
+        let w = label.chars().count() as u16;
+        if cx + w > limit_x && idx > start_idx {
+            break;
+        }
+        state
+            .playlist_chip_hitboxes
+            .push((Rect::new(cx, area.y, w, 1), idx));
+        spans.push(Span::styled(
+            label,
+            Style::default()
+                .fg(if is_active {
+                    Color::Rgb(52, 211, 153)
+                } else {
+                    theme.text_dim
+                })
+                .add_modifier(if is_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ));
+        spans.push(Span::raw(" "));
+        cx = cx.saturating_add(w + 1);
+    }
+    if can_delete && cx + del_pill.chars().count() as u16 <= area.x + area.width {
+        let dw = del_pill.chars().count() as u16;
+        state.playlist_delete_hitbox = Some(Rect::new(cx, area.y, dw, 1));
+        spans.push(Span::styled(
+            del_pill,
+            Style::default()
+                .fg(Color::Rgb(248, 113, 113))
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+        cx = cx.saturating_add(dw + 1);
+    }
+    if cx + hint_w <= area.x + area.width {
+        let pad = (area.x + area.width).saturating_sub(cx + hint_w);
+        spans.push(Span::raw(" ".repeat(pad as usize)));
+        spans.push(Span::styled(
+            right_hint,
+            Style::default().fg(theme.text_dim),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_subscriptions_live_strip(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    live_subs: &[VideoItem],
+) {
+    let pal = *state.base_theme();
+    let focused = state.subs_live_focus;
+    let count = live_subs.len();
+    let cur = state.subs_live_cursor.min(count.saturating_sub(1));
+    state.subs_live_cursor = cur;
+
+    let title = if focused {
+        format!(" ● LIVE NOW ({count}) [◀/▶ Browse · Enter Watch · i Chat · ↓ Uploads] ")
+    } else {
+        format!(" ● LIVE NOW ({count}) [↑ Focus or Click to Watch Live] ")
+    };
+    let blk = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::Rgb(248, 113, 113))
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(if focused {
+            BorderType::Thick
+        } else {
+            BorderType::Rounded
+        })
+        .border_style(Style::default().fg(if focused {
+            Color::Rgb(248, 113, 113)
+        } else {
+            pal.border_idle
+        }));
+    let inner = blk.inner(area);
+    frame.render_widget(blk, area);
+    if inner.width < 16 || inner.height < 3 {
+        return;
+    }
+
+    let max_cards = ((inner.width / 26) as usize).clamp(1, 5);
+    let visible = max_cards.min(count);
+    let scroll_start = if cur >= visible {
+        cur + 1 - visible
+    } else {
+        0
+    };
+    let gap = 1u16;
+    let total_gaps = gap * (visible.saturating_sub(1) as u16);
+    let card_w = (inner.width.saturating_sub(total_gaps)) / (visible as u16);
+    if card_w < 14 {
+        return;
+    }
+
+    for slot in 0..visible {
+        let idx = scroll_start + slot;
+        let Some(v) = live_subs.get(idx) else {
+            break;
+        };
+        let cx = inner.x + (slot as u16) * (card_w + gap);
+        let rect = Rect::new(cx, inner.y, card_w, inner.height);
+        state.subs_live_strip_hitboxes.push((rect, v.id.clone()));
+
+        let is_sel = focused && idx == cur;
+        let bg = if is_sel {
+            Color::Rgb(42, 24, 30)
+        } else {
+            Color::Reset
+        };
+        let viewers = v
+            .view_count
+            .filter(|&n| n > 0)
+            .map(|n| {
+                format!(
+                    " · {} watching",
+                    crate::api::dislike::format_compact_count(n.min(i64::MAX as u64) as i64)
+                )
+            })
+            .unwrap_or_default();
+        let max_c = card_w.saturating_sub(2) as usize;
+        let l1 = Line::from(vec![
+            Span::styled(
+                if is_sel { "▸ ● LIVE" } else { "  ● LIVE" },
+                Style::default()
+                    .fg(Color::Rgb(248, 113, 113))
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                crate::ui::detail::truncate_word_boundary(&viewers, max_c.saturating_sub(8)),
+                Style::default().fg(pal.text_dim).bg(bg),
+            ),
+        ]);
+        let l2 = Line::from(Span::styled(
+            format!(
+                "  {}",
+                crate::ui::detail::truncate_word_boundary(&v.display_uploader(), max_c.saturating_sub(2))
+            ),
+            Style::default()
+                .fg(if is_sel { pal.primary } else { pal.secondary })
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let l3 = Line::from(Span::styled(
+            format!(
+                "  {}",
+                crate::ui::detail::truncate_word_boundary(&v.title, max_c.saturating_sub(2))
+            ),
+            Style::default().fg(pal.text).bg(bg),
+        ));
+        frame.render_widget(
+            Paragraph::new(vec![l1, l2, l3]).style(Style::default().bg(bg)),
+            rect,
+        );
+    }
+}
+
 fn render_video_grid(
     frame: &mut Frame,
     area: Rect,
@@ -1493,7 +1845,9 @@ fn render_video_grid(
             .saturating_sub(inline_new_w + uploader_actual_w + dur_badge.chars().count())
             .max(1);
 
-        let (status_badge, status_color) = if let Some((pos, dur)) = state.progress_map.get(&v.id) {
+        let (status_badge, status_color) = if v.is_members_only {
+            ("[MEMBERS]".to_string(), Color::Rgb(46, 204, 113))
+        } else if let Some((pos, dur)) = state.progress_map.get(&v.id) {
             if *dur > 0.0 && *pos > 1.0 {
                 (format!("{}%", ((pos / dur) * 100.0).round() as u32), card_pal.accent)
             } else if state.is_in_continue_watching(&v.id) {

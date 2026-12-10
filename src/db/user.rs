@@ -826,6 +826,10 @@ pub async fn get_continue_watching(pool: &SqlitePool) -> Result<Vec<VideoItem>> 
             search_snippet: None,
             channel_verified: false,
             yt_rank: None,
+            is_members_only: row.try_get::<i64, _>("is_members_only").unwrap_or(0) != 0,
+            is_short_flag: row.try_get::<i64, _>("is_short").unwrap_or(0) != 0,
+            not_interested_token: None,
+            dont_recommend_channel_token: None,
         })
         .collect())
 }
@@ -919,11 +923,13 @@ pub async fn move_continue_watching_item(
 
     let mut tx = pool.begin().await?;
     for (idx, id) in ids.iter().enumerate() {
-        sqlx::query("UPDATE continue_watching SET queue_order = ? WHERE video_id = ?")
-            .bind((idx + 1) as i64)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE continue_watching SET queue_order = ?, pinned_manually = 1 WHERE video_id = ?",
+        )
+        .bind((idx + 1) as i64)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(true)

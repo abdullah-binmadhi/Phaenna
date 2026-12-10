@@ -44,15 +44,16 @@ pub fn parse_sponsor_segments_json(json_str: &str) -> Result<Vec<SponsorSegment>
         .filter_map(|p| {
             let start = p.segment[0].max(0.0);
             let end = p.segment[1];
-            if !start.is_finite() || !end.is_finite() || end <= start + 0.25 {
+            let is_poi = p.action_type == "poi" || p.category == "poi_highlight";
+            if !start.is_finite() || !end.is_finite() || (!is_poi && end <= start + 0.25) {
                 return None;
             }
             Some(SponsorSegment {
                 uuid: p.uuid,
                 category: p.category,
-                action_type: p.action_type,
+                action_type: if is_poi { "poi".to_string() } else { p.action_type },
                 start_time: start,
-                end_time: end,
+                end_time: end.max(start),
                 video_duration: p.video_duration,
             })
         })
@@ -75,7 +76,7 @@ pub async fn fetch_sponsor_segments(
         return Ok(Vec::new());
     }
 
-    let cats_json = r#"["sponsor","selfpromo","interaction","intro","outro","preview","music_offtopic","filler"]"#;
+    let cats_json = r#"["sponsor","selfpromo","interaction","intro","outro","preview","music_offtopic","filler","poi_highlight"]"#;
     let resp = client
         .get(SPONSORBLOCK_API)
         .query(&[("videoID", clean_id), ("categories", cats_json)])
@@ -148,12 +149,23 @@ pub fn to_db_rows(_video_id: &str, segments: &[SponsorSegment]) -> Vec<SponsorSe
         .collect()
 }
 
+pub fn find_highlight_timestamp(segments: &[SponsorSegment]) -> Option<f64> {
+    segments
+        .iter()
+        .find(|s| s.category == "poi_highlight" || s.action_type == "poi")
+        .map(|s| s.start_time)
+}
+
 pub fn from_db_rows(rows: &[SponsorSegmentRow]) -> Vec<SponsorSegment> {
     rows.iter()
         .map(|r| SponsorSegment {
             uuid: r.segment_uuid.clone(),
             category: r.category.clone(),
-            action_type: "skip".to_string(),
+            action_type: if r.category == "poi_highlight" {
+                "poi".to_string()
+            } else {
+                "skip".to_string()
+            },
             start_time: r.start_secs,
             end_time: r.end_secs,
             video_duration: 0.0,
@@ -171,6 +183,7 @@ pub fn category_label(category: &str) -> &'static str {
         "preview" => "Preview / Recap",
         "music_offtopic" => "Non-Music Section",
         "filler" => "Filler Tangent",
+        "poi_highlight" => "Highlight (POI)",
         _ => "Segment",
     }
 }
@@ -214,6 +227,12 @@ mod tests {
         assert_eq!(segs.len(), 3);
         assert_eq!(segs[0].uuid, "uuid-1"); // Sorted by start_time
         assert_eq!(segs[1].uuid, "uuid-2");
+        assert_eq!(find_highlight_timestamp(&segs), Some(300.0));
+
+        // Real SponsorBlock poi_highlight has start == end
+        let poi_eq = r#"[{"segment":[258.5,258.5],"UUID":"poi-1","category":"poi_highlight","actionType":"poi"}]"#;
+        let parsed_poi = parse_sponsor_segments_json(poi_eq).expect("parse poi");
+        assert_eq!(find_highlight_timestamp(&parsed_poi), Some(258.5));
 
         let sponsor_only =
             filter_segments_for_mode_with_outro(&segs, SponsorBlockMode::SponsorOnly, false);
