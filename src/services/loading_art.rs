@@ -119,6 +119,7 @@ fn build_shuffled_deck(count: usize, last_shown: Option<usize>, seed: u64) -> Ve
     deck
 }
 
+#[allow(dead_code)]
 fn draw_from_deck_file(path: &Path, count: usize, seed: u64) -> usize {
     if count == 0 {
         return 0;

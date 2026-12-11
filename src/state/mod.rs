@@ -2127,6 +2127,8 @@ pub struct AppState {
     pub sponsor_skips_session: u32,
     pub live_playback: LivePlaybackControlState,
     pub stream_ladder_cache: HashMap<String, ResolvedStreamLadder>,
+    pub prefetch_focus_candidate: Option<(String, Instant)>,
+    pub prefetch_in_flight: Option<String>,
     pub overlay_comments: Vec<crate::api::innertube::VideoComment>,
     pub overlay_comment_params: Option<String>,
     pub overlay_comments_video_id: Option<String>,
@@ -2412,6 +2414,8 @@ impl AppState {
             sponsor_skips_session: 0,
             live_playback: init_live_playback,
             stream_ladder_cache: HashMap::new(),
+            prefetch_focus_candidate: None,
+            prefetch_in_flight: None,
             overlay_comments: Vec::new(),
             overlay_comment_params: None,
             overlay_comments_video_id: None,
@@ -2875,6 +2879,93 @@ impl AppState {
         self.live_playback
             .telemetry_history
             .push_event(self.active_playback_pos, kind, summary);
+    }
+
+    /// Store a resolved stream ladder under both raw and `RD`-stripped keys while keeping
+    /// the in-memory cache strictly bounded (max 64 entries, evicting oldest down to 48).
+    pub fn cache_stream_ladder(&mut self, video_id: &str, ladder: ResolvedStreamLadder) {
+        let clean = video_id.trim_start_matches("RD").to_string();
+        self.stream_ladder_cache
+            .insert(video_id.to_string(), ladder.clone());
+        self.stream_ladder_cache.insert(clean, ladder);
+        if self.stream_ladder_cache.len() > 64 {
+            let mut entries: Vec<(String, i64)> = self
+                .stream_ladder_cache
+                .iter()
+                .map(|(k, v)| (k.clone(), v.resolved_at_unix))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let remove_n = entries.len().saturating_sub(48);
+            for (k, _) in entries.into_iter().take(remove_n) {
+                self.stream_ladder_cache.remove(&k);
+            }
+        }
+    }
+
+    /// Debounced focused-card stream-ladder prefetch (750 ms settle, single in-flight cap).
+    /// Skips UltraSaver mode, active overlays, active playback, livestreams, and already-fresh entries.
+    pub fn poll_focused_stream_prefetch(
+        &mut self,
+        now: Instant,
+        now_unix: i64,
+    ) -> Option<String> {
+        if self.config.network_mode == crate::config::NetworkMode::UltraSaver
+            || self.overlay != ActiveOverlay::None
+            || self.prefetch_in_flight.is_some()
+            || self.has_live_ipc()
+        {
+            return None;
+        }
+
+        let focused = match self.screen {
+            Screen::Home => {
+                let is_non_video_tab = self
+                    .categories
+                    .get(self.active_category)
+                    .is_some_and(|(cat, _)| *cat == Category::Music);
+                if is_non_video_tab {
+                    None
+                } else {
+                    self.current_home_video()
+                }
+            }
+            Screen::Channel => self.channel_videos.get(self.channel_cursor).cloned(),
+            Screen::Detail => None,
+        };
+
+        let Some(video) = focused else {
+            self.prefetch_focus_candidate = None;
+            return None;
+        };
+        if video.id.is_empty() || video.is_live_stream() {
+            self.prefetch_focus_candidate = None;
+            return None;
+        }
+        let clean_id = video.clean_id().to_string();
+        let already_fresh = self
+            .stream_ladder_cache
+            .get(&video.id)
+            .or_else(|| self.stream_ladder_cache.get(&clean_id))
+            .is_some_and(|l| l.is_fresh(now_unix));
+        if already_fresh {
+            self.prefetch_focus_candidate = None;
+            return None;
+        }
+
+        match &self.prefetch_focus_candidate {
+            Some((prev_id, settled_at)) if prev_id == &video.id => {
+                if now.saturating_duration_since(*settled_at) >= Duration::from_millis(750) {
+                    self.prefetch_in_flight = Some(video.id.clone());
+                    self.prefetch_focus_candidate = None;
+                    return Some(video.id);
+                }
+                None
+            }
+            _ => {
+                self.prefetch_focus_candidate = Some((video.id, now));
+                None
+            }
+        }
     }
 
     pub fn record_telemetry_sample_if_due(&mut self) {
@@ -4317,6 +4408,7 @@ pub enum SearchHit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ManualToggle {
     SuperRes,
     GovernorMode,
@@ -4332,6 +4424,7 @@ pub enum ManualToggle {
     DemuxerCache,
 }
 
+#[allow(dead_code)]
 impl ManualToggle {
     pub const STREAMLINED_7: [Self; 7] = [
         Self::SuperRes,
@@ -5086,82 +5179,73 @@ pub fn active_modal_rect_for(
     is_lite: bool,
 ) -> Option<Rect> {
     use crate::config::ModalProportion;
-    let (px, py) = match overlay {
-        ActiveOverlay::None => return None,
-        ActiveOverlay::Search => return Some(frame_area),
-        ActiveOverlay::Login => {
-            return Some(match proportion {
-                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 72, 116, 24, 30),
-                ModalProportion::Balanced => {
-                    clamped_centered_rect(frame_area, 4, 2, 72, 130, 24, 34)
-                }
-                ModalProportion::Classic => centered_rect(84, 78, frame_area),
-            })
-        }
-        ActiveOverlay::Filter => {
-            return Some(match proportion {
-                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 68, 86, 18, 20),
-                ModalProportion::Balanced => {
-                    clamped_centered_rect(frame_area, 4, 2, 68, 96, 18, 22)
-                }
-                ModalProportion::Classic => centered_rect(64, 66, frame_area),
-            })
-        }
+    match overlay {
+        ActiveOverlay::None => None,
+        ActiveOverlay::Search => Some(frame_area),
+        ActiveOverlay::Login => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 72, 116, 24, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 72, 130, 24, 34),
+            ModalProportion::Classic => centered_rect(84, 78, frame_area),
+        }),
+        ActiveOverlay::Filter => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 68, 86, 18, 20),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 68, 96, 18, 22),
+            ModalProportion::Classic => centered_rect(64, 66, frame_area),
+        }),
         ActiveOverlay::PlayOptions => {
-            return Some(play_options_modal_rect_for(frame_area, proportion, is_lite))
+            Some(play_options_modal_rect_for(frame_area, proportion, is_lite))
         }
-        ActiveOverlay::Settings => {
-            return Some(settings_modal_rect_for(frame_area, proportion, is_lite))
-        }
-        ActiveOverlay::MusicSettings => {
-            return Some(match proportion {
-                ModalProportion::Fitted => {
-                    clamped_centered_rect(frame_area, 4, 2, 78, 104, 20, 25)
-                }
-                ModalProportion::Balanced => {
-                    clamped_centered_rect(frame_area, 4, 2, 78, 116, 20, 29)
-                }
-                ModalProportion::Classic => centered_rect(72, 72, frame_area),
-            })
-        }
-        ActiveOverlay::MusicEq => (84, 78),
-        ActiveOverlay::MusicAlbum => (88, 86),
-        ActiveOverlay::Help => return Some(help_modal_rect(frame_area)),
-        ActiveOverlay::Analytics => (94, 90),
-        ActiveOverlay::Calendar => (90, 84),
-        ActiveOverlay::Remote => {
-            return Some(match proportion {
-                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 60, 78, 22, 30),
-                ModalProportion::Balanced => {
-                    clamped_centered_rect(frame_area, 4, 2, 60, 90, 22, 34)
-                }
-                ModalProportion::Classic => centered_rect(64, 78, frame_area),
-            })
-        }
-        ActiveOverlay::Cast => {
-            return Some(match proportion {
-                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 84, 16, 22),
-                ModalProportion::Balanced => {
-                    clamped_centered_rect(frame_area, 4, 2, 64, 96, 16, 26)
-                }
-                ModalProportion::Classic => centered_rect(68, 60, frame_area),
-            })
-        }
-        ActiveOverlay::Download => return Some(download_modal_rect(frame_area)),
-        ActiveOverlay::PlaylistPicker => {
-            return Some(match proportion {
-                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 86, 16, 24),
-                ModalProportion::Balanced => {
-                    clamped_centered_rect(frame_area, 4, 2, 64, 98, 16, 28)
-                }
-                ModalProportion::Classic => centered_rect(64, 62, frame_area),
-            })
-        }
-        ActiveOverlay::Update => (78, 74),
-        ActiveOverlay::ConfirmQuit => return Some(confirm_quit_modal_rect(frame_area)),
-        ActiveOverlay::ModePicker => return Some(mode_picker_modal_rect(frame_area)),
-    };
-    Some(centered_rect(px, py, frame_area))
+        ActiveOverlay::Settings => Some(settings_modal_rect_for(frame_area, proportion, is_lite)),
+        ActiveOverlay::MusicSettings => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 78, 104, 20, 25),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 78, 116, 20, 29),
+            ModalProportion::Classic => centered_rect(72, 72, frame_area),
+        }),
+        ActiveOverlay::MusicEq => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 84, 128, 24, 32),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 84, 142, 24, 36),
+            ModalProportion::Classic => centered_rect(84, 78, frame_area),
+        }),
+        ActiveOverlay::MusicAlbum => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 88, 136, 24, 36),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 88, 150, 24, 40),
+            ModalProportion::Classic => centered_rect(88, 86, frame_area),
+        }),
+        ActiveOverlay::Help => Some(help_modal_rect(frame_area)),
+        ActiveOverlay::Analytics => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 92, 116, 22, 26),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 92, 134, 24, 32),
+            ModalProportion::Classic => centered_rect(94, 90, frame_area),
+        }),
+        ActiveOverlay::Calendar => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 92, 142, 24, 36),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 92, 156, 24, 40),
+            ModalProportion::Classic => centered_rect(90, 84, frame_area),
+        }),
+        ActiveOverlay::Remote => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 60, 78, 22, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 60, 90, 22, 34),
+            ModalProportion::Classic => centered_rect(64, 78, frame_area),
+        }),
+        ActiveOverlay::Cast => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 84, 16, 22),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 96, 16, 26),
+            ModalProportion::Classic => centered_rect(68, 60, frame_area),
+        }),
+        ActiveOverlay::Download => Some(download_modal_rect(frame_area)),
+        ActiveOverlay::PlaylistPicker => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 86, 16, 24),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 98, 16, 28),
+            ModalProportion::Classic => centered_rect(64, 62, frame_area),
+        }),
+        ActiveOverlay::Update => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 94, 136, 24, 34),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 94, 150, 24, 38),
+            ModalProportion::Classic => centered_rect(78, 74, frame_area),
+        }),
+        ActiveOverlay::ConfirmQuit => Some(confirm_quit_modal_rect(frame_area)),
+        ActiveOverlay::ModePicker => Some(mode_picker_modal_rect(frame_area)),
+    }
 }
 
 /// Exact bounds of active modal overlay using default proportion and Savage mode.
@@ -5423,6 +5507,11 @@ mod tests {
             (ActiveOverlay::PlaylistPicker, (86, 24), (98, 28)),
             (ActiveOverlay::MusicSettings, (104, 25), (116, 29)),
             (ActiveOverlay::Login, (116, 30), (130, 34)),
+            (ActiveOverlay::MusicEq, (128, 32), (142, 36)),
+            (ActiveOverlay::MusicAlbum, (136, 36), (150, 40)),
+            (ActiveOverlay::Analytics, (116, 26), (134, 32)),
+            (ActiveOverlay::Calendar, (142, 36), (156, 40)),
+            (ActiveOverlay::Update, (136, 34), (150, 38)),
         ] {
             let r_fit =
                 active_modal_rect_for(macos_kitty, overlay, ModalProportion::Fitted, false)
@@ -5440,6 +5529,109 @@ mod tests {
                 "Classic should remain spacious on {overlay:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_focused_stream_prefetch_debounce_guards_and_cache_cap() {
+        use crate::api::ytdlp::ResolvedStreamLadder;
+        use crate::config::NetworkMode;
+
+        let mut st = AppState::new(Config::default());
+        let vid = VideoItem {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Prefetch Target".into(),
+            duration: Some(212),
+            ..Default::default()
+        };
+        if let Some((_, rec)) = st
+            .categories
+            .iter_mut()
+            .find(|(c, _)| *c == Category::Recommended)
+        {
+            rec.push(vid.clone());
+        }
+        st.active_category = 1;
+        st.category_cursors[1] = 0;
+
+        let t0 = Instant::now();
+        let now_ts = 1_800_000_000i64;
+        // Initial observation arms the 750ms debounce timer without firing
+        assert_eq!(st.poll_focused_stream_prefetch(t0, now_ts), None);
+        // Before 750ms -> still None
+        assert_eq!(
+            st.poll_focused_stream_prefetch(t0 + Duration::from_millis(500), now_ts),
+            None
+        );
+        // At >= 750ms -> fires once and locks prefetch_in_flight
+        assert_eq!(
+            st.poll_focused_stream_prefetch(t0 + Duration::from_millis(800), now_ts),
+            Some("dQw4w9WgXcQ".to_string())
+        );
+        // Second call while in-flight -> skipped
+        assert_eq!(
+            st.poll_focused_stream_prefetch(t0 + Duration::from_secs(2), now_ts),
+            None
+        );
+
+        // Once cached as fresh and in-flight cleared -> skipped
+        st.prefetch_in_flight = None;
+        st.cache_stream_ladder(
+            "dQw4w9WgXcQ",
+            ResolvedStreamLadder {
+                video_id: "dQw4w9WgXcQ".into(),
+                resolved_at_unix: now_ts,
+                video_variants: Vec::new(),
+                audio_variants: Vec::new(),
+                preferred_sub_url: None,
+                subtitles: Vec::new(),
+            },
+        );
+        assert_eq!(
+            st.poll_focused_stream_prefetch(t0 + Duration::from_secs(3), now_ts),
+            None
+        );
+
+        // UltraSaver mode disables prefetch completely
+        st.stream_ladder_cache.clear();
+        st.config.network_mode = NetworkMode::UltraSaver;
+        assert_eq!(st.poll_focused_stream_prefetch(t0, now_ts), None);
+        assert_eq!(
+            st.poll_focused_stream_prefetch(t0 + Duration::from_secs(5), now_ts),
+            None
+        );
+
+        // Livestream cards are never prefetched
+        st.config.network_mode = NetworkMode::Normal;
+        if let Some((_, rec)) = st
+            .categories
+            .iter_mut()
+            .find(|(c, _)| *c == Category::Recommended)
+        {
+            rec[0].is_live = Some(true);
+        }
+        assert_eq!(st.poll_focused_stream_prefetch(t0, now_ts), None);
+        assert_eq!(
+            st.poll_focused_stream_prefetch(t0 + Duration::from_secs(5), now_ts),
+            None
+        );
+
+        // Bounded cache eviction keeps stream_ladder_cache <= 64 entries
+        for i in 0..80 {
+            let id = format!("vid_{i:03}");
+            st.cache_stream_ladder(
+                &id,
+                ResolvedStreamLadder {
+                    video_id: id.clone(),
+                    resolved_at_unix: now_ts + i as i64,
+                    video_variants: Vec::new(),
+                    audio_variants: Vec::new(),
+                    preferred_sub_url: None,
+                    subtitles: Vec::new(),
+                },
+            );
+        }
+        assert!(st.stream_ladder_cache.len() <= 64);
+        assert!(st.stream_ladder_cache.contains_key("vid_079"));
     }
 
     #[test]

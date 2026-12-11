@@ -1,6 +1,7 @@
 //! Phaenna v1.0.0 — Zero-Lag Native Rust Terminal Video Theatre.
 
 mod api;
+mod app;
 mod config;
 mod db;
 mod error;
@@ -23,7 +24,7 @@ use crate::api::innertube::{
 };
 use crate::api::player::{
     build_karaoke_audio_filter_chain, build_mpv_audio_filter_chain, build_music_audio_filter_chain,
-    cached_dependencies, classify_player_crash_stderr, detect_dependencies, ipc_socket_path,
+    cached_dependencies, classify_player_crash_stderr, ipc_socket_path,
     register_owned_player_process, spawn_player, terminate_owned_player_processes,
     unregister_owned_player_process, youtube_watch_url, KaraokeAudioDsp, PlayOptions, TerminalBoxVo,
 };
@@ -131,7 +132,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 /// Returns `true` when running directly inside Ghostty / libghostty (not multiplexed inside
 /// `tmux` or GNU `screen`), where the Kitty graphics protocol is natively supported even on
 /// Windows where `ratatui-image` cannot query stdio and falls back to half-blocks.
-fn should_force_ghostty_kitty(
+pub(crate) fn should_force_ghostty_kitty(
     term_program: Option<&str>,
     term: Option<&str>,
     in_tmux: bool,
@@ -284,30 +285,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     if let Some(cmd) = cli.command {
         match cmd {
             Commands::Doctor => {
-                let d = detect_dependencies();
-                println!(
-                    "Phaenna v{} ({})",
-                    crate::services::updater::short_version(),
-                    env!("PHAENNA_GIT_SHA")
-                );
-                println!("  mpv      : {}", if d.has_mpv { "READY" } else { "MISSING (install mpv)" });
-                println!("  yt-dlp   : {}", if d.has_ytdlp { "READY" } else { "MISSING (install yt-dlp)" });
-                println!(
-                    "  deno     : {}",
-                    if d.has_deno {
-                        "READY"
-                    } else {
-                        "MISSING (recommended for yt-dlp YouTube JS challenges)"
-                    }
-                );
-                println!("  ffmpeg   : {}", if d.has_ffmpeg { "READY" } else { "MISSING (install ffmpeg)" });
-                println!(
-                    "  Sign-In  : {}",
-                    match d.popup_browser {
-                        Some(b) => format!("READY ({b} Popup + Cookie Import + OAuth PKCE)"),
-                        None => "READY (Cookie Import + OAuth PKCE; install Firefox or Chromium for Popup)".to_string(),
-                    }
-                );
+                app::doctor::run_doctor();
                 return Ok(());
             }
             Commands::Remote { port } => {
@@ -604,6 +582,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 needs_redraw = true;
             }
         }
+
+        // Debounced focused-card stream prefetch (750 ms settle, single in-flight cap)
+        app::prefetch::maybe_spawn_focused_prefetch(&mut state, Instant::now(), now_unix(), &tx);
 
         // Advance karaoke lyric sweep smoothly when synced lyrics or Stage countdown are visible
         let in_music_tab = state
@@ -2363,9 +2344,7 @@ async fn handle_app_message(
             ladder,
         } => {
             if let Some(lad) = ladder {
-                let clean = video_id.trim_start_matches("RD").to_string();
-                state.stream_ladder_cache.insert(video_id.clone(), lad.clone());
-                state.stream_ladder_cache.insert(clean, lad);
+                state.cache_stream_ladder(&video_id, lad);
             }
             if state
                 .detail_video
@@ -2494,13 +2473,25 @@ async fn handle_app_message(
                 .unwrap_or(false)
             {
                 state.detail_metadata_loading = false;
+                let has_synopsis = state
+                    .detail_video
+                    .as_ref()
+                    .and_then(|v| v.description.as_deref())
+                    .is_some_and(|d| !d.is_empty());
+                let clean = video_id.trim_start_matches("RD");
+                let has_ladder = state.stream_ladder_cache.contains_key(&video_id)
+                    || state.stream_ladder_cache.contains_key(clean);
+                if !has_synopsis && !has_ladder {
+                    state.show_toast(
+                        "Stream details failed — press [r] to retry or run 'phaenna doctor'",
+                    );
+                }
             }
         }
         AppMessage::StreamLadderResolved { video_id, ladder } => {
-            let clean = video_id.trim_start_matches("RD").to_string();
             let subs = ladder.subtitles.clone();
-            state.stream_ladder_cache.insert(video_id.clone(), ladder.clone());
-            state.stream_ladder_cache.insert(clean, ladder);
+            state.cache_stream_ladder(&video_id, ladder);
+            app::prefetch::finish_prefetch_flight(state, &video_id);
             if state.has_live_ipc()
                 && !state.live_playback.is_local_file
                 && !subs.is_empty()
@@ -2511,6 +2502,9 @@ async fn handle_app_message(
                     state.log_studio_event("SUBS", format!("Attached {added} subtitle track(s)"));
                 }
             }
+        }
+        AppMessage::StreamLadderPrefetchDone { video_id } => {
+            app::prefetch::finish_prefetch_flight(state, &video_id);
         }
         AppMessage::LiveSubtitlesLoaded {
             video_id,
@@ -4420,28 +4414,42 @@ fn open_detail_for_video(
             .await;
     });
 
-    let cookies = state.config.cookies_path().ok();
-    let force_ipv4 = state.config.force_ipv4;
-    let tx_d = tx.clone();
-    let id_d = vid_id.clone();
-    tokio::spawn(async move {
-        if let Some((full_item, subs, ladder)) =
-            fetch_video_details_with_ladder(cookies.as_deref(), &id_d, force_ipv4).await
-        {
-            let _ = tx_d
-                .send(AppMessage::VideoDetailsLoaded {
-                    video_id: id_d,
-                    item: full_item,
-                    subtitles: subs,
-                    ladder,
-                })
-                .await;
-        } else {
-            let _ = tx_d
-                .send(AppMessage::VideoDetailsFailed { video_id: id_d })
-                .await;
+    let now_ts = now_unix();
+    let clean_vid = vid_id.trim_start_matches("RD");
+    let cached_ladder = state
+        .stream_ladder_cache
+        .get(&vid_id)
+        .or_else(|| state.stream_ladder_cache.get(clean_vid))
+        .filter(|l| l.is_fresh(now_ts))
+        .cloned();
+    if let Some(ref lad) = cached_ladder {
+        if !lad.subtitles.is_empty() {
+            state.detail_subtitles = lad.subtitles.clone();
         }
-    });
+    } else {
+        let cookies = state.config.cookies_path().ok();
+        let force_ipv4 = state.config.force_ipv4;
+        let tx_d = tx.clone();
+        let id_d = vid_id.clone();
+        tokio::spawn(async move {
+            if let Some((full_item, subs, ladder)) =
+                fetch_video_details_with_ladder(cookies.as_deref(), &id_d, force_ipv4).await
+            {
+                let _ = tx_d
+                    .send(AppMessage::VideoDetailsLoaded {
+                        video_id: id_d,
+                        item: full_item,
+                        subtitles: subs,
+                        ladder,
+                    })
+                    .await;
+            } else {
+                let _ = tx_d
+                    .send(AppMessage::VideoDetailsFailed { video_id: id_d })
+                    .await;
+            }
+        });
+    }
 
     let c_sb = client.clone();
     let p_sb = pool.clone();
@@ -13645,25 +13653,22 @@ async fn handle_mouse_event(
                     apply_analysis_hit(hit, state, pool, tx, client).await;
                     return true;
                 }
-                if let Some(modal) =
-                    crate::state::active_modal_rect(frame_area, ActiveOverlay::Analytics)
-                {
+                if let Some(modal) = crate::state::active_modal_rect_for(
+                    frame_area,
+                    ActiveOverlay::Analytics,
+                    state.config.modal_proportion,
+                    state.is_lite_mode(),
+                ) {
                     if !in_rect(modal) {
                         state.overlay = ActiveOverlay::None;
+                        state.kitty_flush_needed = true;
                         return true;
                     }
                 }
             }
-            if matches!(mouse.kind, MouseEventKind::ScrollUp) {
-                state.help_scroll = state.help_scroll.saturating_sub(3);
-                return true;
-            }
-            if matches!(mouse.kind, MouseEventKind::ScrollDown) {
-                state.help_scroll = (state.help_scroll + 3).min(state.help_max_scroll);
-                return true;
-            }
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
                 state.overlay = ActiveOverlay::None;
+                state.kitty_flush_needed = true;
                 return true;
             }
             if matches!(mouse.kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollUp) {
@@ -13706,9 +13711,12 @@ async fn handle_mouse_event(
                     apply_album_popup_hit(hit, state, pool, tx, client).await;
                     return true;
                 }
-                if let Some(modal) =
-                    crate::state::active_modal_rect(frame_area, ActiveOverlay::MusicAlbum)
-                {
+                if let Some(modal) = crate::state::active_modal_rect_for(
+                    frame_area,
+                    ActiveOverlay::MusicAlbum,
+                    state.config.modal_proportion,
+                    state.is_lite_mode(),
+                ) {
                     if !in_rect(modal) {
                         state.overlay = ActiveOverlay::None;
                         state.kitty_flush_needed = true;
@@ -13791,9 +13799,12 @@ async fn handle_mouse_event(
                         return true;
                     }
                 }
-                if let Some(modal) =
-                    crate::state::active_modal_rect(frame_area, ActiveOverlay::MusicAlbum)
-                {
+                if let Some(modal) = crate::state::active_modal_rect_for(
+                    frame_area,
+                    ActiveOverlay::MusicAlbum,
+                    state.config.modal_proportion,
+                    state.is_lite_mode(),
+                ) {
                     if !in_rect(modal) {
                         state.overlay = ActiveOverlay::None;
                         state.kitty_flush_needed = true;
@@ -13855,9 +13866,12 @@ async fn handle_mouse_event(
                     apply_music_eq_hit(hit, state);
                     return true;
                 }
-                if let Some(modal) =
-                    crate::state::active_modal_rect(frame_area, ActiveOverlay::MusicEq)
-                {
+                if let Some(modal) = crate::state::active_modal_rect_for(
+                    frame_area,
+                    ActiveOverlay::MusicEq,
+                    state.config.modal_proportion,
+                    state.is_lite_mode(),
+                ) {
                     if !in_rect(modal) {
                         state.music.eq.save_editing = false;
                         state.overlay = ActiveOverlay::None;
@@ -14019,9 +14033,12 @@ async fn handle_mouse_event(
                         }
                     }
                     if let Some(vid) = state.calendar_preview_video.clone() {
-                        if let Some(modal) =
-                            crate::state::active_modal_rect(frame_area, ActiveOverlay::Calendar)
-                        {
+                        if let Some(modal) = crate::state::active_modal_rect_for(
+                            frame_area,
+                            ActiveOverlay::Calendar,
+                            state.config.modal_proportion,
+                            state.is_lite_mode(),
+                        ) {
                             if in_rect(modal) {
                                 state.open_video_context_menu(vid, mouse.column, mouse.row);
                                 return true;
@@ -14029,6 +14046,7 @@ async fn handle_mouse_event(
                         }
                     }
                     state.overlay = ActiveOverlay::None;
+                    state.kitty_flush_needed = true;
                     return true;
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -14102,11 +14120,15 @@ async fn handle_mouse_event(
                         }
                         return true;
                     }
-                    if let Some(modal) =
-                        crate::state::active_modal_rect(frame_area, ActiveOverlay::Calendar)
-                    {
+                    if let Some(modal) = crate::state::active_modal_rect_for(
+                        frame_area,
+                        ActiveOverlay::Calendar,
+                        state.config.modal_proportion,
+                        state.is_lite_mode(),
+                    ) {
                         if !in_rect(modal) {
                             state.overlay = ActiveOverlay::None;
+                            state.kitty_flush_needed = true;
                             return true;
                         }
                     }
@@ -14497,9 +14519,12 @@ async fn handle_mouse_event(
                         state.close_update_modal();
                         return true;
                     }
-                    if let Some(modal) =
-                        crate::state::active_modal_rect(frame_area, ActiveOverlay::Update)
-                    {
+                    if let Some(modal) = crate::state::active_modal_rect_for(
+                        frame_area,
+                        ActiveOverlay::Update,
+                        state.config.modal_proportion,
+                        state.is_lite_mode(),
+                    ) {
                         if !in_rect(modal) {
                             state.close_update_modal();
                             return true;

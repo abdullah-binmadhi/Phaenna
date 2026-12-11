@@ -1165,7 +1165,6 @@ fn weekday_short(idx: usize) -> &'static str {
 }
 
 #[cfg(test)]
-fn _keep_test_anchor_unused() {}
 pub async fn compute_user_analytics(pool: &SqlitePool) -> Result<UserAnalytics> {
     compute_user_analytics_with_options(pool, AnalysisRange::AllTime, false, 60).await
 }

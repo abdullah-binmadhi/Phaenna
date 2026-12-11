@@ -131,7 +131,17 @@ pub fn render_analytics_modal(frame: &mut Frame, state: &mut AppState) {
     state.analysis_hitboxes.clear();
 
     let theme = state.base_theme();
-    let area = snug_analysis_rect(frame.area(), state.analysis_tab, &state.analytics);
+    let area = if state.config.modal_proportion == crate::config::ModalProportion::Fitted {
+        snug_analysis_rect(frame.area(), state.analysis_tab, &state.analytics)
+    } else {
+        crate::state::active_modal_rect_for(
+            frame.area(),
+            crate::state::ActiveOverlay::Analytics,
+            state.config.modal_proportion,
+            state.is_lite_mode(),
+        )
+        .unwrap_or_else(|| snug_analysis_rect(frame.area(), state.analysis_tab, &state.analytics))
+    };
     frame.render_widget(Clear, area);
 
     let outer = Block::default()

@@ -4,7 +4,7 @@
 
 use crate::db::cache::format_duration_secs;
 use crate::services::calendar::{bucket_videos_by_week, CalendarDayEntry};
-use crate::state::{active_modal_rect, centered_rect, ActiveOverlay, AppState, CalendarHit};
+use crate::state::{active_modal_rect_for, centered_rect, ActiveOverlay, AppState, CalendarHit};
 use crate::ui::components::cover::{render_thumbnail_cover, unix_now_secs};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -21,8 +21,13 @@ pub fn render_calendar_modal(frame: &mut Frame, state: &mut AppState) {
     state.calendar_preview_video = None;
 
     let theme = *state.base_theme();
-    let area = active_modal_rect(frame.area(), ActiveOverlay::Calendar)
-        .unwrap_or_else(|| centered_rect(90, 84, frame.area()));
+    let area = active_modal_rect_for(
+        frame.area(),
+        ActiveOverlay::Calendar,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    )
+    .unwrap_or_else(|| centered_rect(90, 84, frame.area()));
     frame.render_widget(Clear, area);
 
     let outer = Block::default()

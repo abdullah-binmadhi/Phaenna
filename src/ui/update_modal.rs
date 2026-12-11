@@ -8,7 +8,7 @@
 use crate::services::updater::{
     default_current_release_notes, short_sha, simplify_release_notes, COMMUNITY_SHOUTOUTS,
 };
-use crate::state::{active_modal_rect, ActiveOverlay, AppState, UpdateModalPhase};
+use crate::state::{active_modal_rect_for, ActiveOverlay, AppState, UpdateModalPhase};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
@@ -457,8 +457,13 @@ pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
     let active_tab = state.update_modal_tab % 2;
     let scroll = state.update_modal_scroll;
     let theme = state.base_theme();
-    let area = active_modal_rect(frame.area(), ActiveOverlay::Update)
-        .unwrap_or_else(|| crate::state::centered_rect(78, 74, frame.area()));
+    let area = active_modal_rect_for(
+        frame.area(),
+        ActiveOverlay::Update,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    )
+    .unwrap_or_else(|| crate::state::centered_rect(78, 74, frame.area()));
     frame.render_widget(Clear, area);
 
     let derived_phase = state.update_modal_phase.clone().or_else(|| {
@@ -1064,7 +1069,7 @@ mod tests {
         // Verify all 12 showcase slides (Popup & Studio Size as #1 + all 11 retained slides)
         // and all 14 gallery pager hitboxes render cleanly.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.5.0".to_string(), default_current_release_notes());
+        st.open_post_update_welcome("v2.5.2".to_string(), default_current_release_notes());
         for (idx, expected_title) in [
             (0, "Preview 1/12"),
             (1, "Preview 2/12"),
@@ -1091,5 +1096,19 @@ mod tests {
                 "all 14 gallery pager hitboxes should be populated"
             );
         }
+
+        // Verify Update modal renders cleanly inside Fitted 136x34 on a 220x64 macOS Kitty viewport
+        let mut mac_term = Terminal::new(TestBackend::new(220, 64)).unwrap();
+        st.update_modal_preview_idx = 0;
+        mac_term.draw(|f| render_update_modal(f, &mut st)).unwrap();
+        let mac_text: String = mac_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(mac_text.contains("Preview 1/12"));
+        assert!(mac_text.contains("Popup & Studio Size"));
     }
 }

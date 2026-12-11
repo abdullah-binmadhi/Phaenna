@@ -97,6 +97,9 @@ pub enum AppMessage {
         video_id: String,
         ladder: ResolvedStreamLadder,
     },
+    StreamLadderPrefetchDone {
+        video_id: String,
+    },
     LiveSubtitlesLoaded {
         video_id: String,
         subtitles: Vec<SubtitleTrack>,

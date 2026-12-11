@@ -259,6 +259,7 @@ pub fn cached_dependencies() -> &'static DependencyStatus {
 }
 
 /// Returns whether standalone `mpv` is installed on the host.
+#[allow(dead_code)]
 pub fn is_player_installed(_player: Player) -> bool {
     cached_dependencies().has_mpv
 }

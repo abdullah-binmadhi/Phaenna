@@ -6887,7 +6887,7 @@ mod tests {
     async fn test_live_chat_network_smoke() {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
-            .user_agent("phaenna/2.5.0")
+            .user_agent("phaenna/2.5.2")
             .build()
             .unwrap();
         let search = search_innertube(&client, None, "live gaming", Some("EgJAAQ%3D%3D"), None)

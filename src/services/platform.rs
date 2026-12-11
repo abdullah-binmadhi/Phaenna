@@ -313,6 +313,7 @@ fn mem_bytes_to_gb(mem_bytes: Option<u64>) -> Option<u32> {
 }
 
 /// Parse macOS CPU brand string (`sysctl -n machdep.cpu.brand_string`) into `DeviceProfile`.
+#[allow(dead_code)]
 pub fn parse_macos_chip_profile(
     brand: &str,
     mem_bytes: Option<u64>,
@@ -615,6 +616,7 @@ pub fn parse_mpv_capabilities(
 }
 
 /// Parse `pmset -g batt` stdout into `(on_battery, battery_pct)`.
+#[allow(dead_code)]
 pub fn parse_macos_pmset_batt(out: &str) -> (bool, Option<u8>) {
     let lower = out.to_ascii_lowercase();
     let on_battery = lower.contains("'battery power'");
@@ -630,6 +632,7 @@ pub fn parse_macos_pmset_batt(out: &str) -> (bool, Option<u8>) {
 }
 
 /// Parse `pmset -g therm` stdout into `ThermalLevel`.
+#[allow(dead_code)]
 pub fn parse_macos_pmset_therm(out: &str) -> ThermalLevel {
     let lower = out.to_ascii_lowercase();
     if lower.contains("no thermal warning") {

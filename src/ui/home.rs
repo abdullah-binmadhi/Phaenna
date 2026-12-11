@@ -374,6 +374,7 @@ pub fn footer_action_at(footer_area: Rect, col: u16, row: u16) -> Option<HomeFoo
     }
 }
 
+#[allow(dead_code)]
 pub fn home_layout(frame_area: Rect) -> [Rect; 4] {
     home_layout_for_mode(frame_area, false)
 }
@@ -401,6 +402,7 @@ pub fn home_layout_for_mode(frame_area: Rect, hide_spotlight: bool) -> [Rect; 4]
 }
 
 /// Effective grid area after reserving a 1-row bar for Shorts source selector or Home topic chips.
+#[allow(dead_code)]
 pub fn effective_grid_area(grid_area: Rect, active_cat: Category) -> Rect {
     effective_grid_area_with_chips(grid_area, active_cat, false)
 }

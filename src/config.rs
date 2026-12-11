@@ -1097,6 +1097,7 @@ pub enum SuperResMode {
     Always2x,
 }
 
+#[allow(dead_code)]
 impl SuperResMode {
     pub const fn next(self) -> Self {
         match self {
@@ -1433,6 +1434,7 @@ pub enum DebandTier {
     ThreePassStudio,
 }
 
+#[allow(dead_code)]
 impl DebandTier {
     pub const fn next(self) -> Self {
         match self {
@@ -1461,6 +1463,7 @@ pub enum GpuScalerMode {
     EwaLanczosSharp,
 }
 
+#[allow(dead_code)]
 impl GpuScalerMode {
     pub const fn next(self) -> Self {
         match self {

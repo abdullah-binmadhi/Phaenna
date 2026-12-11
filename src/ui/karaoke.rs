@@ -6,8 +6,7 @@
 use crate::api::ytmusic::YtmLyricLine;
 use crate::db::cache::format_duration_secs;
 use crate::state::{
-    AppState, KaraokeHit, KaraokeLyricsReadiness, KaraokeMode, KaraokePlaylistEntry, MusicHit,
-    ThumbPriority,
+    AppState, KaraokeHit, KaraokeLyricsReadiness, KaraokePlaylistEntry, MusicHit, ThumbPriority,
 };
 use crate::ui::components::cover::render_thumbnail_cover;
 use crate::ui::music::{
@@ -2051,8 +2050,8 @@ mod tests {
     use super::*;
     use crate::api::ytmusic::{YtmLyricLine, YtmLyricWord, YtmLyrics};
     use crate::state::{
-        AppState, Category, KaraokeLyricsReadiness, KaraokePlaylistEntry, KaraokePlaylistSummary,
-        YtmSection,
+        AppState, Category, KaraokeLyricsReadiness, KaraokeMode, KaraokePlaylistEntry,
+        KaraokePlaylistSummary, YtmSection,
     };
     use ratatui::{backend::TestBackend, Terminal};
 

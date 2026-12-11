@@ -304,6 +304,7 @@ pub fn truncate_to_width(s: &str, max_cols: usize) -> String {
 
 /// Truncate `s` on a clean word boundary within `max_cols` terminal columns (adding `…` if cut),
 /// then apply RTL/Arabic shaping for TUI rendering.
+#[allow(dead_code)]
 pub fn truncate_words_width(s: &str, max_cols: usize) -> String {
     let trimmed = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if max_cols == 0 {

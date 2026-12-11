@@ -118,7 +118,7 @@ pub fn section_block<'a>(title: &'a str, focused: bool, theme: &'a ThemePalette)
         }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn studio_kv_row(
     label: &str,
     val: &str,
@@ -804,6 +804,7 @@ pub fn compute_luma_scope(brightness: i64, contrast: i64, gamma: i64) -> (f64, f
     (eval(0.0), eval(0.5), eval(1.0))
 }
 
+#[allow(dead_code)]
 pub fn segmented_gauge_line(
     label: &str,
     pct: u8,

@@ -3217,9 +3217,12 @@ pub fn popup_target_for_cursor(
 
 /// Centered Transparent Spotify-style Album / Playlist / Artist Detail Popup Modal.
 pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
-    let Some(modal_area) =
-        crate::state::active_modal_rect(frame.area(), crate::state::ActiveOverlay::MusicAlbum)
-    else {
+    let Some(modal_area) = crate::state::active_modal_rect_for(
+        frame.area(),
+        crate::state::ActiveOverlay::MusicAlbum,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    ) else {
         return;
     };
     state.music.album_popup.hitboxes.clear();
@@ -4326,9 +4329,12 @@ pub fn render_music_settings_modal(frame: &mut Frame, state: &mut AppState) {
 
 /// Dedicated Transparent 10-Band Interactive Music Equalizer Studio Modal (`ActiveOverlay::MusicEq`).
 pub fn render_music_eq_modal(frame: &mut Frame, state: &mut AppState) {
-    let Some(modal_area) =
-        crate::state::active_modal_rect(frame.area(), crate::state::ActiveOverlay::MusicEq)
-    else {
+    let Some(modal_area) = crate::state::active_modal_rect_for(
+        frame.area(),
+        crate::state::ActiveOverlay::MusicEq,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    ) else {
         return;
     };
     state.music.eq.hitboxes.clear();

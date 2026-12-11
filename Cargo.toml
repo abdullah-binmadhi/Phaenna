@@ -1,13 +1,12 @@
 [package]
 name = "phaenna"
-version = "2.5.0"
+version = "2.5.2"
 edition = "2021"
 description = "Phaenna — High-definition terminal YouTube theatre, discovery crucible, SponsorBlock companion, and analytics engine"
 authors = ["Abdullah Binmadhi"]
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/abdullah-binmadhi/Phaenna"
-homepage = "https://github.com/abdullah-binmadhi/Phaenna"
 keywords = ["youtube", "tui", "terminal", "cli", "phaenna"]
 categories = ["command-line-utilities"]
 
@@ -40,9 +39,13 @@ flate2            = "1.0"
 qrcode            = { version = "0.14.1", default-features = false }
 tokio-tungstenite = "0.30.0"
 futures-util      = "0.3.34"
-tempfile          = "3"
 unicode-bidi      = "0.3"
 unicode-width     = "0.1"
 
 [dev-dependencies]
-tokio-test = "0.4"
+tempfile          = "3"
+
+[profile.release]
+strip             = "symbols"
+lto               = "thin"
+codegen-units     = 1
