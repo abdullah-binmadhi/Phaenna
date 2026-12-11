@@ -87,6 +87,7 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] Popup & Studio Size Presets (macOS Kitty & 4K Fix): Playback Studio and Settings now stay cleanly fitted with zero empty space on macOS Kitty and large displays. How to use: Press [s] for Settings, select Popup & Studio Size, and pick Fitted (default), Balanced, or Classic (legacy v2.5 size).",
     "[NEW] Real-Time YouTube Live Chat (Split-View & mpv): Watch streams with live chat right beside the video in Sprout Split-View, or press [Shift+C] in native mpv for a Twitch-style overlay! Includes Top/Live toggle ([Alt+s]), Super Chats, animated stickers/GIFs, badges, pinned banners, and live chatting ([m] in TUI / [;] in mpv).",
     "[NEW] Full YouTube Playlists & Queue Control: Browse all your YouTube playlists right in the Watch Later [6] chip bar ([<]/[>] switch, [x] remove video, [Shift+X] delete playlist, [Shift+K/J] reorder), press [P] on any video to save/create/delete playlists, or press [Shift+E] to export your queue as a private playlist.",
     "[NEW] Offline Download Queue & Local Library: Press [D] to queue multiple videos or songs in the background without interrupting active downloads, then press [Tab] for your Offline Library to play downloaded files offline with zero internet ([Enter] play · [x] delete).",

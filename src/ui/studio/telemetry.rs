@@ -23,7 +23,7 @@ pub fn render_telemetry_page(frame: &mut Frame, area: Rect, state: &mut AppState
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),     // Top 3 glanceable Stream Health cards
+            Constraint::Length(4),     // Top 3 glanceable Stream Health cards
             Constraint::Percentage(36), // Clean Live Connection Speed wave
             Constraint::Min(10),       // Bottom: Network Protection & Buffer + Recent Activity
         ])

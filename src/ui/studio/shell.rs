@@ -3,7 +3,7 @@
 //! persistent mini transport + SponsorBlock-annotated scrubber, and contextual footer.
 
 use crate::state::{
-    active_modal_rect, play_options_modal_rect, ActiveOverlay, AppState, PlayOptionsHit, StudioPage,
+    play_options_modal_rect_for, AppState, PlayOptionsHit, StudioPage,
 };
 use crate::ui::home::marquee_window;
 use ratatui::{
@@ -18,8 +18,7 @@ use ratatui::{
 /// for the active `StudioPage`.
 pub fn render_studio_shell(frame: &mut Frame, state: &mut AppState) -> Option<Rect> {
     let theme = *state.base_theme();
-    let area = active_modal_rect(frame.area(), ActiveOverlay::PlayOptions)
-        .unwrap_or_else(|| play_options_modal_rect(frame.area()));
+    let area = play_options_modal_rect_for(frame.area(), state.config.modal_proportion, false);
     frame.render_widget(Clear, area);
     state.live_playback.play_hitboxes.clear();
 

@@ -2308,6 +2308,53 @@ pub enum ThumbnailStyle {
     ClassicHalfblock,
 }
 
+/// Outer modal proportion preset for Playback Studio and Settings across displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModalProportion {
+    /// Content-fitted proportions eliminating dead space on macOS Kitty / Retina / 4K displays.
+    #[default]
+    #[serde(alias = "compact", alias = "snug")]
+    Fitted,
+    /// Extra breathing room for tall or ultrawide displays without unbounded sprawl.
+    #[serde(alias = "medium", alias = "comfort")]
+    Balanced,
+    /// Legacy v2.5 spacious proportions (156x40 Studio, 82%x74% unbounded Settings).
+    #[serde(alias = "spacious", alias = "legacy", alias = "large")]
+    Classic,
+}
+
+#[allow(dead_code)]
+impl ModalProportion {
+    pub const fn all() -> [Self; 3] {
+        [Self::Fitted, Self::Balanced, Self::Classic]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fitted => "Fitted",
+            Self::Balanced => "Balanced",
+            Self::Classic => "Classic",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Fitted => "Content-fitted, zero dead space",
+            Self::Balanced => "Extra breathing room for tall displays",
+            Self::Classic => "Legacy spacious sizing (v2.5 default)",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Fitted => Self::Balanced,
+            Self::Balanced => Self::Classic,
+            Self::Classic => Self::Fitted,
+        }
+    }
+}
+
 #[allow(dead_code)]
 impl ThumbnailStyle {
     pub const fn all() -> [Self; 4] {
@@ -2791,6 +2838,8 @@ pub struct Config {
     #[serde(default)]
     pub grid_card_size: GridCardSize,
     #[serde(default)]
+    pub modal_proportion: ModalProportion,
+    #[serde(default)]
     pub show_members_only_videos: bool,
     #[serde(default)]
     pub thumbnail_style: ThumbnailStyle,
@@ -2860,6 +2909,7 @@ impl Default for Config {
             ambilight_enabled: true,
             theme_index: default_theme_index(),
             grid_card_size: GridCardSize::default(),
+            modal_proportion: ModalProportion::default(),
             show_members_only_videos: false,
             thumbnail_style: ThumbnailStyle::default(),
             video_display_mode: VideoDisplayMode::default(),
@@ -3047,6 +3097,35 @@ mod tests {
         cfg.save_to_path(&cfg_path).unwrap();
         let loaded = Config::load_from_path(&cfg_path).unwrap();
         assert_eq!(loaded.grid_card_size, GridCardSize::AdaptiveLarge);
+    }
+
+    #[test]
+    fn test_modal_proportion_cycling_and_toml_roundtrip() {
+        assert_eq!(ModalProportion::default(), ModalProportion::Fitted);
+        assert_eq!(ModalProportion::Fitted.next(), ModalProportion::Balanced);
+        assert_eq!(ModalProportion::Balanced.next(), ModalProportion::Classic);
+        assert_eq!(ModalProportion::Classic.next(), ModalProportion::Fitted);
+        assert_eq!(ModalProportion::all().len(), 3);
+
+        // Legacy configs missing `modal_proportion` cleanly default to Fitted
+        let legacy: Config = toml::from_str("quality = \"best\"\n").unwrap();
+        assert_eq!(legacy.modal_proportion, ModalProportion::Fitted);
+
+        // Aliases deserialize cleanly
+        let alias_classic: Config = toml::from_str("modal_proportion = \"legacy\"\n").unwrap();
+        assert_eq!(alias_classic.modal_proportion, ModalProportion::Classic);
+
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("modal_proportion.toml");
+        for prop in ModalProportion::all() {
+            let cfg = Config {
+                modal_proportion: prop,
+                ..Default::default()
+            };
+            cfg.save_to_path(&cfg_path).unwrap();
+            let loaded = Config::load_from_path(&cfg_path).unwrap();
+            assert_eq!(loaded.modal_proportion, prop);
+        }
     }
 
     #[test]

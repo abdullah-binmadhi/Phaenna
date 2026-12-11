@@ -5011,9 +5011,54 @@ pub fn help_modal_rect(frame_area: Rect) -> Rect {
     clamped_centered_rect(frame_area, 4, 2, 76, 126, 20, 36)
 }
 
-/// Content-fitted enlarged bounding box for the 6-Page Playback Studio (`p`) modal (up to 156x40).
+/// Content-fitted bounding box for Playback Studio (`p`) honoring the user's `ModalProportion`
+/// and Sprout (`is_lite`) vs. Savage layout mode.
+pub fn play_options_modal_rect_for(
+    frame_area: Rect,
+    proportion: crate::config::ModalProportion,
+    is_lite: bool,
+) -> Rect {
+    use crate::config::ModalProportion;
+    if is_lite {
+        match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 70, 88, 19, 24),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 70, 94, 19, 26),
+            ModalProportion::Classic => clamped_centered_rect(frame_area, 4, 2, 70, 88, 19, 25),
+        }
+    } else {
+        match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 2, 1, 96, 134, 26, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 2, 1, 96, 144, 26, 34),
+            ModalProportion::Classic => clamped_centered_rect(frame_area, 2, 1, 96, 156, 26, 40),
+        }
+    }
+}
+
+/// Content-fitted bounding box for the Playback Studio (`p`) modal using the default proportion.
+#[allow(dead_code)]
 pub fn play_options_modal_rect(frame_area: Rect) -> Rect {
-    clamped_centered_rect(frame_area, 2, 1, 96, 156, 26, 40)
+    play_options_modal_rect_for(frame_area, crate::config::ModalProportion::default(), false)
+}
+
+/// Content-fitted bounding box for Settings (`s` / `,`) honoring the user's `ModalProportion`
+/// and Sprout (`is_lite`) vs. Savage item count.
+pub fn settings_modal_rect_for(
+    frame_area: Rect,
+    proportion: crate::config::ModalProportion,
+    is_lite: bool,
+) -> Rect {
+    use crate::config::ModalProportion;
+    match proportion {
+        ModalProportion::Fitted => {
+            if is_lite {
+                clamped_centered_rect(frame_area, 4, 2, 88, 114, 20, 26)
+            } else {
+                clamped_centered_rect(frame_area, 4, 2, 88, 118, 20, 30)
+            }
+        }
+        ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 88, 136, 20, 36),
+        ModalProportion::Classic => centered_rect(82, 74, frame_area),
+    }
 }
 
 /// Content-fitted centered bounding box for the Confirm Exit modal so the prompt and
@@ -5032,30 +5077,101 @@ pub fn download_modal_rect(frame_area: Rect) -> Rect {
     clamped_centered_rect(frame_area, 4, 2, 72, 84, 18, 22)
 }
 
-/// Exact bounds of active modal overlay so underlying native Kitty thumbnails aren't drawn over it.
-pub fn active_modal_rect(frame_area: Rect, overlay: ActiveOverlay) -> Option<Rect> {
+/// Exact bounds of active modal overlay honoring `ModalProportion` & Sprout/Savage mode,
+/// so underlying native Kitty thumbnails aren't drawn over it and click-outside hit-tests match.
+pub fn active_modal_rect_for(
+    frame_area: Rect,
+    overlay: ActiveOverlay,
+    proportion: crate::config::ModalProportion,
+    is_lite: bool,
+) -> Option<Rect> {
+    use crate::config::ModalProportion;
     let (px, py) = match overlay {
         ActiveOverlay::None => return None,
         ActiveOverlay::Search => return Some(frame_area),
-        ActiveOverlay::Login => (84, 78),
-        ActiveOverlay::Filter => (64, 66),
-        ActiveOverlay::PlayOptions => return Some(play_options_modal_rect(frame_area)),
-        ActiveOverlay::Settings => (82, 74),
-        ActiveOverlay::MusicSettings => (72, 72),
+        ActiveOverlay::Login => {
+            return Some(match proportion {
+                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 72, 116, 24, 30),
+                ModalProportion::Balanced => {
+                    clamped_centered_rect(frame_area, 4, 2, 72, 130, 24, 34)
+                }
+                ModalProportion::Classic => centered_rect(84, 78, frame_area),
+            })
+        }
+        ActiveOverlay::Filter => {
+            return Some(match proportion {
+                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 68, 86, 18, 20),
+                ModalProportion::Balanced => {
+                    clamped_centered_rect(frame_area, 4, 2, 68, 96, 18, 22)
+                }
+                ModalProportion::Classic => centered_rect(64, 66, frame_area),
+            })
+        }
+        ActiveOverlay::PlayOptions => {
+            return Some(play_options_modal_rect_for(frame_area, proportion, is_lite))
+        }
+        ActiveOverlay::Settings => {
+            return Some(settings_modal_rect_for(frame_area, proportion, is_lite))
+        }
+        ActiveOverlay::MusicSettings => {
+            return Some(match proportion {
+                ModalProportion::Fitted => {
+                    clamped_centered_rect(frame_area, 4, 2, 78, 104, 20, 25)
+                }
+                ModalProportion::Balanced => {
+                    clamped_centered_rect(frame_area, 4, 2, 78, 116, 20, 29)
+                }
+                ModalProportion::Classic => centered_rect(72, 72, frame_area),
+            })
+        }
         ActiveOverlay::MusicEq => (84, 78),
         ActiveOverlay::MusicAlbum => (88, 86),
         ActiveOverlay::Help => return Some(help_modal_rect(frame_area)),
         ActiveOverlay::Analytics => (94, 90),
         ActiveOverlay::Calendar => (90, 84),
-        ActiveOverlay::Remote => (64, 78),
-        ActiveOverlay::Cast => (68, 60),
+        ActiveOverlay::Remote => {
+            return Some(match proportion {
+                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 60, 78, 22, 30),
+                ModalProportion::Balanced => {
+                    clamped_centered_rect(frame_area, 4, 2, 60, 90, 22, 34)
+                }
+                ModalProportion::Classic => centered_rect(64, 78, frame_area),
+            })
+        }
+        ActiveOverlay::Cast => {
+            return Some(match proportion {
+                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 84, 16, 22),
+                ModalProportion::Balanced => {
+                    clamped_centered_rect(frame_area, 4, 2, 64, 96, 16, 26)
+                }
+                ModalProportion::Classic => centered_rect(68, 60, frame_area),
+            })
+        }
         ActiveOverlay::Download => return Some(download_modal_rect(frame_area)),
-        ActiveOverlay::PlaylistPicker => return Some(centered_rect(64, 62, frame_area)),
+        ActiveOverlay::PlaylistPicker => {
+            return Some(match proportion {
+                ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 86, 16, 24),
+                ModalProportion::Balanced => {
+                    clamped_centered_rect(frame_area, 4, 2, 64, 98, 16, 28)
+                }
+                ModalProportion::Classic => centered_rect(64, 62, frame_area),
+            })
+        }
         ActiveOverlay::Update => (78, 74),
         ActiveOverlay::ConfirmQuit => return Some(confirm_quit_modal_rect(frame_area)),
         ActiveOverlay::ModePicker => return Some(mode_picker_modal_rect(frame_area)),
     };
     Some(centered_rect(px, py, frame_area))
+}
+
+/// Exact bounds of active modal overlay using default proportion and Savage mode.
+pub fn active_modal_rect(frame_area: Rect, overlay: ActiveOverlay) -> Option<Rect> {
+    active_modal_rect_for(
+        frame_area,
+        overlay,
+        crate::config::ModalProportion::default(),
+        false,
+    )
 }
 
 /// Checks if a card/hero Rect overlaps an open modal to prevent terminal protocol image bleed-through.
@@ -5251,6 +5367,79 @@ mod tests {
         let m = active_modal_rect(Rect::new(0, 0, 120, 40), ActiveOverlay::Settings);
         assert!(occluded_by_modal(Rect::new(40, 15, 24, 10), m));
         assert!(!occluded_by_modal(Rect::new(0, 0, 5, 2), m));
+    }
+
+    #[test]
+    fn test_modal_proportion_rects_across_viewports() {
+        use crate::config::ModalProportion;
+
+        let compact = Rect::new(0, 0, 100, 28);
+        let arch_kitty = Rect::new(0, 0, 136, 36);
+        let macos_kitty = Rect::new(0, 0, 220, 64);
+
+        // Compact terminal stays well-fitted and identical for Studio across all presets
+        for prop in ModalProportion::all() {
+            let st = play_options_modal_rect_for(compact, prop, false);
+            assert_eq!((st.width, st.height), (98, 27));
+        }
+
+        // macOS Kitty Retina (220x64): Fitted clamps cleanly; Balanced gives extra room; Classic preserves v2.5
+        let mac_fit = play_options_modal_rect_for(macos_kitty, ModalProportion::Fitted, false);
+        let mac_bal = play_options_modal_rect_for(macos_kitty, ModalProportion::Balanced, false);
+        let mac_cls = play_options_modal_rect_for(macos_kitty, ModalProportion::Classic, false);
+        assert_eq!((mac_fit.width, mac_fit.height), (134, 30));
+        assert_eq!((mac_bal.width, mac_bal.height), (144, 34));
+        assert_eq!((mac_cls.width, mac_cls.height), (156, 40));
+
+        // Sprout Studio occlusion rect matches Sprout's compact size (not Savage's 134x30 / 156x40)
+        let sprout_fit =
+            active_modal_rect_for(macos_kitty, ActiveOverlay::PlayOptions, ModalProportion::Fitted, true)
+                .unwrap();
+        assert_eq!((sprout_fit.width, sprout_fit.height), (88, 24));
+
+        // Settings on macOS Kitty: Fitted stays capped, Classic preserves legacy 82%x74%
+        let set_fit_savage =
+            settings_modal_rect_for(macos_kitty, ModalProportion::Fitted, false);
+        let set_fit_sprout =
+            settings_modal_rect_for(macos_kitty, ModalProportion::Fitted, true);
+        let set_bal =
+            settings_modal_rect_for(macos_kitty, ModalProportion::Balanced, false);
+        let set_cls =
+            settings_modal_rect_for(macos_kitty, ModalProportion::Classic, false);
+        assert_eq!((set_fit_savage.width, set_fit_savage.height), (118, 30));
+        assert_eq!((set_fit_sprout.width, set_fit_sprout.height), (114, 26));
+        assert_eq!((set_bal.width, set_bal.height), (136, 36));
+        assert!(set_cls.width >= 175 && set_cls.height >= 45);
+
+        // Arch Linux Kitty (136x36) remains balanced & readable
+        let arch_set = settings_modal_rect_for(arch_kitty, ModalProportion::Fitted, false);
+        assert_eq!((arch_set.width, arch_set.height), (118, 30));
+
+        // Utility popups (Cast, Remote, Filter, PlaylistPicker, MusicSettings, Login) honor ModalProportion
+        for (overlay, fit_dims, bal_dims) in [
+            (ActiveOverlay::Cast, (84, 22), (96, 26)),
+            (ActiveOverlay::Remote, (78, 30), (90, 34)),
+            (ActiveOverlay::Filter, (86, 20), (96, 22)),
+            (ActiveOverlay::PlaylistPicker, (86, 24), (98, 28)),
+            (ActiveOverlay::MusicSettings, (104, 25), (116, 29)),
+            (ActiveOverlay::Login, (116, 30), (130, 34)),
+        ] {
+            let r_fit =
+                active_modal_rect_for(macos_kitty, overlay, ModalProportion::Fitted, false)
+                    .unwrap();
+            let r_bal =
+                active_modal_rect_for(macos_kitty, overlay, ModalProportion::Balanced, false)
+                    .unwrap();
+            let r_cls =
+                active_modal_rect_for(macos_kitty, overlay, ModalProportion::Classic, false)
+                    .unwrap();
+            assert_eq!((r_fit.width, r_fit.height), fit_dims, "Fitted mismatch on {overlay:?}");
+            assert_eq!((r_bal.width, r_bal.height), bal_dims, "Balanced mismatch on {overlay:?}");
+            assert!(
+                r_cls.width > r_bal.width && r_cls.height > r_bal.height,
+                "Classic should remain spacious on {overlay:?}"
+            );
+        }
     }
 
     #[test]

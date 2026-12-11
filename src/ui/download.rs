@@ -470,8 +470,13 @@ fn render_progress_step(frame: &mut Frame, inner: ratatui::layout::Rect, state: 
 /// Interactive YouTube Playlist Picker modal (`[P]` on any video) — zero emojis, crisp TUI layout.
 pub fn render_playlist_picker_modal(frame: &mut Frame, state: &AppState) {
     let theme = state.base_theme();
-    let area = active_modal_rect(frame.area(), ActiveOverlay::PlaylistPicker)
-        .unwrap_or_else(|| crate::state::centered_rect(64, 62, frame.area()));
+    let area = crate::state::active_modal_rect_for(
+        frame.area(),
+        ActiveOverlay::PlaylistPicker,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    )
+    .unwrap_or_else(|| crate::state::centered_rect(64, 62, frame.area()));
     frame.render_widget(Clear, area);
 
     let pp = &state.playlist_picker;

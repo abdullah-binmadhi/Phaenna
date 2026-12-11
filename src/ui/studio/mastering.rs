@@ -771,8 +771,13 @@ fn render_hwdec_guide_popup(frame: &mut Frame, canvas: Rect, state: &mut AppStat
     let coral = Color::Rgb(248, 113, 113);
     let cyan = Color::Rgb(56, 189, 248);
 
-    let pop_w = 72u16.min(canvas.width.saturating_sub(4)).max(36);
-    let pop_h = 24u16.min(canvas.height.saturating_sub(2)).max(12);
+    let max_w = canvas.width.saturating_sub(4).max(canvas.width.min(16));
+    let pop_w = 72u16.min(max_w).max(36u16.min(max_w)).min(canvas.width);
+    let max_h = canvas.height.saturating_sub(2).max(canvas.height.min(6));
+    let pop_h = 24u16.min(max_h).max(12u16.min(max_h)).min(canvas.height);
+    if pop_w < 12 || pop_h < 4 {
+        return;
+    }
     let pop_x = canvas.x + canvas.width.saturating_sub(pop_w) / 2;
     let pop_y = canvas.y + canvas.height.saturating_sub(pop_h) / 2;
     let pop_rect = Rect::new(pop_x, pop_y, pop_w, pop_h);

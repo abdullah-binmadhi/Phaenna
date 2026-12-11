@@ -1,6 +1,6 @@
 //! Mobile LAN Companion Remote QR Code Modal (`m`).
 
-use crate::state::{centered_rect, AppState};
+use crate::state::{active_modal_rect_for, centered_rect, ActiveOverlay, AppState};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
@@ -11,7 +11,13 @@ use ratatui::{
 
 pub fn render_remote_modal(frame: &mut Frame, state: &AppState) {
     let theme = state.base_theme();
-    let area = centered_rect(64, 78, frame.area());
+    let area = active_modal_rect_for(
+        frame.area(),
+        ActiveOverlay::Remote,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    )
+    .unwrap_or_else(|| centered_rect(64, 78, frame.area()));
     frame.render_widget(Clear, area);
 
     let outer = Block::default()

@@ -4189,9 +4189,12 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
 
 /// Transparent Separate YouTube Music Settings Overlay (decoupled from Video Settings).
 pub fn render_music_settings_modal(frame: &mut Frame, state: &mut AppState) {
-    let Some(modal_area) =
-        crate::state::active_modal_rect(frame.area(), crate::state::ActiveOverlay::MusicSettings)
-    else {
+    let Some(modal_area) = crate::state::active_modal_rect_for(
+        frame.area(),
+        crate::state::ActiveOverlay::MusicSettings,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    ) else {
         return;
     };
     state.music.settings_hitboxes.clear();

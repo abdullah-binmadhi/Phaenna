@@ -21,7 +21,7 @@ pub mod terminal_video;
 pub mod theme;
 pub mod update_modal;
 
-use crate::state::{active_modal_rect, ActiveOverlay, AppState, Screen};
+use crate::state::{active_modal_rect_for, ActiveOverlay, AppState, Screen};
 use ratatui::Frame;
 
 pub fn render_app(frame: &mut Frame, state: &mut AppState) {
@@ -33,7 +33,12 @@ pub fn render_app(frame: &mut Frame, state: &mut AppState) {
         return;
     }
 
-    let modal_rect = active_modal_rect(frame.area(), state.overlay);
+    let modal_rect = active_modal_rect_for(
+        frame.area(),
+        state.overlay,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    );
     let split_areas = if modal_rect.is_none()
         && state.terminal_video.active
         && state.context_menu.is_none()

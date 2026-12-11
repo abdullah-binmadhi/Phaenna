@@ -2097,7 +2097,13 @@ fn render_video_grid(
 
 pub fn render_filter_modal(frame: &mut Frame, state: &AppState) {
     let theme = state.base_theme();
-    let area = centered_rect(64, 66, frame.area());
+    let area = crate::state::active_modal_rect_for(
+        frame.area(),
+        ActiveOverlay::Filter,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    )
+    .unwrap_or_else(|| centered_rect(64, 66, frame.area()));
     frame.render_widget(Clear, area);
 
     let blk = Block::default()

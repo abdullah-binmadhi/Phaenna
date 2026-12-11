@@ -1,12 +1,12 @@
 //! Split-Deck Fuzzy Feature Command Hub (`s` / `,`) powered by `SkimMatcherV2`.
 
 use crate::state::{
-    active_modal_rect, centered_rect, ActiveOverlay, AppState, SettingsDropdownState, SettingsHit,
+    settings_modal_rect_for, AppState, SettingsDropdownState, SettingsHit,
 };
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
@@ -42,6 +42,7 @@ pub enum HubActionId {
     SponsorCatFiller,
     GridCardSize,
     ThumbnailStyle,
+    ModalProportion,
     VideoDisplayMode,
     ThemePalette,
     RemoteQrModal,
@@ -307,6 +308,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 keywords: "thumbnail quality style retro pixel mid hd lofi halfblock aesthetic",
                 badge: format!("[ {} ▾ ]", cfg.thumbnail_style.label()),
                 description: "Pick Full HD, Retro Crisp (Mid pixel-art), Retro Lo-Fi, or Classic Half-Block terminal thumbnails.",
+            },
+            HubItem {
+                id: HubActionId::ModalProportion,
+                category: "APPEARANCE & MODE",
+                label: "Popup & Studio Size",
+                keywords: "modal popup studio settings size proportion compact fitted balanced classic macos kitty spacing dead space",
+                badge: format!("[ {} ▾ ]", cfg.modal_proportion.label()),
+                description: "Control how Playback Studio and Settings size on large displays (e.g. macOS Kitty / 4K). Switch to Classic anytime to restore legacy v2.5 frames.",
             },
             HubItem {
                 id: HubActionId::GoogleAccountHub,
@@ -583,6 +592,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             description: "Choose Full HD, Retro Crisp (Mid ~160px pixel-art), Retro Lo-Fi (~96px), or Classic Half-Block terminal thumbnails.",
         },
         HubItem {
+            id: HubActionId::ModalProportion,
+            category: "VISUALS & THEMING",
+            label: "Popup & Studio Size",
+            keywords: "modal popup studio settings size proportion compact fitted balanced classic macos kitty spacing dead space",
+            badge: format!("[ {} ▾ ]", cfg.modal_proportion.label()),
+            description: "Control how Playback Studio and Settings size on large displays (e.g. macOS Kitty / 4K). Switch to Classic anytime to restore legacy v2.5 spacious frames.",
+        },
+        HubItem {
             id: HubActionId::ThemePalette,
             category: "VISUALS & THEMING",
             label: "Active Theme Palette",
@@ -840,6 +857,24 @@ pub fn dropdown_options_for_action(
                 cursor: active,
             })
         }
+        HubActionId::ModalProportion => {
+            use crate::config::ModalProportion;
+            let modes = ModalProportion::all();
+            let active = modes
+                .iter()
+                .position(|&m| m == cfg.modal_proportion)
+                .unwrap_or(0);
+            Some(SettingsDropdownState {
+                action: id,
+                title: "Popup & Studio Size".to_string(),
+                options: modes
+                    .iter()
+                    .map(|m| (m.label().to_string(), m.description().to_string()))
+                    .collect(),
+                active_idx: active,
+                cursor: active,
+            })
+        }
         HubActionId::VideoDisplayMode => {
             use crate::config::VideoDisplayMode;
             let gpu_desc = match crate::services::pip::detect_linux_pip_backend() {
@@ -951,8 +986,11 @@ pub fn dropdown_options_for_action(
 pub fn render_settings_modal(frame: &mut Frame, state: &mut AppState) {
     state.settings_hitboxes.clear();
     let theme = *state.base_theme();
-    let area = active_modal_rect(frame.area(), ActiveOverlay::Settings)
-        .unwrap_or_else(|| centered_rect(82, 74, frame.area()));
+    let area = settings_modal_rect_for(
+        frame.area(),
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    );
     frame.render_widget(Clear, area);
 
     let title = if state.is_lite_mode() {
@@ -971,12 +1009,17 @@ pub fn render_settings_modal(frame: &mut Frame, state: &mut AppState) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary));
 
-    let inner = outer.inner(area);
+    let inner = outer.inner(area).inner(Margin {
+        horizontal: 1,
+        vertical: 0,
+    });
     frame.render_widget(outer, area);
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .margin(1)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(10),
@@ -1027,8 +1070,14 @@ pub fn render_settings_modal(frame: &mut Frame, state: &mut AppState) {
         0
     };
 
-    let label_w = ((list_inner.width as usize) * 54 / 100).clamp(24, 35);
-    let badge_w = (list_inner.width as usize).saturating_sub(label_w + 4).max(10);
+    let list_w = list_inner.width as usize;
+    let wide_right_align = list_w >= 76;
+    let label_w = if wide_right_align {
+        (list_w * 54 / 100).clamp(24, 46)
+    } else {
+        (list_w * 54 / 100).clamp(24, 35)
+    };
+    let badge_w = list_w.saturating_sub(label_w + 5).max(10);
 
     let mut lines = Vec::new();
     for (vis_idx, (idx, item)) in items
@@ -1060,11 +1109,24 @@ pub fn render_settings_modal(frame: &mut Frame, state: &mut AppState) {
         let prefix = if is_sel { " ▸ " } else { "   " };
         let lbl = fit_word_boundary(item.label, label_w);
         let bdg = fit_bracket_badge(&item.badge, badge_w);
-        lines.push(Line::from(vec![
-            Span::styled(prefix, row_style),
-            Span::styled(format!("{:<width$} ", lbl, width = label_w), row_style),
-            Span::styled(bdg, badge_style),
-        ]));
+        if wide_right_align {
+            let lbl_cols = crate::ui::bidi::display_width(&lbl);
+            let bdg_cols = crate::ui::bidi::display_width(&bdg);
+            let gap = list_w.saturating_sub(3 + lbl_cols + bdg_cols + 1).max(1);
+            lines.push(Line::from(vec![
+                Span::styled(prefix, row_style),
+                Span::styled(lbl, row_style),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(bdg, badge_style),
+                Span::raw(" "),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(prefix, row_style),
+                Span::styled(format!("{:<width$} ", lbl, width = label_w), row_style),
+                Span::styled(bdg, badge_style),
+            ]));
+        }
     }
     frame.render_widget(Paragraph::new(lines), list_inner);
 
@@ -1131,9 +1193,22 @@ fn render_settings_dropdown(
     } else {
         (max_lbl + 12).max(dd.title.chars().count() + 8) as u16
     };
-    let max_allowed_w = anchor.width.saturating_sub(4).max(36).min(88);
-    let pop_w = ideal_w.clamp(42.min(max_allowed_w), max_allowed_w);
-    let pop_h = (dd.options.len() as u16 + 2).min(anchor.height.saturating_sub(4)).max(5);
+    let max_allowed_w = anchor
+        .width
+        .saturating_sub(2)
+        .min(88)
+        .max(anchor.width.min(20))
+        .min(anchor.width);
+    let min_w = 42u16.min(max_allowed_w);
+    let pop_w = ideal_w.clamp(min_w, max_allowed_w);
+    let max_allowed_h = anchor.height.saturating_sub(2).max(anchor.height.min(3));
+    let pop_h = (dd.options.len() as u16 + 2)
+        .min(max_allowed_h)
+        .max(anchor.height.min(5))
+        .min(anchor.height);
+    if pop_w < 6 || pop_h < 3 {
+        return;
+    }
     let pop_x = anchor.x + anchor.width.saturating_sub(pop_w) / 2;
     let pop_y = anchor.y + anchor.height.saturating_sub(pop_h) / 2;
     let pop_rect = Rect::new(pop_x, pop_y, pop_w, pop_h);
@@ -1272,5 +1347,69 @@ mod tests {
         assert!(tight.starts_with("[ "));
         assert!(tight.ends_with(" ▾ ]"));
         assert!(tight.chars().count() <= 18);
+
+        // Verify Popup & Studio Size fuzzy search, dropdown options, and macOS Kitty 220x64 capping
+        st.settings_query = "proportion".to_string();
+        assert!(filtered_hub_items(&st)
+            .iter()
+            .any(|it| it.id == HubActionId::ModalProportion));
+        let dd = dropdown_options_for_action(HubActionId::ModalProportion, &st)
+            .expect("ModalProportion dropdown");
+        assert_eq!(dd.options.len(), 3);
+        assert_eq!(dd.options[0].0, "Fitted");
+        assert_eq!(dd.options[1].0, "Balanced");
+        assert_eq!(dd.options[2].0, "Classic");
+
+        st.settings_query.clear();
+        st.settings_dropdown = Some(dd);
+        let mut mac_term = Terminal::new(TestBackend::new(220, 64)).unwrap();
+        mac_term.draw(|f| render_settings_modal(f, &mut st)).unwrap();
+        let mac_txt: String = mac_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(mac_txt.contains("Popup & Studio Size"));
+        assert!(mac_txt.contains("Fitted"));
+        assert!(mac_txt.contains("Balanced"));
+        assert!(mac_txt.contains("Classic"));
+        let fitted_rect = settings_modal_rect_for(
+            Rect::new(0, 0, 220, 64),
+            crate::config::ModalProportion::Fitted,
+            false,
+        );
+        assert_eq!((fitted_rect.width, fitted_rect.height), (118, 30));
+        let classic_rect = settings_modal_rect_for(
+            Rect::new(0, 0, 220, 64),
+            crate::config::ModalProportion::Classic,
+            false,
+        );
+        assert!(classic_rect.width >= 175 && classic_rect.height >= 45);
+
+        // Verify tiny terminal with open dropdown never panics or overflows buffer bounds
+        let mut tiny_term = Terminal::new(TestBackend::new(32, 10)).unwrap();
+        tiny_term.draw(|f| render_settings_modal(f, &mut st)).unwrap();
+
+        // Verify Balanced & Classic wide modes render cleanly with right-aligned badges
+        st.settings_dropdown = None;
+        for prop in [
+            crate::config::ModalProportion::Balanced,
+            crate::config::ModalProportion::Classic,
+        ] {
+            st.config.modal_proportion = prop;
+            let mut wide_term = Terminal::new(TestBackend::new(220, 64)).unwrap();
+            wide_term.draw(|f| render_settings_modal(f, &mut st)).unwrap();
+            let wide_txt: String = wide_term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(wide_txt.contains("Popup & Studio Size"));
+            assert!(wide_txt.contains(&format!("[ {} ▾ ]", prop.label())));
+        }
     }
 }

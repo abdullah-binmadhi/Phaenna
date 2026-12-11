@@ -415,7 +415,7 @@ pub fn render_tone_curve_lines(
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
     let plot_cols = cols.saturating_sub(6).max(8);
-    let plot_rows = rows.clamp(3, 7);
+    let plot_rows = rows.clamp(3, 14);
     let mut canvas = BrailleCanvas::new(plot_cols, plot_rows);
 
     // 1:1 neutral reference diagonal (dim tag 2)

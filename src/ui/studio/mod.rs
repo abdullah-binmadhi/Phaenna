@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn test_deck_zero_concatenation_zero_dead_space_and_all_new_features() {
-        for (w, h) in [(100, 28), (136, 36), (156, 40)] {
+        for (w, h) in [(100, 28), (136, 36), (156, 40), (220, 64)] {
             let mut st = seed_rich_live_state();
             st.studio.page = StudioPage::Deck;
             st.config.picture.preset = crate::config::PicturePreset::Cinema;
@@ -471,6 +471,9 @@ mod tests {
                     "Unexpected dead rows below Deck panes at {w}x{h}: {:?}",
                     &rows_text[save_row..rows_text.len().min(save_row + 4)]
                 );
+                // Under default Fitted proportion, even on huge macOS Kitty (220x64) viewports,
+                // Deck stays content-fitted at 30 rows tall with zero dead vertical voids.
+                assert_eq!(modal.height, 30, "Fitted Deck should stay 30 rows tall at {w}x{h}");
             }
         }
     }
@@ -498,7 +501,7 @@ mod tests {
         ];
 
         for is_live in [false, true] {
-            for (w, h) in [(100, 28), (136, 36), (156, 40)] {
+            for (w, h) in [(100, 28), (136, 36), (156, 40), (220, 64)] {
                 let mut st = if is_live {
                     seed_rich_live_state()
                 } else {

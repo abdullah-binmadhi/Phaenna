@@ -23,8 +23,13 @@ use ratatui::{
 pub fn render_login_modal(frame: &mut Frame, state: &mut AppState) {
     state.login_hitboxes.clear();
     let theme = state.base_theme();
-    let area = crate::state::active_modal_rect(frame.area(), ActiveOverlay::Login)
-        .unwrap_or_else(|| centered_rect(84, 78, frame.area()));
+    let area = crate::state::active_modal_rect_for(
+        frame.area(),
+        ActiveOverlay::Login,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    )
+    .unwrap_or_else(|| centered_rect(84, 78, frame.area()));
     frame.render_widget(Clear, area);
 
     let step = state.login_ui.step;

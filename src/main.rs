@@ -9257,6 +9257,7 @@ async fn apply_settings_dropdown_pick(
             state.settings_cursor = 0;
             let _ = state.config.save();
             sync_ui_mode_to_live_player(state);
+            state.kitty_flush_needed = true;
             state.show_toast(format!("Interface Mode: {}", state.config.ui_mode.label()));
         }
         HubActionId::PerformanceMode => {
@@ -9316,6 +9317,19 @@ async fn apply_settings_dropdown_pick(
                 let _ = state.config.save();
                 state.kitty_flush_needed = true;
                 state.show_toast(format!("Thumbnail Style: {}", st.label()));
+            }
+        }
+        HubActionId::ModalProportion => {
+            let modes = crate::config::ModalProportion::all();
+            if let Some(&prop) = modes.get(pick_idx) {
+                state.config.modal_proportion = prop;
+                let _ = state.config.save();
+                state.kitty_flush_needed = true;
+                state.show_toast(format!(
+                    "Popup & Studio Size: {} ({})",
+                    prop.label(),
+                    prop.description()
+                ));
             }
         }
         HubActionId::VideoDisplayMode => {
@@ -9388,6 +9402,7 @@ async fn execute_hub_action(
             state.settings_cursor = 0;
             let _ = state.config.save();
             sync_ui_mode_to_live_player(state);
+            state.kitty_flush_needed = true;
             state.show_toast(format!(
                 "Interface Mode: {} (switch anytime in Settings)",
                 state.config.ui_mode.label()
@@ -9582,6 +9597,15 @@ async fn execute_hub_action(
             state.show_toast(format!(
                 "Thumbnail Style: {}",
                 state.config.thumbnail_style.label()
+            ));
+        }
+        HubActionId::ModalProportion => {
+            state.config.modal_proportion = state.config.modal_proportion.next();
+            let _ = state.config.save();
+            state.kitty_flush_needed = true;
+            state.show_toast(format!(
+                "Popup & Studio Size: {}",
+                state.config.modal_proportion.label()
             ));
         }
         HubActionId::VideoDisplayMode => {
@@ -13388,6 +13412,31 @@ async fn handle_mouse_event(
                     apply_play_options_hit(hit, mouse.column, rect, state, pool, tx, client).await;
                     return true;
                 }
+                let modal = crate::state::play_options_modal_rect_for(
+                    frame_area,
+                    state.config.modal_proportion,
+                    state.is_lite_mode(),
+                );
+                if !in_rect(modal) {
+                    if state.studio.sub_lang_dropdown_open
+                        || state.studio.eq_dropdown_open
+                        || state.studio.picture_dropdown_open
+                        || state.studio.profile_dropdown_open
+                        || state.studio.hwdec_dropdown_open
+                        || state.studio.hwdec_guide_open
+                    {
+                        state.studio.sub_lang_dropdown_open = false;
+                        state.studio.eq_dropdown_open = false;
+                        state.studio.picture_dropdown_open = false;
+                        state.studio.profile_dropdown_open = false;
+                        state.studio.hwdec_dropdown_open = false;
+                        state.studio.hwdec_guide_open = false;
+                    } else {
+                        state.overlay = ActiveOverlay::None;
+                        state.kitty_flush_needed = true;
+                    }
+                    return true;
+                }
             }
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
                 if let Some((rect, pic_prop)) = state
@@ -13418,6 +13467,7 @@ async fn handle_mouse_event(
                     return true;
                 }
                 state.overlay = ActiveOverlay::None;
+                state.kitty_flush_needed = true;
                 return true;
             }
             if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
@@ -13895,9 +13945,12 @@ async fn handle_mouse_event(
                     }
                     return true;
                 }
-                if let Some(modal) =
-                    crate::state::active_modal_rect(frame_area, ActiveOverlay::MusicSettings)
-                {
+                if let Some(modal) = crate::state::active_modal_rect_for(
+                    frame_area,
+                    ActiveOverlay::MusicSettings,
+                    state.config.modal_proportion,
+                    state.is_lite_mode(),
+                ) {
                     if !in_rect(modal) {
                         state.overlay = ActiveOverlay::None;
                         state.kitty_flush_needed = true;
@@ -14282,6 +14335,26 @@ async fn handle_mouse_event(
                     && mouse.row < r.y + r.height
             };
             match mouse.kind {
+                MouseEventKind::Moved => {
+                    if let Some(ref mut dd) = state.settings_dropdown {
+                        if let Some((_, crate::state::SettingsHit::PickDropdown(idx))) = state
+                            .settings_hitboxes
+                            .iter()
+                            .rev()
+                            .find(|(r, h)| {
+                                in_rect(*r)
+                                    && matches!(h, crate::state::SettingsHit::PickDropdown(_))
+                            })
+                            .copied()
+                        {
+                            if dd.cursor != idx {
+                                dd.cursor = idx;
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
                 MouseEventKind::ScrollUp => {
                     if let Some(ref mut dd) = state.settings_dropdown {
                         dd.cursor = dd.cursor.saturating_sub(1);
@@ -14308,6 +14381,7 @@ async fn handle_mouse_event(
                         state.settings_dropdown = None;
                     } else {
                         state.overlay = ActiveOverlay::None;
+                        state.kitty_flush_needed = true;
                     }
                     return true;
                 }
@@ -14342,12 +14416,16 @@ async fn handle_mouse_event(
                         }
                         return true;
                     }
-                    if let Some(modal) =
-                        crate::state::active_modal_rect(frame_area, ActiveOverlay::Settings)
-                    {
+                    if let Some(modal) = crate::state::active_modal_rect_for(
+                        frame_area,
+                        ActiveOverlay::Settings,
+                        state.config.modal_proportion,
+                        state.is_lite_mode(),
+                    ) {
                         if !in_rect(modal) {
                             state.settings_dropdown = None;
                             state.overlay = ActiveOverlay::None;
+                            state.kitty_flush_needed = true;
                             return true;
                         }
                     }
@@ -17754,7 +17832,10 @@ async fn handle_overlay_key(
                 }
             } else {
                 match code {
-                    KeyCode::Esc => state.overlay = ActiveOverlay::None,
+                    KeyCode::Esc => {
+                        state.overlay = ActiveOverlay::None;
+                        state.kitty_flush_needed = true;
+                    }
                     KeyCode::Up => state.settings_cursor = state.settings_cursor.saturating_sub(1),
                     KeyCode::Down => {
                         let len = filtered_hub_items(state).len();

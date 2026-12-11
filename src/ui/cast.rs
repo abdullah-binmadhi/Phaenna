@@ -1,6 +1,6 @@
 //! AirPlay 2 & DLNA Smart TV Cast Modal (`C`).
 
-use crate::state::{centered_rect, AppState};
+use crate::state::{active_modal_rect_for, centered_rect, ActiveOverlay, AppState};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
@@ -11,7 +11,13 @@ use ratatui::{
 
 pub fn render_cast_modal(frame: &mut Frame, state: &AppState) {
     let theme = state.base_theme();
-    let area = centered_rect(68, 60, frame.area());
+    let area = active_modal_rect_for(
+        frame.area(),
+        ActiveOverlay::Cast,
+        state.config.modal_proportion,
+        state.is_lite_mode(),
+    )
+    .unwrap_or_else(|| centered_rect(68, 60, frame.area()));
     frame.render_widget(Clear, area);
 
     let outer = Block::default()

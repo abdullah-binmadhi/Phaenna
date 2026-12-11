@@ -4,7 +4,7 @@
 
 use crate::api::subtitles::subtitle_language_name;
 use crate::config::{AudioEqPreset, PerformanceMode, Quality};
-use crate::state::{active_modal_rect, ActiveOverlay, AppState, PlayOptionsHit};
+use crate::state::{play_options_modal_rect_for, AppState, PlayOptionsHit};
 use crate::ui::studio::captions::render_sub_lang_dropdown;
 use crate::ui::studio::mastering::estimate_mastering_impact;
 use crate::ui::studio::widgets::{push_line_hit, render_inline_pills};
@@ -60,15 +60,7 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
     state.live_playback.play_hitboxes.clear();
     let theme = *state.base_theme();
     let frame_area = frame.area();
-    let w = frame_area.width.saturating_sub(4).min(88).max(frame_area.width.min(70));
-    let h = frame_area.height.saturating_sub(2).min(25).max(frame_area.height.min(19));
-    let area = active_modal_rect(frame_area, ActiveOverlay::PlayOptions)
-        .map(|_| {
-            let x = frame_area.x + frame_area.width.saturating_sub(w) / 2;
-            let y = frame_area.y + frame_area.height.saturating_sub(h) / 2;
-            Rect::new(x, y, w, h)
-        })
-        .unwrap_or(frame_area);
+    let area = play_options_modal_rect_for(frame_area, state.config.modal_proportion, true);
 
     frame.render_widget(Clear, area);
 
@@ -86,9 +78,12 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
 
     let inner = outer.inner(area).inner(Margin {
         horizontal: 2,
-        vertical: 1,
+        vertical: if area.height >= 23 { 1 } else { 0 },
     });
     frame.render_widget(outer, area);
+    if inner.width < 20 || inner.height < 10 {
+        return;
+    }
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -373,8 +368,19 @@ pub(crate) fn render_eq_preset_dropdown(frame: &mut Frame, anchor: Rect, state: 
     let theme = *state.base_theme();
     let mut presets: Vec<AudioEqPreset> = AudioEqPreset::PRESETS_12.to_vec();
     presets.push(AudioEqPreset::Custom);
-    let pop_w = anchor.width.saturating_sub(14).clamp(44, 58);
-    let pop_h = (presets.len() as u16 + 2).min(anchor.height.saturating_sub(2)).max(6);
+    let max_w = anchor.width.saturating_sub(2).min(58);
+    let pop_w = anchor
+        .width
+        .saturating_sub(14)
+        .clamp(44u16.min(max_w), max_w)
+        .min(anchor.width);
+    let pop_h = (presets.len() as u16 + 2)
+        .min(anchor.height.saturating_sub(2))
+        .max(anchor.height.min(6))
+        .min(anchor.height);
+    if pop_w < 10 || pop_h < 3 {
+        return;
+    }
     let pop_x = anchor.x + anchor.width.saturating_sub(pop_w) / 2;
     let pop_y = anchor.y + anchor.height.saturating_sub(pop_h) / 2;
     let pop_rect = Rect::new(pop_x, pop_y, pop_w, pop_h);
