@@ -2129,6 +2129,7 @@ pub struct AppState {
     pub stream_ladder_cache: HashMap<String, ResolvedStreamLadder>,
     pub prefetch_focus_candidate: Option<(String, Instant)>,
     pub prefetch_in_flight: Option<String>,
+    pub prefetch_cooldown: HashMap<String, i64>,
     pub overlay_comments: Vec<crate::api::innertube::VideoComment>,
     pub overlay_comment_params: Option<String>,
     pub overlay_comments_video_id: Option<String>,
@@ -2416,6 +2417,7 @@ impl AppState {
             stream_ladder_cache: HashMap::new(),
             prefetch_focus_candidate: None,
             prefetch_in_flight: None,
+            prefetch_cooldown: HashMap::new(),
             overlay_comments: Vec::new(),
             overlay_comment_params: None,
             overlay_comments_video_id: None,
@@ -2947,7 +2949,11 @@ impl AppState {
             .get(&video.id)
             .or_else(|| self.stream_ladder_cache.get(&clean_id))
             .is_some_and(|l| l.is_fresh(now_unix));
-        if already_fresh {
+        let in_cooldown = self
+            .prefetch_cooldown
+            .get(&clean_id)
+            .is_some_and(|&ts| now_unix.saturating_sub(ts) < 300);
+        if already_fresh || in_cooldown {
             self.prefetch_focus_candidate = None;
             return None;
         }
@@ -2957,6 +2963,11 @@ impl AppState {
                 if now.saturating_duration_since(*settled_at) >= Duration::from_millis(750) {
                     self.prefetch_in_flight = Some(video.id.clone());
                     self.prefetch_focus_candidate = None;
+                    self.prefetch_cooldown.insert(clean_id, now_unix);
+                    if self.prefetch_cooldown.len() > 64 {
+                        self.prefetch_cooldown
+                            .retain(|_, &mut ts| now_unix.saturating_sub(ts) < 300);
+                    }
                     return Some(video.id);
                 }
                 None
@@ -5573,13 +5584,24 @@ mod tests {
             None
         );
 
-        // Once cached as fresh and in-flight cleared -> skipped
+        // Even if the probe fails (no ladder cached) and in-flight clears, 5-minute cooldown
+        // prevents an infinite 750ms retry loop while the user rests on that card.
         st.prefetch_in_flight = None;
+        assert_eq!(
+            st.poll_focused_stream_prefetch(t0 + Duration::from_secs(3), now_ts + 10),
+            None
+        );
+        assert_eq!(
+            st.poll_focused_stream_prefetch(t0 + Duration::from_secs(4), now_ts + 10),
+            None
+        );
+
+        // Once cooldown expires AND cached as fresh -> still skipped
         st.cache_stream_ladder(
             "dQw4w9WgXcQ",
             ResolvedStreamLadder {
                 video_id: "dQw4w9WgXcQ".into(),
-                resolved_at_unix: now_ts,
+                resolved_at_unix: now_ts + 400,
                 video_variants: Vec::new(),
                 audio_variants: Vec::new(),
                 preferred_sub_url: None,
@@ -5587,12 +5609,13 @@ mod tests {
             },
         );
         assert_eq!(
-            st.poll_focused_stream_prefetch(t0 + Duration::from_secs(3), now_ts),
+            st.poll_focused_stream_prefetch(t0 + Duration::from_secs(5), now_ts + 400),
             None
         );
 
         // UltraSaver mode disables prefetch completely
         st.stream_ladder_cache.clear();
+        st.prefetch_cooldown.clear();
         st.config.network_mode = NetworkMode::UltraSaver;
         assert_eq!(st.poll_focused_stream_prefetch(t0, now_ts), None);
         assert_eq!(
@@ -5601,6 +5624,7 @@ mod tests {
         );
 
         // Livestream cards are never prefetched
+        st.prefetch_cooldown.clear();
         st.config.network_mode = NetworkMode::Normal;
         if let Some((_, rec)) = st
             .categories

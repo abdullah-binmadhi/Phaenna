@@ -46,11 +46,16 @@ fn compile_macos_webview_auth() {
     let obj = out_dir.join("macos_webview_auth.o");
     let lib = out_dir.join("libphaenna_macos_webview.a");
 
-    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86_64") => "x86_64",
-        _ => "arm64",
+    let (arch, default_min_ver) = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => ("arm64", "11.0"),
+        Ok("x86_64") => ("x86_64", "10.13"),
+        _ => ("arm64", "11.0"),
     };
+    let min_ver = std::env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_min_ver.to_string());
+    let min_ver_flag = format!("-mmacosx-version-min={}", min_ver.trim());
 
     let cc_status = Command::new("clang")
         .args([
@@ -61,8 +66,8 @@ fn compile_macos_webview_auth() {
             "-Wextra",
             "-arch",
             arch,
-            "-mmacosx-version-min=11.0",
         ])
+        .arg(&min_ver_flag)
         .arg(src)
         .arg("-o")
         .arg(&obj)

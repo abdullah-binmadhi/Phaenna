@@ -1049,6 +1049,7 @@ async fn cdp_fetch_cookies_and_optionally_close(
     Some((jar, netscape, target_urls))
 }
 
+#[allow(dead_code)]
 struct BrowserSpec {
     id: &'static str,
     name: &'static str,
@@ -2307,20 +2308,20 @@ pub async fn run_browser_popup_google_signin(
     }
 
     #[cfg(not(target_os = "macos"))]
-    if find_binary("terminal-browser").is_some() {
-        return run_terminal_browser_popup_signin(&client, cancel_rx, on_ready).await;
+    {
+        if find_binary("terminal-browser").is_some() {
+            return run_terminal_browser_popup_signin(&client, cancel_rx, on_ready).await;
+        }
+
+        #[cfg(target_os = "linux")]
+        let msg = "No supported popup browser found (Chrome, Chromium, Firefox, Zen, Brave, Edge). Switch to [3] Cookie Import or [4] OAuth PKCE.";
+        #[cfg(target_os = "windows")]
+        let msg = "No supported popup browser found (Edge, Chrome, Firefox, Brave). Switch to [3] Cookie Import or [4] OAuth PKCE.";
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let msg = "No supported popup browser found. Switch to [3] Cookie Import or [4] OAuth PKCE.";
+
+        Err(msg.to_string())
     }
-
-    #[cfg(target_os = "linux")]
-    let msg = "No supported popup browser found (Chrome, Chromium, Firefox, Zen, Brave, Edge). Switch to [3] Cookie Import or [4] OAuth PKCE.";
-    #[cfg(target_os = "macos")]
-    let msg = "No supported popup browser found (Chrome, Firefox, Zen, Brave, Edge). Switch to [3] Cookie Import or [4] OAuth PKCE.";
-    #[cfg(target_os = "windows")]
-    let msg = "No supported popup browser found (Edge, Chrome, Firefox, Brave). Switch to [3] Cookie Import or [4] OAuth PKCE.";
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let msg = "No supported popup browser found. Switch to [3] Cookie Import or [4] OAuth PKCE.";
-
-    Err(msg.to_string())
 }
 
 /// Expand a leading `~` or `~/` and strip surrounding quotes from a user-supplied file path.

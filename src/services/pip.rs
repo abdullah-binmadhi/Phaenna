@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 //! Linux Wayland compositor Picture-in-Picture (PiP) & Fullscreen controller.
 //!
 //! macOS, Windows, and X11 honor `mpv`'s `ontop`, `border=no`, `window-scale`, and `geometry`
@@ -1134,7 +1135,7 @@ pub async fn apply_linux_fullscreen(
 }
 
 /// Walk parent PIDs from `start_pid` up toward PID 1 so we can locate Phaenna's own terminal window.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_mut, unused_variables))]
 fn collect_ancestor_pids(start_pid: u32) -> HashSet<u32> {
     let mut pids = HashSet::new();
     let mut cur = start_pid;

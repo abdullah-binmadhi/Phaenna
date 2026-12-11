@@ -61,9 +61,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: test suite
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo test
 
       - name: build release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: prepare artifact

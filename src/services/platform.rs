@@ -713,6 +713,7 @@ pub fn parse_linux_sysfs_power_thermal(
 /// Apply optional SoC/heatpipe wattage (e.g. Apple Silicon `macsmc_hwmon` Heatpipe Power)
 /// onto a `PowerThermalSnapshot` so fanless chassis warmth is reported accurately even when
 /// `/sys/class/thermal` only exposes the battery sensor.
+#[allow(dead_code)]
 pub fn apply_heatpipe_power_watts(
     mut snap: PowerThermalSnapshot,
     heatpipe_watts: Option<f32>,
@@ -1130,6 +1131,7 @@ pub struct ProcessResourceSnapshot {
 }
 
 /// Parse `(utime + stime)` clock ticks from Linux `/proc/<pid>/stat`.
+#[allow(dead_code)]
 pub fn parse_linux_proc_stat_ticks(stat_line: &str) -> Option<u64> {
     let close = stat_line.rfind(')')?;
     let rest = stat_line.get(close + 1..)?.trim();
@@ -1141,6 +1143,7 @@ pub fn parse_linux_proc_stat_ticks(stat_line: &str) -> Option<u64> {
 }
 
 /// Parse `VmRSS` in MiB from Linux `/proc/<pid>/status`.
+#[allow(dead_code)]
 pub fn parse_linux_proc_status_rss_mb(status_text: &str) -> Option<u32> {
     for line in status_text.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {

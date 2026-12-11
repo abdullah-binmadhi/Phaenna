@@ -109,14 +109,18 @@ static BOOL phaenna_is_google_or_yt_domain(NSString *domain) {
 
     [self.window setContentView:self.webView];
     [self.window makeKeyAndOrderFront:nil];
-    if (@available(macOS 14.0, *)) {
+    // Use runtime selector check instead of `@available(...)` so Clang does not emit
+    // `___isPlatformVersionAtLeast` (which lives in libclang_rt.osx.a and is omitted by
+    // rustc's `-nodefaultlibs` linker invocation under LTO/dead_strip on macOS).
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+    if ([NSApp respondsToSelector:@selector(activate)]) {
         [NSApp activate];
     } else {
-        #pragma clang diagnostic push
-        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         [NSApp activateIgnoringOtherApps:YES];
-        #pragma clang diagnostic pop
     }
+    #pragma clang diagnostic pop
 
     NSURL *url = [NSURL URLWithString:self.loginUrl];
     if (url) {
