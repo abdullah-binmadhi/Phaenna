@@ -399,11 +399,87 @@ pub enum ActiveOverlay {
     Calendar,
     Remote,
     Cast,
+    Proxy,
     Download,
     PlaylistPicker,
     Update,
     ConfirmQuit,
     ModePicker,
+}
+
+/// Active view tab inside the Proxy & Tunnel modal (`Quick` for casual 1-click, `Manual` for pro).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyModalTab {
+    #[default]
+    Quick,
+    Manual,
+}
+
+/// Live health status of the configured proxy tunnel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProxyHealthStatus {
+    #[default]
+    Idle,
+    Connected {
+        latency_ms: u64,
+        detail: String,
+    },
+    Error(String),
+}
+
+/// Clickable hitboxes inside the Proxy & Tunnel modal (`ActiveOverlay::Proxy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyHit {
+    Tab(ProxyModalTab),
+    AutoDetect,
+    QuickRow(usize),
+    ManualRow(usize),
+    Preset(usize),
+}
+
+/// Interactive state for the dual-mode Proxy & Tunnel configuration modal.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyModalState {
+    pub tab: ProxyModalTab,
+    pub quick_cursor: usize,
+    pub manual_cursor: usize,
+    pub editing: bool,
+    pub edit_buf: String,
+    pub preset_idx: usize,
+    pub is_detecting: bool,
+    pub is_testing: bool,
+    pub test_generation: u64,
+    pub health: ProxyHealthStatus,
+    pub bridge_addr: Option<String>,
+    pub detected_count: usize,
+    pub last_detected_source: Option<String>,
+    pub hitboxes: Vec<(Rect, ProxyHit)>,
+}
+
+impl ProxyModalState {
+    pub const QUICK_ROWS: usize = 4;
+    pub const MANUAL_ROWS: usize = 13;
+
+    pub fn active_cursor(&self) -> usize {
+        match self.tab {
+            ProxyModalTab::Quick => self.quick_cursor,
+            ProxyModalTab::Manual => self.manual_cursor,
+        }
+    }
+
+    pub fn active_cursor_mut(&mut self) -> &mut usize {
+        match self.tab {
+            ProxyModalTab::Quick => &mut self.quick_cursor,
+            ProxyModalTab::Manual => &mut self.manual_cursor,
+        }
+    }
+
+    pub fn active_row_count(&self) -> usize {
+        match self.tab {
+            ProxyModalTab::Quick => Self::QUICK_ROWS,
+            ProxyModalTab::Manual => Self::MANUAL_ROWS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -871,6 +947,19 @@ pub enum YtmAlbumPopupHit {
     SendAllToKaraoke,
 }
 
+/// Saved navigation snapshot for `Back` inside the Album / Playlist / Artist popup.
+#[derive(Debug, Clone)]
+pub struct YtmPopupHistoryEntry {
+    pub title: String,
+    pub browse_id: String,
+    pub params: Option<String>,
+    pub page: YtmPage,
+    pub section_filter: YtmArtistSectionTab,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub filter_query: String,
+}
+
 /// Interactive state for the centered Spotify-style Album / Playlist / Artist detail popup.
 #[derive(Debug, Clone)]
 pub struct YtmAlbumPopupState {
@@ -879,13 +968,19 @@ pub struct YtmAlbumPopupState {
     pub params: Option<String>,
     pub page: Option<YtmPage>,
     pub loading: bool,
+    pub loading_more: bool,
+    pub load_generation: u64,
+    pub auto_pages_loaded: usize,
+    pub seen_continuations: HashSet<String>,
     pub error: Option<String>,
     pub cursor: usize,
     pub scroll: usize,
     pub drawer_open: bool,
     pub last_click: Option<(usize, Instant)>,
     pub section_filter: YtmArtistSectionTab,
-    pub history: Vec<(String, String, Option<String>, YtmPage)>,
+    pub filter_query: String,
+    pub filter_editing: bool,
+    pub history: Vec<YtmPopupHistoryEntry>,
     pub hitboxes: Vec<(Rect, YtmAlbumPopupHit)>,
 }
 
@@ -897,12 +992,18 @@ impl Default for YtmAlbumPopupState {
             params: None,
             page: None,
             loading: false,
+            loading_more: false,
+            load_generation: 0,
+            auto_pages_loaded: 0,
+            seen_continuations: HashSet::new(),
             error: None,
             cursor: 0,
             scroll: 0,
             drawer_open: true,
             last_click: None,
             section_filter: YtmArtistSectionTab::All,
+            filter_query: String::new(),
+            filter_editing: false,
             history: Vec::new(),
             hitboxes: Vec::new(),
         }
@@ -966,10 +1067,15 @@ pub struct YtmMusicState {
     pub scroll: usize,
     pub loading: bool,
     pub loading_label: String,
+    pub loading_more_sections: HashSet<YtmSection>,
+    pub seen_section_continuations: HashMap<YtmSection, HashSet<String>>,
     pub error: Option<String>,
     pub queue: Vec<YtmTrack>,
     pub queue_index: usize,
     pub queue_continuation: Option<String>,
+    pub queue_loading_more: bool,
+    pub radio_seed_pending: bool,
+    pub active_queue_browse_id: Option<String>,
     pub shuffle: bool,
     pub repeat: YtmRepeatMode,
     pub video_mode: bool,
@@ -1027,10 +1133,15 @@ impl Default for YtmMusicState {
             scroll: 0,
             loading: false,
             loading_label: String::new(),
+            loading_more_sections: HashSet::new(),
+            seen_section_continuations: HashMap::new(),
             error: None,
             queue: Vec::new(),
             queue_index: 0,
             queue_continuation: None,
+            queue_loading_more: false,
+            radio_seed_pending: false,
+            active_queue_browse_id: None,
             shuffle: false,
             repeat: YtmRepeatMode::Off,
             video_mode: false,
@@ -2188,6 +2299,7 @@ pub struct AppState {
     pub remote_handle: Option<RemoteServerHandle>,
     pub cast_devices: Vec<CastDevice>,
     pub cast_cursor: usize,
+    pub proxy_modal: ProxyModalState,
     pub is_scanning_cast: bool,
     pub active_download: Option<DownloadJobState>,
     pub download_modal: DownloadModalState,
@@ -2480,6 +2592,7 @@ impl AppState {
             remote_handle: None,
             cast_devices: Vec::new(),
             cast_cursor: 0,
+            proxy_modal: ProxyModalState::default(),
             is_scanning_cast: false,
             active_download: None,
             download_modal: DownloadModalState::default(),
@@ -5242,6 +5355,11 @@ pub fn active_modal_rect_for(
             ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 84, 16, 22),
             ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 96, 16, 26),
             ModalProportion::Classic => centered_rect(68, 60, frame_area),
+        }),
+        ActiveOverlay::Proxy => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 76, 94, 22, 27),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 80, 104, 22, 30),
+            ModalProportion::Classic => centered_rect(76, 72, frame_area),
         }),
         ActiveOverlay::Download => Some(download_modal_rect(frame_area)),
         ActiveOverlay::PlaylistPicker => Some(match proportion {

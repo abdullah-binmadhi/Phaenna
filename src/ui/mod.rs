@@ -13,6 +13,7 @@ pub mod karaoke;
 pub mod login;
 pub mod music;
 pub mod play_options;
+pub mod proxy;
 pub mod remote;
 pub mod search;
 pub mod settings;
@@ -101,6 +102,7 @@ pub fn render_app(frame: &mut Frame, state: &mut AppState) {
         ActiveOverlay::Calendar => calendar::render_calendar_modal(frame, state),
         ActiveOverlay::Remote => remote::render_remote_modal(frame, state),
         ActiveOverlay::Cast => cast::render_cast_modal(frame, state),
+        ActiveOverlay::Proxy => proxy::render_proxy_modal(frame, state),
         ActiveOverlay::Download => download::render_download_modal(frame, state),
         ActiveOverlay::PlaylistPicker => download::render_playlist_picker_modal(frame, state),
         ActiveOverlay::Update => update_modal::render_update_modal(frame, state),

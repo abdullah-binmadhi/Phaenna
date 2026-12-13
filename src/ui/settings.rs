@@ -20,6 +20,7 @@ pub enum HubActionId {
     AutoFullscreen,
     PipMode,
     NetworkMode,
+    ProxyConfig,
     ForceIpv4,
     AutoAbrDownshift,
     SponsorBlockMode,
@@ -76,6 +77,21 @@ fn short_quality_badge(q: crate::config::Quality) -> &'static str {
         Quality::P480 => "480p",
         Quality::P360 => "360p",
         Quality::AudioOnly => "Audio Only",
+    }
+}
+
+fn short_proxy_badge(state: &AppState) -> String {
+    let cfg = &state.config.proxy;
+    if !cfg.enabled {
+        return "[ OFF ]".to_string();
+    }
+    let proto = cfg.protocol_badge();
+    match &state.proxy_modal.health {
+        crate::state::ProxyHealthStatus::Connected { latency_ms, .. } => {
+            format!("[ ON · {proto} · {latency_ms}ms ]")
+        }
+        crate::state::ProxyHealthStatus::Error(_) => format!("[ {proto} · ERR ]"),
+        crate::state::ProxyHealthStatus::Idle => format!("[ ON · {proto} ]"),
     }
 }
 
@@ -324,6 +340,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 keywords: "account login sign in google subscriptions history",
                 badge: if state.auth_vault.is_authenticated() { "[ Signed In ]".to_string() } else { "[ Guest ]".to_string() },
                 description: "Sign in to sync your subscriptions, watch history, and YouTube Music library.",
+            },
+            HubItem {
+                id: HubActionId::ProxyConfig,
+                category: "NETWORK & PROXY",
+                label: "Proxy & Tunnel (App + mpv)",
+                keywords: "proxy socks socks5 http tunnel vpn v2ray clash tor mpv bypass auto",
+                badge: short_proxy_badge(state),
+                description: "Route Phaenna and mpv through a SOCKS5 or HTTP proxy with 1-click Auto-Detect or manual pro controls.",
             },
             HubItem {
                 id: HubActionId::CheckUpdates,
@@ -622,6 +646,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             keywords: "cast tv airplay dlna upnp ssdp living room",
             badge: format!("[ {} found ]", state.cast_devices.len()),
             description: "Scan local network for AirPlay 2 & DLNA Smart TVs and hand off streams.",
+        },
+        HubItem {
+            id: HubActionId::ProxyConfig,
+            category: "NETWORK & PROXY",
+            label: "Proxy & Tunnel (App + mpv)",
+            keywords: "proxy socks socks5 socks5h http https tunnel vpn v2ray clash singbox tor ssh mpv bridge",
+            badge: short_proxy_badge(state),
+            description: "Configure SOCKS5/HTTP proxy for App + mpv (with automatic in-process mpv SOCKS5 bridge, 1-click Auto-Detect, and full manual controls).",
         },
         HubItem {
             id: HubActionId::GoogleAccountHub,

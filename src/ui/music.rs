@@ -58,6 +58,18 @@ pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     crate::ui::bidi::shape_tui_line(&truncate_str_logical(s, max_chars))
 }
 
+/// Truncate and right-pad a string to an exact terminal display-column width so CJK / wide
+/// characters never shift trailing columns or misalign mouse hitboxes.
+fn pad_right_display(s: &str, target_cols: usize) -> String {
+    let shown = truncate_str(s, target_cols);
+    let used = crate::ui::bidi::display_width(&shown);
+    if used >= target_cols {
+        shown
+    } else {
+        format!("{shown}{}", " ".repeat(target_cols - used))
+    }
+}
+
 /// Queue a square cover image (`ytm:...`) if missing from cache, accepting canonical or bare keys cleanly.
 fn queue_music_cover(state: &mut AppState, key: &str, url: &str, priority: ThumbPriority) {
     if key.is_empty() || url.is_empty() {
@@ -1090,12 +1102,19 @@ fn render_track_table(
         let is_sel = idx == state.music.cursor;
         let is_playing = active_vid.as_deref() == Some(tr.video_id.as_str());
         let bg = Color::Reset;
-        let lead = if is_playing {
-            "▶ ".to_string()
-        } else if is_sel {
-            "▸ ".to_string()
+        let num_w = if total >= 1000 {
+            5
+        } else if total >= 100 {
+            4
         } else {
-            format!("{:>2}.", idx + 1)
+            3
+        };
+        let lead = if is_playing {
+            format!("{:>width$}", "▶ ", width = num_w)
+        } else if is_sel {
+            format!("{:>width$}", "▸ ", width = num_w)
+        } else {
+            format!("{:>width$}.", idx + 1, width = num_w - 1)
         };
         let liked = state.music.liked_ids.contains(&tr.video_id);
         let heart = if liked { "♥ " } else { "  " };
@@ -1106,19 +1125,20 @@ fn render_track_table(
             .unwrap_or_default();
 
         let w = list_area.width as usize;
-        let t_budget = ((w.saturating_sub(14)) * 52) / 100;
-        let a_budget = (w.saturating_sub(14)).saturating_sub(t_budget);
-        let t_str = truncate_str(&tr.title, t_budget.max(8));
+        let fixed_cols = 11 + num_w;
+        let t_budget = ((w.saturating_sub(fixed_cols)) * 52) / 100;
+        let a_budget = (w.saturating_sub(fixed_cols)).saturating_sub(t_budget);
+        let t_str = pad_right_display(&tr.title, t_budget.max(8));
         let meta = if let Some(ref alb) = tr.album {
             format!("{} · {alb}", tr.artist)
         } else {
             tr.artist.clone()
         };
-        let a_str = truncate_str(&meta, a_budget.max(6));
+        let a_str = pad_right_display(&meta, a_budget.max(6));
 
         let spans = vec![
             Span::styled(
-                format!(" {lead:<3} "),
+                format!(" {lead:<width$} ", width = num_w),
                 Style::default()
                     .fg(if is_playing {
                         spotify_green
@@ -1130,7 +1150,7 @@ fn render_track_table(
                     .bg(bg),
             ),
             Span::styled(
-                format!("{t_str:<width$}", width = t_budget.max(8)),
+                t_str,
                 Style::default()
                     .fg(if is_playing {
                         spotify_green
@@ -1143,10 +1163,7 @@ fn render_track_table(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(
-                format!("{a_str:<width$}", width = a_budget.max(6)),
-                Style::default().fg(theme.text_dim).bg(bg),
-            ),
+            Span::styled(a_str, Style::default().fg(theme.text_dim).bg(bg)),
             Span::styled(
                 heart,
                 Style::default().fg(Color::Rgb(255, 90, 130)).bg(bg),
@@ -3094,15 +3111,18 @@ fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Build the unified, scrollable row list for an Album / Playlist / Artist popup so rendering,
-/// mouse hit-testing, and keyboard navigation stay 100% synchronized.
-pub fn popup_nav_rows(
+/// Build the unified, scrollable row list with an optional case-insensitive substring filter
+/// so rendering, mouse hit-testing, and keyboard navigation stay 100% synchronized.
+pub fn popup_nav_rows_filtered(
     page: &YtmPage,
     tab: YtmArtistSectionTab,
     about_width: usize,
+    filter_query: &str,
 ) -> (Vec<PopupNavRow>, usize) {
     let mut rows = Vec::new();
     let mut sel_count = 0usize;
+    let needle = filter_query.trim().to_ascii_lowercase();
+    let has_filter = !needle.is_empty();
 
     let track_vids: std::collections::HashSet<&str> =
         page.tracks.iter().map(|t| t.video_id.as_str()).collect();
@@ -3111,7 +3131,23 @@ pub fn popup_nav_rows(
         // 1. Top Songs / Tracks table (when visible for current tab)
         if !page.tracks.is_empty() && matches!(tab, YtmArtistSectionTab::All | YtmArtistSectionTab::TopSongs)
         {
-            if page.is_artist_profile {
+            let matching_tracks: Vec<usize> = page
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, tr)| {
+                    !has_filter
+                        || tr.title.to_ascii_lowercase().contains(&needle)
+                        || tr.artist.to_ascii_lowercase().contains(&needle)
+                        || tr
+                            .album
+                            .as_deref()
+                            .is_some_and(|a| a.to_ascii_lowercase().contains(&needle))
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            if page.is_artist_profile && (!has_filter || !matching_tracks.is_empty()) {
                 let more_idx = page.shelves.iter().position(|s| {
                     s.more_browse_id.is_some()
                         && (s.title.to_ascii_lowercase().contains("song")
@@ -3124,7 +3160,7 @@ pub fn popup_nav_rows(
                     more_shelf_idx: more_idx,
                 });
             }
-            for (t_idx, _) in page.tracks.iter().enumerate() {
+            for t_idx in matching_tracks {
                 let sel_idx = sel_count;
                 sel_count += 1;
                 rows.push(PopupNavRow::Track { sel_idx, track_idx: t_idx });
@@ -3150,24 +3186,40 @@ pub fn popup_nav_rows(
                 continue;
             }
 
+            let mut matched_items: Vec<(usize, YtmShelfItem)> = Vec::new();
+            for it in &shelf.items {
+                let idx = flat_item_idx;
+                flat_item_idx += 1;
+                if !has_filter
+                    || it.title.to_ascii_lowercase().contains(&needle)
+                    || it.subtitle.to_ascii_lowercase().contains(&needle)
+                {
+                    matched_items.push((idx, it.clone()));
+                }
+            }
+            if matched_items.is_empty() {
+                continue;
+            }
+
             rows.push(PopupNavRow::SectionHeader {
                 title: shelf.title.to_ascii_uppercase(),
                 more_shelf_idx: shelf.more_browse_id.is_some().then_some(s_idx),
             });
-            for it in &shelf.items {
+            for (idx, item) in matched_items {
                 let sel_idx = sel_count;
                 sel_count += 1;
                 rows.push(PopupNavRow::ShelfItem {
                     sel_idx,
-                    flat_item_idx,
-                    item: it.clone(),
+                    flat_item_idx: idx,
+                    item,
                 });
-                flat_item_idx += 1;
             }
         }
 
         // 3. About Artist Bio section
-        if page.is_artist_profile && matches!(tab, YtmArtistSectionTab::All | YtmArtistSectionTab::About)
+        if !has_filter
+            && page.is_artist_profile
+            && matches!(tab, YtmArtistSectionTab::All | YtmArtistSectionTab::About)
         {
             if let Some(ref desc) = page.header_description {
                 rows.push(PopupNavRow::SectionHeader {
@@ -3180,7 +3232,17 @@ pub fn popup_nav_rows(
             }
         }
     } else {
-        for (t_idx, _) in page.tracks.iter().enumerate() {
+        for (t_idx, tr) in page.tracks.iter().enumerate() {
+            if has_filter
+                && !tr.title.to_ascii_lowercase().contains(&needle)
+                && !tr.artist.to_ascii_lowercase().contains(&needle)
+                && !tr
+                    .album
+                    .as_deref()
+                    .is_some_and(|a| a.to_ascii_lowercase().contains(&needle))
+            {
+                continue;
+            }
             let sel_idx = sel_count;
             sel_count += 1;
             rows.push(PopupNavRow::Track { sel_idx, track_idx: t_idx });
@@ -3190,13 +3252,14 @@ pub fn popup_nav_rows(
     (rows, sel_count)
 }
 
-/// Resolve primary activation / queue / like target for a popup row cursor.
-pub fn popup_target_for_cursor(
+/// Resolve primary activation / queue / like target for a popup row cursor under an active filter.
+pub fn popup_target_for_cursor_filtered(
     page: &YtmPage,
     tab: YtmArtistSectionTab,
     sel_cursor: usize,
+    filter_query: &str,
 ) -> Option<(YtmAlbumPopupHit, Option<usize>)> {
-    let (rows, _) = popup_nav_rows(page, tab, 80);
+    let (rows, _) = popup_nav_rows_filtered(page, tab, 80, filter_query);
     for row in rows {
         match row {
             PopupNavRow::Track { sel_idx, track_idx } if sel_idx == sel_cursor => {
@@ -3213,6 +3276,36 @@ pub fn popup_target_for_cursor(
         }
     }
     None
+}
+
+/// Find the `more_shelf_idx` of the section currently containing `sel_cursor` (or the first
+/// expandable section if none precedes the cursor), enabling keyboard `[m]` expansion.
+pub fn popup_active_more_shelf_idx(
+    page: &YtmPage,
+    tab: YtmArtistSectionTab,
+    sel_cursor: usize,
+    filter_query: &str,
+) -> Option<usize> {
+    let (rows, _) = popup_nav_rows_filtered(page, tab, 80, filter_query);
+    let mut current_more: Option<usize> = None;
+    let mut first_more: Option<usize> = None;
+    for row in rows {
+        match row {
+            PopupNavRow::SectionHeader { more_shelf_idx, .. } => {
+                current_more = more_shelf_idx;
+                if first_more.is_none() {
+                    first_more = more_shelf_idx;
+                }
+            }
+            PopupNavRow::Track { sel_idx, .. } | PopupNavRow::ShelfItem { sel_idx, .. } => {
+                if sel_idx == sel_cursor {
+                    return current_more.or(first_more);
+                }
+            }
+            PopupNavRow::AboutLine { .. } => {}
+        }
+    }
+    first_more
 }
 
 /// Centered Transparent Spotify-style Album / Playlist / Artist Detail Popup Modal.
@@ -3245,8 +3338,13 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
         })
     });
     let highlighted_track = page_opt.as_ref().and_then(|p| {
-        popup_target_for_cursor(p, state.music.album_popup.section_filter, state.music.album_popup.cursor)
-            .and_then(|(_, opt_tidx)| opt_tidx.and_then(|ti| p.tracks.get(ti).cloned()))
+        popup_target_for_cursor_filtered(
+            p,
+            state.music.album_popup.section_filter,
+            state.music.album_popup.cursor,
+            &state.music.album_popup.filter_query,
+        )
+        .and_then(|(_, opt_tidx)| opt_tidx.and_then(|ti| p.tracks.get(ti).cloned()))
     });
 
     let (art_key, art_url, dynamic_badge) = if let Some(ref p) = page_opt {
@@ -3476,12 +3574,24 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                 meta_parts.push(summary.to_string());
             }
             let status_line = if let Some((idx, ref playing_tr)) = dynamic_badge {
-                format!(
-                    "▶ Playing #{}: {} — {}",
-                    idx + 1,
-                    playing_tr.title,
-                    playing_tr.artist
-                )
+                if state.music.album_popup.loading_more {
+                    format!(
+                        "▶ Playing #{}: {} — {} ({} loaded, loading more…)",
+                        idx + 1,
+                        playing_tr.title,
+                        playing_tr.artist,
+                        p.tracks.len()
+                    )
+                } else {
+                    format!(
+                        "▶ Playing #{}: {} — {}",
+                        idx + 1,
+                        playing_tr.title,
+                        playing_tr.artist
+                    )
+                }
+            } else if state.music.album_popup.loading_more {
+                format!("{} tracks loaded (loading more…)", p.tracks.len())
             } else {
                 format!("{} tracks loaded", p.tracks.len())
             };
@@ -3648,10 +3758,11 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
             body,
         );
     } else if let Some(ref p) = page_opt {
-        let (rows, sel_count) = popup_nav_rows(
+        let (rows, sel_count) = popup_nav_rows_filtered(
             p,
             state.music.album_popup.section_filter,
             body.width.saturating_sub(4) as usize,
+            &state.music.album_popup.filter_query,
         );
         if sel_count > 0 && state.music.album_popup.cursor >= sel_count {
             state.music.album_popup.cursor = sel_count - 1;
@@ -3754,12 +3865,19 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                     let is_playing = active_vid.as_deref() == Some(tr.video_id.as_str());
                     let bg = Color::Reset;
                     let liked = state.music.liked_ids.contains(&tr.video_id);
-                    let lead = if is_playing {
-                        "▶ ".to_string()
-                    } else if is_sel {
-                        "› ".to_string()
+                    let num_w = if p.tracks.len() >= 1000 {
+                        5
+                    } else if p.tracks.len() >= 100 {
+                        4
                     } else {
-                        format!("{:>2}.", track_idx + 1)
+                        3
+                    };
+                    let lead = if is_playing {
+                        format!("{:>width$}", "▶ ", width = num_w)
+                    } else if is_sel {
+                        format!("{:>width$}", "› ", width = num_w)
+                    } else {
+                        format!("{:>width$}.", track_idx + 1, width = num_w - 1)
                     };
                     let dur = tr
                         .duration_text
@@ -3767,8 +3885,9 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                         .or_else(|| tr.duration_secs.map(format_duration_secs))
                         .unwrap_or_default();
                     let w = r.width as usize;
-                    let t_w = (w.saturating_sub(30) * 58) / 100;
-                    let a_w = w.saturating_sub(30 + t_w);
+                    let fixed_cols = 20 + num_w;
+                    let t_w = ((w.saturating_sub(fixed_cols) * 58) / 100).max(6);
+                    let a_w = w.saturating_sub(fixed_cols + t_w).max(6);
                     let artist_plays = tr
                         .plays_text
                         .as_deref()
@@ -3778,30 +3897,39 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                     let pill_k = " +K ";
                     let pill_q = " +Q ";
                     let pill_h = if liked { " ♥ " } else { " ♡ " };
-                    let hx = r.x + r.width.saturating_sub(18);
-                    let qx = r.x + r.width.saturating_sub(14);
-                    let kx = r.x + r.width.saturating_sub(10);
+                    // Compute pill hitboxes directly from rendered preceding column widths
+                    // (`" {lead} "` + title + `" "` + artist) so they never drift from the pills.
+                    let pill_start = r.x.saturating_add((num_w + 2 + t_w + 1 + a_w) as u16);
+                    let hx = pill_start;
+                    let qx = hx.saturating_add(3);
+                    let kx = qx.saturating_add(4);
                     // Push row SelectRow first, then specific pill hitboxes so .rev() prioritizes pills!
                     state
                         .music
                         .album_popup
                         .hitboxes
                         .push((r, YtmAlbumPopupHit::SelectRow(*sel_idx)));
-                    state
-                        .music
-                        .album_popup
-                        .hitboxes
-                        .push((Rect::new(hx, row_y, 3, 1), YtmAlbumPopupHit::LikeTrack(*track_idx)));
-                    state
-                        .music
-                        .album_popup
-                        .hitboxes
-                        .push((Rect::new(qx, row_y, 4, 1), YtmAlbumPopupHit::QueueTrack(*track_idx)));
-                    state
-                        .music
-                        .album_popup
-                        .hitboxes
-                        .push((Rect::new(kx, row_y, 4, 1), YtmAlbumPopupHit::KaraokeTrack(*track_idx)));
+                    if hx.saturating_add(3) <= r.right() {
+                        state
+                            .music
+                            .album_popup
+                            .hitboxes
+                            .push((Rect::new(hx, row_y, 3, 1), YtmAlbumPopupHit::LikeTrack(*track_idx)));
+                    }
+                    if qx.saturating_add(4) <= r.right() {
+                        state
+                            .music
+                            .album_popup
+                            .hitboxes
+                            .push((Rect::new(qx, row_y, 4, 1), YtmAlbumPopupHit::QueueTrack(*track_idx)));
+                    }
+                    if kx.saturating_add(4) <= r.right() {
+                        state
+                            .music
+                            .album_popup
+                            .hitboxes
+                            .push((Rect::new(kx, row_y, 4, 1), YtmAlbumPopupHit::KaraokeTrack(*track_idx)));
+                    }
 
                     let title_col = if is_playing {
                         spotify_green
@@ -3813,7 +3941,7 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                     frame.render_widget(
                         Paragraph::new(Line::from(vec![
                             Span::styled(
-                                format!(" {lead:<3} "),
+                                format!(" {lead:<width$} ", width = num_w),
                                 Style::default()
                                     .fg(if is_playing {
                                         spotify_green
@@ -3826,11 +3954,7 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
-                                format!(
-                                    "{:<w$}",
-                                    truncate_str(&tr.title, t_w.max(6)),
-                                    w = t_w.max(6)
-                                ),
+                                pad_right_display(&tr.title, t_w),
                                 Style::default()
                                     .fg(title_col)
                                     .bg(bg)
@@ -3838,11 +3962,7 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                             ),
                             Span::raw(" "),
                             Span::styled(
-                                format!(
-                                    "{:<w$}",
-                                    truncate_str(&artist_plays, a_w.max(6)),
-                                    w = a_w.max(6)
-                                ),
+                                pad_right_display(&artist_plays, a_w),
                                 Style::default().fg(pal.text_dim).bg(bg),
                             ),
                             Span::styled(
@@ -4178,14 +4298,31 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
         }
     }
 
+    let footer_text = if state.music.album_popup.filter_editing {
+        format!(
+            "Filter: /{}▌  ·  [Enter] Apply · [Esc] Clear",
+            state.music.album_popup.filter_query
+        )
+    } else if !state.music.album_popup.filter_query.is_empty() {
+        format!(
+            "Filtered by '{}' · [/] Edit · [Esc] Clear · [Enter] Play · [+Q/a] Queue",
+            state.music.album_popup.filter_query
+        )
+    } else if is_artist {
+        "[Enter] Play/Open · [m] More > · [/] Filter · [d] Drawer · [<- Back] · [Esc] Close"
+            .to_string()
+    } else {
+        "[Enter] Play · [/] Filter · [+Q/a] Queue · [+K/K] Karaoke · [♥/l] Like · [Esc] Close"
+            .to_string()
+    };
     frame.render_widget(
-        Paragraph::new(if is_artist {
-            "[1x Click] Preview Cover · [2x Click/Enter] Play, Watch Video or Open · [d] Drawer · [<- Back] · [Esc] Close"
-        } else {
-            "[1x Click] Inspect · [2x Click/Enter] Play · [+Q/a] Queue · [+K/K] Karaoke · [♥/l] Like · [Esc] Close"
-        })
-        .alignment(Alignment::Center)
-        .style(Style::default().fg(pal.text_dim)),
+        Paragraph::new(footer_text)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(if state.music.album_popup.filter_editing {
+                pal.accent
+            } else {
+                pal.text_dim
+            })),
         footer,
     );
 }
@@ -5436,5 +5573,86 @@ mod tests {
         let clipped = truncate_words_clean("Album · Very Long Artist Name", 20);
         assert!(!clipped.ends_with("Arti…"));
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn test_album_popup_renders_over_100_tracks_with_filter_and_loading_more() {
+        let backend = TestBackend::new(120, 32);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut st = AppState::new(crate::config::Config::default());
+        st.overlay = ActiveOverlay::MusicAlbum;
+        st.music.album_popup.title = "Big Playlist".to_string();
+        st.music.album_popup.browse_id = "VLPL_big".to_string();
+        st.music.album_popup.loading_more = true;
+        st.music.album_popup.cursor = 104;
+
+        let tracks: Vec<YtmTrack> = (0..120)
+            .map(|i| YtmTrack {
+                video_id: format!("vid_{i}"),
+                title: format!("Song Number {}", i + 1),
+                artist: format!("Artist {}", i % 5),
+                artist_browse_id: None,
+                album: None,
+                album_browse_id: None,
+                duration_text: Some("3:15".to_string()),
+                duration_secs: Some(195),
+                plays_text: None,
+                thumb_url: String::new(),
+                playlist_id: None,
+                kind: YtmItemKind::Song,
+            })
+            .collect();
+        st.music.album_popup.page = Some(YtmPage {
+            header_title: Some("Big Playlist".to_string()),
+            tracks,
+            ..Default::default()
+        });
+
+        term.draw(|f| render_album_popup_modal(f, &mut st)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("120 tracks loaded (loading more"));
+        assert!(text.contains("Song Number 105"));
+        assert!(text.contains("104."));
+
+        // Filter to a specific track
+        st.music.album_popup.filter_query = "Number 119".to_string();
+        st.music.album_popup.cursor = 0;
+        let p = st.music.album_popup.page.as_ref().unwrap();
+        let (_, count) = popup_nav_rows_filtered(p, YtmArtistSectionTab::All, 80, "Number 119");
+        assert_eq!(count, 1);
+        let target = popup_target_for_cursor_filtered(p, YtmArtistSectionTab::All, 0, "Number 119");
+        assert_eq!(target, Some((YtmAlbumPopupHit::PlayTrack(118), Some(118))));
+
+        // CJK wide-character right padding must equal exact display column width
+        let padded_cjk = pad_right_display("赤い神Enryu", 16);
+        assert_eq!(crate::ui::bidi::display_width(&padded_cjk), 16);
+        let padded_ascii = pad_right_display("Amira Elfeky", 16);
+        assert_eq!(crate::ui::bidi::display_width(&padded_ascii), 16);
+
+        // Verify track action pill hitboxes (♡ / +Q / +K) align exactly with rendered buffer cells
+        st.music.album_popup.filter_query.clear();
+        term.draw(|f| render_album_popup_modal(f, &mut st)).unwrap();
+        let buf = term.backend().buffer();
+        for (rect, hit) in &st.music.album_popup.hitboxes {
+            let expected_tok = match hit {
+                YtmAlbumPopupHit::LikeTrack(_) => "♡",
+                YtmAlbumPopupHit::QueueTrack(_) => "+Q",
+                YtmAlbumPopupHit::KaraokeTrack(_) => "+K",
+                _ => continue,
+            };
+            let cell_str: String = (rect.x..rect.x + rect.width)
+                .map(|x| buf[(x, rect.y)].symbol())
+                .collect();
+            assert!(
+                cell_str.contains(expected_tok),
+                "pill hitbox {hit:?} at {rect:?} rendered '{cell_str}', expected '{expected_tok}'"
+            );
+        }
     }
 }

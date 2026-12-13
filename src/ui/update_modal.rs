@@ -22,32 +22,14 @@ const CYAN: Color = Color::Rgb(56, 189, 248);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const CORAL: Color = Color::Rgb(248, 113, 113);
 
-const WHATS_NEW_V2_5_1_POPUP_SIZE_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_5_1_popup_size.jpg");
-const WHATS_NEW_V2_4_1_LIVE_SPLIT_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_1_live_split.jpg");
-const WHATS_NEW_V2_4_1_MPV_CHAT_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_1_mpv_chat.jpg");
-const WHATS_NEW_V2_4_1_TOPIC_CHIPS_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_1_topic_chips.jpg");
-const WHATS_NEW_V2_4_1_PLAYLISTS_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_1_playlists.jpg");
-const WHATS_NEW_V2_4_1_DOWNLOADS_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_1_downloads.jpg");
-const WHATS_NEW_V2_4_HUD_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_preview.jpg");
-const WHATS_NEW_V2_4_DECODE_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_preview_2.jpg");
-const WHATS_NEW_V2_4_GUIDE_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_preview_3.jpg");
-const WHATS_NEW_V2_4_YTM_GRID_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_preview_4.jpg");
-const WHATS_NEW_V2_4_YTM_BAR_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_preview_5.jpg");
-const WHATS_NEW_V2_4_YTM_FULL_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_4_preview_6.jpg");
+const WHATS_NEW_V2_6_PROXY_QUICK_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_6_proxy_quick.jpg");
+const WHATS_NEW_V2_6_PROXY_MANUAL_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_6_proxy_manual.jpg");
+const WHATS_NEW_V2_6_MUSIC_ARTIST_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_6_music_artist.jpg");
 
-pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 12;
+pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 3;
 pub const UPDATE_MODAL_PREVIEW_HITBOX_COUNT: usize = UPDATE_MODAL_PREVIEW_COUNT + 2;
 
 /// Render release notes alongside a single large interactive 1–3 preview gallery when the
@@ -81,64 +63,19 @@ fn render_notes_with_previews(
 
         let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_PREVIEW_COUNT] = [
             (
-                " Preview 1/12 · Popup & Studio Size ",
-                "__whats_new_v2_5_1_popup_size__",
-                WHATS_NEW_V2_5_1_POPUP_SIZE_JPG,
+                " Preview 1/3 · One-Click Proxy Setup ",
+                "__whats_new_v2_6_proxy_quick__",
+                WHATS_NEW_V2_6_PROXY_QUICK_JPG,
             ),
             (
-                " Preview 2/12 · Sprout Split Live Chat ",
-                "__whats_new_v2_4_1_live_split__",
-                WHATS_NEW_V2_4_1_LIVE_SPLIT_JPG,
+                " Preview 2/3 · Pro Manual Proxy Controls ",
+                "__whats_new_v2_6_proxy_manual__",
+                WHATS_NEW_V2_6_PROXY_MANUAL_JPG,
             ),
             (
-                " Preview 3/12 · mpv Twitch Live Chat ",
-                "__whats_new_v2_4_1_mpv_chat__",
-                WHATS_NEW_V2_4_1_MPV_CHAT_JPG,
-            ),
-            (
-                " Preview 4/12 · Home Topic Chips ",
-                "__whats_new_v2_4_1_topic_chips__",
-                WHATS_NEW_V2_4_1_TOPIC_CHIPS_JPG,
-            ),
-            (
-                " Preview 5/12 · YouTube Playlists Bar ",
-                "__whats_new_v2_4_1_playlists__",
-                WHATS_NEW_V2_4_1_PLAYLISTS_JPG,
-            ),
-            (
-                " Preview 6/12 · Offline Download Library ",
-                "__whats_new_v2_4_1_downloads__",
-                WHATS_NEW_V2_4_1_DOWNLOADS_JPG,
-            ),
-            (
-                " Preview 7/12 · Adaptive Tiled HUD ",
-                "__whats_new_v2_4_hud__",
-                WHATS_NEW_V2_4_HUD_JPG,
-            ),
-            (
-                " Preview 8/12 · Decoding Recipes ",
-                "__whats_new_v2_4_decode__",
-                WHATS_NEW_V2_4_DECODE_JPG,
-            ),
-            (
-                " Preview 9/12 · Video Decoding Guide ",
-                "__whats_new_v2_4_guide__",
-                WHATS_NEW_V2_4_GUIDE_JPG,
-            ),
-            (
-                " Preview 10/12 · Music Grid Toggle ",
-                "__whats_new_v2_4_ytm_grid__",
-                WHATS_NEW_V2_4_YTM_GRID_JPG,
-            ),
-            (
-                " Preview 11/12 · Compact Player Bar ",
-                "__whats_new_v2_4_ytm_bar__",
-                WHATS_NEW_V2_4_YTM_BAR_JPG,
-            ),
-            (
-                " Preview 12/12 · Music & Synced Lyrics ",
-                "__whats_new_v2_4_ytm_full__",
-                WHATS_NEW_V2_4_YTM_FULL_JPG,
+                " Preview 3/3 · Music Artist Pages & Filters ",
+                "__whats_new_v2_6_music_artist__",
+                WHATS_NEW_V2_6_MUSIC_ARTIST_JPG,
             ),
         ];
 
@@ -192,23 +129,16 @@ fn render_notes_with_previews(
             frame, img_area, cache_id, bytes, state,
         );
 
-        // Interactive gallery pager:  ◀ [1] 2 3 4 5 6 7 8 9 10 11 12 ▶
+        // Interactive gallery pager:   ◀   [1]   2   3   ▶
+        // Render directly at the exact centered Rect we store in hitboxes so hitbox
+        // columns and rendered glyphs can never drift by 1 cell across even/odd widths.
         let pager_area = right_chunks[1];
-        let prev_lbl = "◀";
-        let next_lbl = "▶";
+        let prev_lbl = " ◀ ";
+        let next_lbl = " ▶ ";
         let num_lbls: [&str; UPDATE_MODAL_PREVIEW_COUNT] = [
-            if idx == 0 { "[1]" } else { "1" },
-            if idx == 1 { "[2]" } else { "2" },
-            if idx == 2 { "[3]" } else { "3" },
-            if idx == 3 { "[4]" } else { "4" },
-            if idx == 4 { "[5]" } else { "5" },
-            if idx == 5 { "[6]" } else { "6" },
-            if idx == 6 { "[7]" } else { "7" },
-            if idx == 7 { "[8]" } else { "8" },
-            if idx == 8 { "[9]" } else { "9" },
-            if idx == 9 { "[10]" } else { "10" },
-            if idx == 10 { "[11]" } else { "11" },
-            if idx == 11 { "[12]" } else { "12" },
+            if idx == 0 { "[1]" } else { " 1 " },
+            if idx == 1 { "[2]" } else { " 2 " },
+            if idx == 2 { "[3]" } else { " 3 " },
         ];
         let gap: u16 = 1;
         let parts: [&str; UPDATE_MODAL_PREVIEW_HITBOX_COUNT] = [
@@ -216,15 +146,6 @@ fn render_notes_with_previews(
             num_lbls[0],
             num_lbls[1],
             num_lbls[2],
-            num_lbls[3],
-            num_lbls[4],
-            num_lbls[5],
-            num_lbls[6],
-            num_lbls[7],
-            num_lbls[8],
-            num_lbls[9],
-            num_lbls[10],
-            num_lbls[11],
             next_lbl,
         ];
         let last_part_idx = parts.len() - 1;
@@ -233,12 +154,16 @@ fn render_notes_with_previews(
             .map(|s| s.chars().count() as u16)
             .sum::<u16>()
             + gap * (last_part_idx as u16);
-        let mut cx = pager_area.x + pager_area.width.saturating_sub(total_w) / 2;
+        let start_x = pager_area.x + pager_area.width.saturating_sub(total_w) / 2;
+        let mut cx = start_x;
         let py = pager_area.y;
         let mut spans: Vec<Span<'static>> = Vec::with_capacity(parts.len() * 2);
         for (i, lbl) in parts.iter().enumerate() {
             let w = lbl.chars().count() as u16;
-            state.update_modal_preview_hitboxes[i] = Some(Rect::new(cx, py, w, 1));
+            let clamped_w = w.min(pager_area.right().saturating_sub(cx));
+            if clamped_w > 0 {
+                state.update_modal_preview_hitboxes[i] = Some(Rect::new(cx, py, clamped_w, 1));
+            }
             cx = cx.saturating_add(w + gap);
             let style = if i == 0 || i == last_part_idx {
                 Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
@@ -252,17 +177,24 @@ fn render_notes_with_previews(
                 spans.push(Span::raw(" "));
             }
         }
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(spans),
-                Line::from(Span::styled(
-                    "Press ← / → or click 1–12 to flip previews",
-                    Style::default().fg(Color::Rgb(130, 138, 160)),
-                )),
-            ])
-            .alignment(Alignment::Center),
-            pager_area,
+        let pager_row = Rect::new(
+            start_x,
+            py,
+            total_w.min(pager_area.right().saturating_sub(start_x)),
+            1,
         );
+        frame.render_widget(Paragraph::new(Line::from(spans)), pager_row);
+        if pager_area.height >= 2 {
+            let hint_row = Rect::new(pager_area.x, py.saturating_add(1), pager_area.width, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "Press ← / → or click 1–3 to flip previews",
+                    Style::default().fg(Color::Rgb(130, 138, 160)),
+                )))
+                .alignment(Alignment::Center),
+                hint_row,
+            );
+        }
     } else {
         frame.render_widget(
             Paragraph::new(notes_lines)
@@ -417,17 +349,33 @@ fn render_tab_bar(
     let gap = 3u16;
     let total_w = t0_w + gap + t1_w;
     let start_x = area.x + area.width.saturating_sub(total_w) / 2;
-    hitboxes[0] = Some(Rect::new(start_x, area.y, t0_w, 1));
-    hitboxes[1] = Some(Rect::new(start_x + t0_w + gap, area.y, t1_w, 1));
+    hitboxes[0] = Some(Rect::new(
+        start_x,
+        area.y,
+        t0_w.min(area.right().saturating_sub(start_x)),
+        1,
+    ));
+    let t1_x = start_x.saturating_add(t0_w + gap);
+    hitboxes[1] = Some(Rect::new(
+        t1_x,
+        area.y,
+        t1_w.min(area.right().saturating_sub(t1_x)),
+        1,
+    ));
 
+    let bar_rect = Rect::new(
+        start_x,
+        area.y,
+        total_w.min(area.right().saturating_sub(start_x)),
+        1,
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(t0_label, t0_style),
             Span::raw("   "),
             Span::styled(t1_label, t1_style),
-        ]))
-        .alignment(Alignment::Center),
-        area,
+        ])),
+        bar_rect,
     );
 }
 
@@ -439,14 +387,14 @@ fn render_continue_button(
 ) {
     let w = label.chars().count() as u16;
     let x = area.x + area.width.saturating_sub(w) / 2;
-    *close_hitbox = Some(Rect::new(x, area.y, w.min(area.width), 1));
+    let btn_rect = Rect::new(x, area.y, w.min(area.right().saturating_sub(x)), 1);
+    *close_hitbox = Some(btn_rect);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             label.to_string(),
             Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
-        )))
-        .alignment(Alignment::Center),
-        area,
+        ))),
+        btn_rect,
     );
 }
 
@@ -1054,46 +1002,34 @@ mod tests {
         term.draw(|f| render_update_modal(f, &mut st)).unwrap();
         let shout_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(shout_text.contains("Community Shoutouts"));
+        assert!(shout_text.contains("DorzdMensch"));
         assert!(shout_text.contains("@Liferenko"));
         assert!(shout_text.contains("@its-Du"));
         assert!(shout_text.contains("@ppaauuoo"));
-        assert!(shout_text.contains("@phamTuan207"));
 
-        st.update_modal_scroll = 12;
+        st.update_modal_scroll = 14;
         term.draw(|f| render_update_modal(f, &mut st)).unwrap();
         let shout_scrolled: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(shout_scrolled.contains("pirate-boop"));
         assert!(shout_scrolled.contains("Ba77yogurt"));
         assert!(shout_scrolled.contains("Budget_Confection498"));
 
-        // Verify all 12 showcase slides (Popup & Studio Size as #1 + all 11 retained slides)
-        // and all 14 gallery pager hitboxes render cleanly.
+        // Verify all 3 v2.6.0 showcase slides and all 5 gallery pager hitboxes render cleanly.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.5.2".to_string(), default_current_release_notes());
-        for (idx, expected_title) in [
-            (0, "Preview 1/12"),
-            (1, "Preview 2/12"),
-            (2, "Preview 3/12"),
-            (3, "Preview 4/12"),
-            (4, "Preview 5/12"),
-            (5, "Preview 6/12"),
-            (6, "Preview 7/12"),
-            (7, "Preview 8/12"),
-            (8, "Preview 9/12"),
-            (9, "Preview 10/12"),
-            (10, "Preview 11/12"),
-            (11, "Preview 12/12"),
+        st.open_post_update_welcome("v2.6".to_string(), default_current_release_notes());
+        for (idx, expected_title, expected_label) in [
+            (0, "Preview 1/3", "One-Click Proxy Setup"),
+            (1, "Preview 2/3", "Pro Manual Proxy Controls"),
+            (2, "Preview 3/3", "Music Artist Pages & Filters"),
         ] {
             st.update_modal_preview_idx = idx;
             term.draw(|f| render_update_modal(f, &mut st)).unwrap();
             let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
             assert!(text.contains(expected_title), "missing {expected_title}");
-            if idx == 0 {
-                assert!(text.contains("Popup & Studio Size"));
-            }
+            assert!(text.contains(expected_label), "missing {expected_label}");
             assert!(
                 st.update_modal_preview_hitboxes.iter().all(|h| h.is_some()),
-                "all 14 gallery pager hitboxes should be populated"
+                "all 5 gallery pager hitboxes should be populated"
             );
         }
 
@@ -1108,7 +1044,34 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mac_text.contains("Preview 1/12"));
-        assert!(mac_text.contains("Popup & Studio Size"));
+        assert!(mac_text.contains("Preview 1/3"));
+        assert!(mac_text.contains("One-Click Proxy Setup"));
+    }
+
+    #[test]
+    fn test_update_modal_preview_hitboxes_align_with_rendered_cells_across_even_and_odd_widths() {
+        for (tw, th) in [(120, 38), (130, 42), (136, 34), (137, 35), (150, 38), (220, 64)] {
+            let mut st = AppState::new(Config::default());
+            st.open_post_update_welcome("v2.6".to_string(), default_current_release_notes());
+            let mut term = Terminal::new(TestBackend::new(tw, th)).unwrap();
+            for slide_idx in 0..UPDATE_MODAL_PREVIEW_COUNT {
+                st.update_modal_preview_idx = slide_idx;
+                term.draw(|f| render_update_modal(f, &mut st)).unwrap();
+                let buf = term.backend().buffer();
+                let expected = ["◀", "1", "2", "3", "▶"];
+                for (hb_i, needle) in expected.iter().enumerate() {
+                    let hb = st.update_modal_preview_hitboxes[hb_i]
+                        .unwrap_or_else(|| panic!("missing hitbox {hb_i} at {tw}x{th}"));
+                    assert!(hb.width >= 3, "hitbox {hb_i} should be comfortably padded");
+                    let rendered: String = (hb.x..hb.x + hb.width)
+                        .map(|x| buf[(x, hb.y)].symbol())
+                        .collect();
+                    assert!(
+                        rendered.contains(needle),
+                        "at {tw}x{th} slide {slide_idx}, hitbox {hb_i} ({hb:?}) rendered '{rendered}', expected '{needle}'"
+                    );
+                }
+            }
+        }
     }
 }

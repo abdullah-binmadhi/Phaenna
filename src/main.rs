@@ -39,9 +39,9 @@ use crate::api::ytdlp::{
     fetch_video_details_with_ladder, fetch_video_subtitles, resolve_stream_ladder, search_youtube,
 };
 use crate::api::ytmusic::{
-    fetch_lrclib_synced_lyrics, fetch_ytm_browse, fetch_ytm_home, fetch_ytm_lyrics,
-    fetch_ytm_search, fetch_ytm_up_next, submit_ytm_like, YtmItemKind, YtmPage, YtmShelfItem,
-    YtmTrack,
+    fetch_lrclib_synced_lyrics, fetch_ytm_browse, fetch_ytm_browse_all_pages, fetch_ytm_home,
+    fetch_ytm_lyrics, fetch_ytm_search, fetch_ytm_up_next, merge_ytm_page_continuation,
+    submit_ytm_like, YtmItemKind, YtmPage, YtmShelfItem, YtmTrack,
 };
 use crate::config::{
     next_dub_lang, AudioEqPreset, Config, ManualMasteringConfig, MotionMode, PerformanceMode,
@@ -383,15 +383,37 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     state.picker = Some(picker);
 
     let (tx, mut rx) = mpsc::channel::<AppMessage>(256);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent(concat!("phaenna/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-    let thumb_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(2500))
-        .timeout(Duration::from_millis(4500))
-        .user_agent(crate::services::auth::PHAENNA_USER_AGENT)
-        .build()?;
+    let (mut client, mut thumb_client, proxy_init_warn) =
+        services::proxy::build_http_clients(&state.config.proxy);
+    if let Some(warn) = proxy_init_warn {
+        state.proxy_modal.health = crate::state::ProxyHealthStatus::Error(warn.clone());
+        state.show_toast(format!("Proxy warning: {warn}"));
+    }
+    let mut socks_bridge: Option<services::proxy::SocksToHttpBridge> = None;
+    let mut last_synced_proxy_cfg = state.config.proxy.clone();
+    sync_proxy_runtime(
+        &mut state,
+        &mut client,
+        &mut thumb_client,
+        &mut socks_bridge,
+        false,
+    )
+    .await;
+    if state.config.proxy.enabled {
+        state.proxy_modal.test_generation = state.proxy_modal.test_generation.wrapping_add(1);
+        let gen = state.proxy_modal.test_generation;
+        let cfg_probe = state.config.proxy.clone();
+        let tx_probe = tx.clone();
+        tokio::spawn(async move {
+            let result = services::proxy::test_proxy_connection(&cfg_probe).await;
+            let _ = tx_probe
+                .send(AppMessage::ProxyTestDone {
+                    generation: gen,
+                    result,
+                })
+                .await;
+        });
+    }
     let focused_thumb_sem = Arc::new(Semaphore::new(4));
     let thumb_sem = Arc::new(Semaphore::new(8));
     let congested_thumb_sem = Arc::new(Semaphore::new(3));
@@ -562,6 +584,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         while let Ok(msg) = rx.try_recv() {
             needs_redraw = true;
             handle_app_message(msg, &mut state, &pool, &tx, &client).await;
+        }
+        if state.config.proxy != last_synced_proxy_cfg {
+            last_synced_proxy_cfg = state.config.proxy.clone();
+            sync_proxy_runtime(
+                &mut state,
+                &mut client,
+                &mut thumb_client,
+                &mut socks_bridge,
+                true,
+            )
+            .await;
+            needs_redraw = true;
         }
 
         // Advance animated GIF frames smoothly when viewing TUI comments with GIF/sticker media
@@ -909,6 +943,35 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             state.schedule_debounced_search();
                             needs_redraw = true;
                         }
+                    } else if state.overlay == ActiveOverlay::Proxy {
+                        let cleaned: String = text
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect::<String>()
+                            .trim()
+                            .to_string();
+                        if !cleaned.is_empty() {
+                            if state.proxy_modal.editing {
+                                state.proxy_modal.edit_buf.push_str(&cleaned);
+                            } else {
+                                apply_pasted_proxy_uri(&mut state, &cleaned, &tx);
+                            }
+                            needs_redraw = true;
+                        }
+                    } else if state.overlay == ActiveOverlay::MusicAlbum
+                        && state.music.album_popup.filter_editing
+                    {
+                        let cleaned: String = text
+                            .chars()
+                            .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+                            .filter(|c| !c.is_control())
+                            .collect();
+                        if !cleaned.is_empty() {
+                            state.music.album_popup.filter_query.push_str(&cleaned);
+                            state.music.album_popup.cursor = 0;
+                            state.music.album_popup.scroll = 0;
+                            needs_redraw = true;
+                        }
                     }
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -933,6 +996,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             );
             if new_focus != prev_focus {
                 state.reset_ticker();
+            }
+            if state.config.proxy != last_synced_proxy_cfg {
+                last_synced_proxy_cfg = state.config.proxy.clone();
+                sync_proxy_runtime(
+                    &mut state,
+                    &mut client,
+                    &mut thumb_client,
+                    &mut socks_bridge,
+                    true,
+                )
+                .await;
+                needs_redraw = true;
             }
         }
     }
@@ -3890,15 +3965,79 @@ async fn handle_app_message(
         AppMessage::ShowToast(msg) => {
             state.show_toast(msg);
         }
+        AppMessage::ProxyAutoDetectDone { candidates } => {
+            state.proxy_modal.is_detecting = false;
+            state.proxy_modal.detected_count = candidates.len();
+            if let Some(best) = candidates.first() {
+                state.proxy_modal.test_generation =
+                    state.proxy_modal.test_generation.wrapping_add(1);
+                state.proxy_modal.is_testing = false;
+                if let Err(e) = state.config.proxy.apply_raw_url(&best.url) {
+                    state.proxy_modal.health = crate::state::ProxyHealthStatus::Error(e.clone());
+                    state.show_toast(format!("Auto-detect error: {e}"));
+                } else {
+                    if !best.url.contains('@') {
+                        state.config.proxy.username.clear();
+                        state.config.proxy.password.clear();
+                    }
+                    state.config.proxy.enabled = true;
+                    state.config.proxy.scope = crate::config::ProxyScope::Both;
+                    let _ = state.config.save();
+                    state.proxy_modal.last_detected_source = Some(best.label.clone());
+                    state.proxy_modal.health = crate::state::ProxyHealthStatus::Connected {
+                        latency_ms: best.latency_ms,
+                        detail: format!("{} ({})", best.label, best.source),
+                    };
+                    state.show_toast(format!(
+                        "◈ Proxy connected: {} · {}ms (App + mpv)",
+                        best.label, best.latency_ms
+                    ));
+                }
+            } else {
+                state.proxy_modal.health = crate::state::ProxyHealthStatus::Error(
+                    "No active OS or local proxy found — paste a URI [v] or pick a preset [p]"
+                        .to_string(),
+                );
+                state.show_toast("No active local/OS proxy found. Paste a URI [v] or choose a preset [p].");
+            }
+        }
+        AppMessage::ProxyTestDone { generation, result } => {
+            if generation != state.proxy_modal.test_generation {
+                return;
+            }
+            state.proxy_modal.is_testing = false;
+            if result.ok {
+                let ms = result.latency_ms.unwrap_or(0);
+                state.proxy_modal.health = crate::state::ProxyHealthStatus::Connected {
+                    latency_ms: ms,
+                    detail: result.message.clone(),
+                };
+                if state.overlay == ActiveOverlay::Proxy {
+                    state.show_toast(format!("◈ Proxy OK: {}", result.message));
+                }
+            } else {
+                state.proxy_modal.health =
+                    crate::state::ProxyHealthStatus::Error(result.message.clone());
+                if state.overlay == ActiveOverlay::Proxy {
+                    state.show_toast(format!("Proxy test failed: {}", result.message));
+                }
+            }
+        }
         AppMessage::MusicPageLoaded {
             section,
             append,
             page,
             title,
         } => {
-            state.music.loading = false;
-            state.music.loading_label.clear();
-            state.music.error = None;
+            if append {
+                state.music.loading_more_sections.remove(&section);
+            } else {
+                state.music.loading = false;
+                state.music.loading_label.clear();
+                state.music.loading_more_sections.remove(&section);
+                state.music.seen_section_continuations.remove(&section);
+                state.music.error = None;
+            }
             if let Some(t) = title {
                 state.music.browse_title = t;
             }
@@ -3907,12 +4046,15 @@ async fn handle_app_message(
                     state.music.liked_ids.insert(tr.video_id.clone());
                 }
             }
+            let dedup = matches!(section, YtmSection::Liked | YtmSection::Search);
+            let got_content = !page.tracks.is_empty() || !page.shelves.is_empty();
             let slot = state.music.page_slot_mut(section);
             if append {
                 if let Some(existing) = slot.as_mut() {
-                    existing.shelves.extend(page.shelves);
-                    existing.tracks.extend(page.tracks);
-                    existing.continuation = page.continuation;
+                    merge_ytm_page_continuation(existing, page, dedup);
+                    if !got_content {
+                        existing.continuation = None;
+                    }
                 } else {
                     *slot = Some(page);
                 }
@@ -3923,14 +4065,32 @@ async fn handle_app_message(
                     state.music.scroll = 0;
                 }
             }
+            // Auto-chain Liked Music in the background until all liked songs are loaded (bounded)
+            let liked_pages_seen = state
+                .music
+                .seen_section_continuations
+                .get(&YtmSection::Liked)
+                .map_or(0, HashSet::len);
+            if section == YtmSection::Liked
+                && liked_pages_seen < MAX_POPUP_AUTO_PAGES
+                && state
+                    .music
+                    .liked_page
+                    .as_ref()
+                    .and_then(|p| p.continuation.as_deref())
+                    .is_some_and(|c| !c.is_empty())
+            {
+                spawn_music_section_more(YtmSection::Liked, state, tx, client);
+            }
         }
         AppMessage::MusicPageFailed { section, error } => {
-            if state.music.section == section || state.music.loading {
+            let was_more = state.music.loading_more_sections.remove(&section);
+            if !was_more && (state.music.section == section || state.music.loading) {
                 state.music.loading = false;
                 state.music.loading_label.clear();
                 state.music.error = Some(error.clone());
+                state.show_toast(format!("✕ Music load failed: {error}"));
             }
-            state.show_toast(format!("✕ Music load failed: {error}"));
         }
         AppMessage::MusicUpNextLoaded { video_id, queue } => {
             let cur_matches = state
@@ -3960,11 +4120,13 @@ async fn handle_app_message(
                         }
                     }
                 }
-                if !queue.tracks.is_empty() && state.config.music.autoplay_mix {
+                let radio_seed = state.music.radio_seed_pending;
+                state.music.radio_seed_pending = false;
+                if !queue.tracks.is_empty() && (state.config.music.autoplay_mix || radio_seed) {
                     // Preserve already-built prefix up to queue_index; append unique radio/playlist tracks
                     let mut existing_ids: HashSet<String> =
                         state.music.queue.iter().map(|t| t.video_id.clone()).collect();
-                    if state.music.queue.len() <= 1 {
+                    if state.music.queue.len() <= 1 || radio_seed {
                         for tr in queue.tracks {
                             if !existing_ids.contains(&tr.video_id) {
                                 existing_ids.insert(tr.video_id.clone());
@@ -3974,6 +4136,7 @@ async fn handle_app_message(
                     }
                 }
                 state.music.queue_continuation = queue.continuation;
+                state.music.queue_loading_more = false;
                 state.music.lyrics_browse_id = queue.lyrics_browse_id.clone();
                 state.music.related_browse_id = queue.related_browse_id;
                 let track_meta = state.music.current_track().cloned();
@@ -4072,13 +4235,44 @@ async fn handle_app_message(
                 });
             }
         }
+        AppMessage::MusicUpNextMoreLoaded { video_id, queue } => {
+            state.music.queue_loading_more = false;
+            let cur_matches = state
+                .music
+                .current_track()
+                .is_some_and(|t| t.video_id == video_id);
+            if cur_matches {
+                let prev_cont = state.music.queue_continuation.clone();
+                let mut existing_ids: HashSet<String> =
+                    state.music.queue.iter().map(|t| t.video_id.clone()).collect();
+                let mut added = 0usize;
+                for tr in queue.tracks {
+                    if !existing_ids.contains(&tr.video_id) {
+                        existing_ids.insert(tr.video_id.clone());
+                        state.music.queue.push(tr);
+                        added += 1;
+                    }
+                }
+                if added == 0 || queue.continuation == prev_cont {
+                    state.music.queue_continuation = None;
+                } else {
+                    state.music.queue_continuation = queue.continuation;
+                }
+            }
+        }
         AppMessage::MusicAlbumPopupLoaded {
             browse_id,
+            generation,
             title,
             page,
         } => {
-            if state.music.album_popup.browse_id == browse_id {
+            if state.music.album_popup.browse_id == browse_id
+                && state.music.album_popup.load_generation == generation
+            {
                 state.music.album_popup.loading = false;
+                state.music.album_popup.loading_more = false;
+                state.music.album_popup.auto_pages_loaded = 0;
+                state.music.album_popup.seen_continuations.clear();
                 state.music.album_popup.error = None;
                 if let Some(ref ht) = page.header_title {
                     if !ht.trim().is_empty() {
@@ -4089,15 +4283,146 @@ async fn handle_app_message(
                 }
                 state.music.album_popup.cursor = 0;
                 state.music.album_popup.scroll = 0;
+                let has_more = page
+                    .continuation
+                    .as_deref()
+                    .is_some_and(|c| !c.is_empty());
                 state.music.album_popup.page = Some(page);
+                if has_more {
+                    spawn_album_popup_more(state, tx, client);
+                }
             }
         }
-        AppMessage::MusicAlbumPopupFailed { browse_id, error } => {
-            if state.music.album_popup.browse_id == browse_id {
+        AppMessage::MusicAlbumPopupMoreLoaded {
+            browse_id,
+            generation,
+            page,
+        } => {
+            if state.music.album_popup.browse_id == browse_id
+                && state.music.album_popup.load_generation == generation
+            {
+                state.music.album_popup.loading_more = false;
+                let prev_len = state
+                    .music
+                    .album_popup
+                    .page
+                    .as_ref()
+                    .map(|p| p.tracks.len())
+                    .unwrap_or(0);
+                let got_content = !page.tracks.is_empty() || !page.shelves.is_empty();
+                if let Some(existing) = state.music.album_popup.page.as_mut() {
+                    merge_ytm_page_continuation(existing, page, false);
+                    if !got_content {
+                        existing.continuation = None;
+                    }
+                }
+                state.music.album_popup.auto_pages_loaded =
+                    state.music.album_popup.auto_pages_loaded.saturating_add(1);
+
+                // If active playback queue was started from this playlist, append newly arrived tracks live
+                if state.music.active_queue_browse_id.as_deref() == Some(browse_id.as_str()) {
+                    if let Some(p) = state.music.album_popup.page.as_ref() {
+                        if p.tracks.len() > prev_len {
+                            let full_q = prepare_popup_queue(
+                                p,
+                                &browse_id,
+                                p.header_playlist_id.as_deref(),
+                            );
+                            if full_q.len() > prev_len {
+                                state.music.queue.extend(full_q.into_iter().skip(prev_len));
+                            }
+                        }
+                    }
+                }
+
+                let still_has_more = state
+                    .music
+                    .album_popup
+                    .page
+                    .as_ref()
+                    .and_then(|p| p.continuation.as_deref())
+                    .is_some_and(|c| !c.is_empty());
+                if still_has_more && state.music.album_popup.auto_pages_loaded < MAX_POPUP_AUTO_PAGES
+                {
+                    spawn_album_popup_more(state, tx, client);
+                }
+            }
+        }
+        AppMessage::MusicAlbumPopupMoreFailed {
+            browse_id,
+            generation,
+            ..
+        } => {
+            if state.music.album_popup.browse_id == browse_id
+                && state.music.album_popup.load_generation == generation
+            {
+                state.music.album_popup.loading_more = false;
+            }
+        }
+        AppMessage::MusicAlbumPopupFailed {
+            browse_id,
+            generation,
+            error,
+        } => {
+            if state.music.album_popup.browse_id == browse_id
+                && state.music.album_popup.load_generation == generation
+            {
                 state.music.album_popup.loading = false;
+                state.music.album_popup.loading_more = false;
                 state.music.album_popup.error = Some(error.clone());
             }
             state.show_toast(format!("✕ Album load failed: {error}"));
+        }
+        AppMessage::MusicSidebarPlaylistActionReady {
+            action,
+            title,
+            browse_id,
+            params,
+            page,
+        } => {
+            let mut q = prepare_popup_queue(&page, &browse_id, page.header_playlist_id.as_deref());
+            match action {
+                crate::state::MusicContextAction::PlayNow => {
+                    if !q.is_empty() {
+                        state.music.shuffle = false;
+                        // All pages were already fetched by `fetch_ytm_browse_all_pages`,
+                        // so do not live-append again if the user opens the same popup later.
+                        state.music.active_queue_browse_id = None;
+                        state.music.queue = q;
+                        state.music.queue_index = 0;
+                        play_music_track_at(0, None, false, state, pool, tx, client).await;
+                        state.show_toast(format!("Playing '{title}'"));
+                    } else {
+                        open_music_album_popup(title, browse_id, params, false, state, tx, client);
+                    }
+                }
+                crate::state::MusicContextAction::ShufflePlay => {
+                    if !q.is_empty() {
+                        use rand::seq::SliceRandom;
+                        let mut rng = rand::thread_rng();
+                        q.shuffle(&mut rng);
+                        state.music.shuffle = true;
+                        state.music.active_queue_browse_id = None;
+                        state.music.queue = q;
+                        state.music.queue_index = 0;
+                        play_music_track_at(0, None, false, state, pool, tx, client).await;
+                        state.show_toast(format!("Shuffling '{title}'"));
+                    }
+                }
+                crate::state::MusicContextAction::AddToQueue => {
+                    let count = q.len();
+                    state.music.queue.extend(q);
+                    state.show_toast(format!("Added {count} tracks from '{title}' to queue"));
+                }
+                crate::state::MusicContextAction::SendAllToKaraoke => {
+                    if !q.is_empty() {
+                        karaoke_ops::send_tracks_to_karaoke(q, state, pool, tx, client).await;
+                    } else {
+                        state.show_toast("No playable tracks found in playlist");
+                    }
+                }
+                _ => {}
+            }
         }
         AppMessage::MusicTrackEof { session_id }
             if session_id == state.active_session_id && state.music.current_track().is_some() =>
@@ -4108,7 +4433,9 @@ async fn handle_app_message(
                 state.show_toast("✕ Stopped: tracks are failing to play");
             } else if let Some(next_idx) = state.music.next_queue_index(false) {
                 play_music_track_at(next_idx, None, false, state, pool, tx, client).await;
+                maybe_load_more_up_next(state, tx, client);
             } else {
+                maybe_load_more_up_next(state, tx, client);
                 state.show_toast("Queue finished");
             }
         }
@@ -5714,6 +6041,14 @@ async fn start_nonblocking_playback_with_live_opts(
         },
         is_sprout,
         direct_stream,
+        http_proxy: resolve_mpv_http_proxy_arg(state),
+        ytdl_proxy: services::proxy::resolve_mpv_proxy_with_env(&state.config.proxy),
+        no_proxy: if state.config.proxy.enabled && state.config.proxy.scope.includes_mpv() {
+            let np = state.config.proxy.no_proxy.trim();
+            (!np.is_empty()).then(|| np.to_string())
+        } else {
+            None
+        },
         auto_fullscreen: if force_audio_headless {
             false
         } else {
@@ -6135,6 +6470,229 @@ fn ensure_music_tab_loaded(
     }
 }
 
+/// Generous runaway safety ceiling (~50,000 tracks) so every real YouTube Music playlist
+/// (up to YouTube's 5,000-track limit and beyond) loads completely without an artificial cap.
+const MAX_POPUP_AUTO_PAGES: usize = 500;
+
+fn spawn_album_popup_more(
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) -> bool {
+    if state.music.album_popup.loading || state.music.album_popup.loading_more {
+        return false;
+    }
+    let Some(tok) = state
+        .music
+        .album_popup
+        .page
+        .as_ref()
+        .and_then(|p| p.continuation.clone())
+        .filter(|t| !t.is_empty())
+    else {
+        return false;
+    };
+    if !state.music.album_popup.seen_continuations.insert(tok.clone()) {
+        if let Some(p) = state.music.album_popup.page.as_mut() {
+            p.continuation = None;
+        }
+        return false;
+    }
+    state.music.album_popup.loading_more = true;
+    let browse_id = state.music.album_popup.browse_id.clone();
+    let generation = state.music.album_popup.load_generation;
+    let c = client.clone();
+    let sess = state.auth_vault.active_account().cloned();
+    let tx_m = tx.clone();
+    tokio::spawn(async move {
+        match fetch_ytm_browse(&c, sess.as_ref(), &browse_id, None, Some(&tok)).await {
+            Ok(page) => {
+                let _ = tx_m
+                    .send(AppMessage::MusicAlbumPopupMoreLoaded {
+                        browse_id,
+                        generation,
+                        page,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx_m
+                    .send(AppMessage::MusicAlbumPopupMoreFailed {
+                        browse_id,
+                        generation,
+                        error: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+    });
+    true
+}
+
+fn maybe_load_more_album_popup(
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    if state.music.album_popup.loading || state.music.album_popup.loading_more {
+        return;
+    }
+    let Some(p) = state.music.album_popup.page.as_ref() else {
+        return;
+    };
+    if !p.continuation.as_deref().is_some_and(|c| !c.is_empty()) {
+        return;
+    }
+    let total = ui::music::popup_nav_rows_filtered(
+        p,
+        state.music.album_popup.section_filter,
+        80,
+        &state.music.album_popup.filter_query,
+    )
+    .1;
+    if total > 0 && state.music.album_popup.cursor + 15 >= total {
+        spawn_album_popup_more(state, tx, client);
+    }
+}
+
+fn spawn_music_section_more(
+    section: YtmSection,
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    if section == YtmSection::Browse || section == YtmSection::Karaoke {
+        return;
+    }
+    if state.music.loading_more_sections.contains(&section) {
+        return;
+    }
+    let Some(tok) = state
+        .music
+        .page_slot_mut(section)
+        .as_ref()
+        .and_then(|p| p.continuation.clone())
+        .filter(|t| !t.is_empty())
+    else {
+        return;
+    };
+    let seen = state
+        .music
+        .seen_section_continuations
+        .entry(section)
+        .or_default();
+    if !seen.insert(tok.clone()) {
+        if let Some(p) = state.music.page_slot_mut(section).as_mut() {
+            p.continuation = None;
+        }
+        return;
+    }
+    state.music.loading_more_sections.insert(section);
+
+    let c = client.clone();
+    let sess = state.auth_vault.active_account().cloned();
+    let tx_m = tx.clone();
+    let query = state.music.search_query.clone();
+    let filter = state.music.search_filter;
+    tokio::spawn(async move {
+        let res = match section {
+            YtmSection::Home => fetch_ytm_home(&c, sess.as_ref(), Some(&tok)).await,
+            YtmSection::Library => {
+                fetch_ytm_browse(&c, sess.as_ref(), "FEmusic_library_landing", None, Some(&tok))
+                    .await
+            }
+            YtmSection::Liked => {
+                fetch_ytm_browse(&c, sess.as_ref(), "FEmusic_liked_videos", None, Some(&tok)).await
+            }
+            YtmSection::Charts => {
+                fetch_ytm_browse(&c, sess.as_ref(), "FEmusic_charts", None, Some(&tok)).await
+            }
+            YtmSection::Search => {
+                fetch_ytm_search(&c, sess.as_ref(), &query, filter, Some(&tok)).await
+            }
+            YtmSection::Browse | YtmSection::Karaoke => return,
+        };
+        match res {
+            Ok(page) => {
+                let _ = tx_m
+                    .send(AppMessage::MusicPageLoaded {
+                        section,
+                        append: true,
+                        page,
+                        title: None,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx_m
+                    .send(AppMessage::MusicPageFailed {
+                        section,
+                        error: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
+fn maybe_load_more_music_section(
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let sec = state.music.section;
+    if matches!(sec, YtmSection::Browse | YtmSection::Karaoke) {
+        return;
+    }
+    let total = state.music.selectable_items().len();
+    if total > 0 && state.music.cursor + 12 >= total {
+        spawn_music_section_more(sec, state, tx, client);
+    }
+}
+
+fn maybe_load_more_up_next(
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    if !state.config.music.autoplay_mix || state.music.queue_loading_more {
+        return;
+    }
+    if state.music.queue.is_empty() || state.music.queue_index + 3 < state.music.queue.len() {
+        return;
+    }
+    let Some(tok) = state
+        .music
+        .queue_continuation
+        .clone()
+        .filter(|t| !t.is_empty())
+    else {
+        return;
+    };
+    let Some(cur) = state.music.current_track().cloned() else {
+        return;
+    };
+    state.music.queue_loading_more = true;
+    let c = client.clone();
+    let sess = state.auth_vault.active_account().cloned();
+    let tx_u = tx.clone();
+    let vid = cur.video_id;
+    let pl_id = cur.playlist_id;
+    tokio::spawn(async move {
+        let q = match fetch_ytm_up_next(&c, sess.as_ref(), &vid, pl_id.as_deref(), Some(&tok)).await
+        {
+            Ok(q) => q,
+            Err(_) => crate::api::ytmusic::YtmUpNextQueue::default(),
+        };
+        let _ = tx_u
+            .send(AppMessage::MusicUpNextMoreLoaded {
+                video_id: vid,
+                queue: q,
+            })
+            .await;
+    });
+}
+
 fn open_music_album_popup(
     title: String,
     browse_id: String,
@@ -6146,27 +6704,43 @@ fn open_music_album_popup(
 ) {
     if push_history {
         if let Some(prev_page) = state.music.album_popup.page.clone() {
-            state.music.album_popup.history.push((
-                state.music.album_popup.title.clone(),
-                state.music.album_popup.browse_id.clone(),
-                state.music.album_popup.params.clone(),
-                prev_page,
-            ));
+            state
+                .music
+                .album_popup
+                .history
+                .push(crate::state::YtmPopupHistoryEntry {
+                    title: state.music.album_popup.title.clone(),
+                    browse_id: state.music.album_popup.browse_id.clone(),
+                    params: state.music.album_popup.params.clone(),
+                    page: prev_page,
+                    section_filter: state.music.album_popup.section_filter,
+                    cursor: state.music.album_popup.cursor,
+                    scroll: state.music.album_popup.scroll,
+                    filter_query: state.music.album_popup.filter_query.clone(),
+                });
         }
     } else {
         state.music.album_popup.history.clear();
     }
 
+    state.music.album_popup.load_generation =
+        state.music.album_popup.load_generation.wrapping_add(1);
+    let generation = state.music.album_popup.load_generation;
     state.music.album_popup.title = title.clone();
     state.music.album_popup.browse_id = browse_id.clone();
     state.music.album_popup.params = params.clone();
     state.music.album_popup.page = None;
     state.music.album_popup.loading = true;
+    state.music.album_popup.loading_more = false;
+    state.music.album_popup.auto_pages_loaded = 0;
+    state.music.album_popup.seen_continuations.clear();
     state.music.album_popup.error = None;
     state.music.album_popup.cursor = 0;
     state.music.album_popup.scroll = 0;
     state.music.album_popup.last_click = None;
     state.music.album_popup.section_filter = YtmArtistSectionTab::All;
+    state.music.album_popup.filter_query.clear();
+    state.music.album_popup.filter_editing = false;
     state.music.last_opened_collection = Some((title.clone(), browse_id.clone(), params.clone()));
     state.overlay = ActiveOverlay::MusicAlbum;
     state.kitty_flush_needed = true;
@@ -6180,6 +6754,7 @@ fn open_music_album_popup(
                 let _ = tx_m
                     .send(AppMessage::MusicAlbumPopupLoaded {
                         browse_id,
+                        generation,
                         title,
                         page,
                     })
@@ -6189,6 +6764,7 @@ fn open_music_album_popup(
                 let _ = tx_m
                     .send(AppMessage::MusicAlbumPopupFailed {
                         browse_id,
+                        generation,
                         error: e.to_string(),
                     })
                     .await;
@@ -6922,10 +7498,11 @@ fn selected_popup_track_or_item(state: &AppState) -> (Option<YtmTrack>, Option<Y
     let Some(p) = state.music.album_popup.page.as_ref() else {
         return (None, None);
     };
-    let target = ui::music::popup_target_for_cursor(
+    let target = ui::music::popup_target_for_cursor_filtered(
         p,
         state.music.album_popup.section_filter,
         state.music.album_popup.cursor,
+        &state.music.album_popup.filter_query,
     );
     match target {
         Some((YtmAlbumPopupHit::PlayTrack(t_idx), _)) => (p.tracks.get(t_idx).cloned(), None),
@@ -6950,10 +7527,11 @@ async fn activate_album_popup_cursor(
     client: &reqwest::Client,
 ) {
     let target = state.music.album_popup.page.as_ref().and_then(|p| {
-        ui::music::popup_target_for_cursor(
+        ui::music::popup_target_for_cursor_filtered(
             p,
             state.music.album_popup.section_filter,
             state.music.album_popup.cursor,
+            &state.music.album_popup.filter_query,
         )
     });
     match target {
@@ -6965,6 +7543,8 @@ async fn activate_album_popup_cursor(
                     p.header_playlist_id.as_deref(),
                 );
                 if t_idx < q.len() {
+                    state.music.active_queue_browse_id =
+                        Some(state.music.album_popup.browse_id.clone());
                     state.music.queue = q;
                     play_music_track_at(t_idx, None, false, state, pool, tx, client).await;
                 }
@@ -7008,21 +7588,40 @@ async fn apply_album_popup_hit(
 ) {
     match hit {
         YtmAlbumPopupHit::Close => {
+            state.music.album_popup.load_generation =
+                state.music.album_popup.load_generation.wrapping_add(1);
+            state.music.album_popup.loading_more = false;
+            state.music.album_popup.filter_editing = false;
             state.overlay = ActiveOverlay::None;
             state.kitty_flush_needed = true;
         }
         YtmAlbumPopupHit::Back => {
             state.music.album_popup.last_click = None;
-            if let Some((pt, pb, pp, ppage)) = state.music.album_popup.history.pop() {
-                state.music.album_popup.title = pt;
-                state.music.album_popup.browse_id = pb;
-                state.music.album_popup.params = pp;
-                state.music.album_popup.page = Some(ppage);
+            state.music.album_popup.filter_editing = false;
+            state.music.album_popup.load_generation =
+                state.music.album_popup.load_generation.wrapping_add(1);
+            state.music.album_popup.loading_more = false;
+            if let Some(prev) = state.music.album_popup.history.pop() {
+                state.music.album_popup.title = prev.title;
+                state.music.album_popup.browse_id = prev.browse_id;
+                state.music.album_popup.params = prev.params;
+                let has_more = prev
+                    .page
+                    .continuation
+                    .as_deref()
+                    .is_some_and(|c| !c.is_empty());
+                state.music.album_popup.page = Some(prev.page);
                 state.music.album_popup.loading = false;
+                state.music.album_popup.auto_pages_loaded = 0;
+                state.music.album_popup.seen_continuations.clear();
                 state.music.album_popup.error = None;
-                state.music.album_popup.cursor = 0;
-                state.music.album_popup.scroll = 0;
-                state.music.album_popup.section_filter = YtmArtistSectionTab::All;
+                state.music.album_popup.cursor = prev.cursor;
+                state.music.album_popup.scroll = prev.scroll;
+                state.music.album_popup.section_filter = prev.section_filter;
+                state.music.album_popup.filter_query = prev.filter_query;
+                if has_more {
+                    spawn_album_popup_more(state, tx, client);
+                }
             } else {
                 state.overlay = ActiveOverlay::None;
                 state.kitty_flush_needed = true;
@@ -7041,6 +7640,8 @@ async fn apply_album_popup_hit(
                 );
                 if !q.is_empty() {
                     state.music.shuffle = false;
+                    state.music.active_queue_browse_id =
+                        Some(state.music.album_popup.browse_id.clone());
                     state.music.queue = q;
                     play_music_track_at(0, None, false, state, pool, tx, client).await;
                 }
@@ -7056,6 +7657,8 @@ async fn apply_album_popup_hit(
                 if !q.is_empty() {
                     let start = (now_unix() as usize) % q.len();
                     state.music.shuffle = true;
+                    state.music.active_queue_browse_id =
+                        Some(state.music.album_popup.browse_id.clone());
                     state.music.queue = q;
                     play_music_track_at(start, None, false, state, pool, tx, client).await;
                     state.show_toast("[~] Shuffling tracks");
@@ -7070,6 +7673,8 @@ async fn apply_album_popup_hit(
                     .or(p.header_playlist_id.as_deref());
                 let q = prepare_popup_queue(p, &state.music.album_popup.browse_id, rpid);
                 if !q.is_empty() {
+                    state.music.radio_seed_pending = true;
+                    state.music.active_queue_browse_id = None;
                     state.music.queue = q;
                     play_music_track_at(0, None, true, state, pool, tx, client).await;
                     state.show_toast("((·)) Starting Artist Radio");
@@ -7567,6 +8172,7 @@ async fn handle_music_mouse_event(
                         if let Some(next_idx) = state.music.next_queue_index(true) {
                             play_music_track_at(next_idx, None, false, state, pool, tx, client)
                                 .await;
+                            maybe_load_more_up_next(state, tx, client);
                         }
                     }
                     MusicHit::PrevTrack => {
@@ -7811,6 +8417,7 @@ async fn handle_music_mouse_event(
             if down {
                 if total > 0 {
                     state.music.cursor = (state.music.cursor + 3).min(total - 1);
+                    maybe_load_more_music_section(state, tx, client);
                 }
             } else {
                 state.music.cursor = state.music.cursor.saturating_sub(3);
@@ -7940,6 +8547,7 @@ async fn handle_music_key_event(
                     .is_some_and(|p| p.tracks.is_empty() && !p.shelves.is_empty());
                 let step = if is_grid { music_grid_cols(state) } else { 1 };
                 state.music.cursor = (state.music.cursor + step).min(items_len - 1);
+                maybe_load_more_music_section(state, tx, client);
             }
         }
         KeyCode::Char('k') | KeyCode::Up => {
@@ -7953,6 +8561,7 @@ async fn handle_music_key_event(
         KeyCode::PageDown => {
             if items_len > 0 {
                 state.music.cursor = (state.music.cursor + 10).min(items_len - 1);
+                maybe_load_more_music_section(state, tx, client);
             }
         }
         KeyCode::PageUp => {
@@ -7962,6 +8571,7 @@ async fn handle_music_key_event(
         KeyCode::End | KeyCode::Char('G') => {
             if items_len > 0 {
                 state.music.cursor = items_len - 1;
+                maybe_load_more_music_section(state, tx, client);
             }
         }
         KeyCode::Enter => {
@@ -7978,6 +8588,7 @@ async fn handle_music_key_event(
         KeyCode::Char('>') | KeyCode::Char('N') => {
             if let Some(next_idx) = state.music.next_queue_index(true) {
                 play_music_track_at(next_idx, None, false, state, pool, tx, client).await;
+                maybe_load_more_up_next(state, tx, client);
             }
         }
         KeyCode::Char('<') | KeyCode::Char('B') => {
@@ -9204,6 +9815,7 @@ fn launch_configured_download(state: &mut AppState, pool: &SqlitePool, tx: &mpsc
         force_ipv4: state.config.force_ipv4,
         concurrent_fragments,
         rate_limit,
+        proxy_url: services::proxy::resolve_ytdlp_proxy_with_env(&state.config.proxy),
     };
     let busy = state
         .active_download
@@ -9465,6 +10077,17 @@ async fn execute_hub_action(
         }
         HubActionId::NetworkMode => {
             cycle_network_mode(state);
+        }
+        HubActionId::ProxyConfig => {
+            state.proxy_modal.editing = false;
+            state.proxy_modal.edit_buf.clear();
+            state.proxy_modal.tab = if state.is_lite_mode() {
+                crate::state::ProxyModalTab::Quick
+            } else {
+                crate::state::ProxyModalTab::Manual
+            };
+            state.overlay = ActiveOverlay::Proxy;
+            state.kitty_flush_needed = true;
         }
         HubActionId::ForceIpv4 => {
             state.config.force_ipv4 = !state.config.force_ipv4;
@@ -12816,61 +13439,50 @@ async fn execute_music_context_action(
                 open_music_album_popup(it.title, bid, it.params, false, state, tx, client);
             }
         }
-        (MusicContextAction::PlayNow, MusicContextTarget::SidebarPlaylist(_, it)) => {
+        (
+            action @ (MusicContextAction::PlayNow
+            | MusicContextAction::ShufflePlay
+            | MusicContextAction::AddToQueue
+            | MusicContextAction::SendAllToKaraoke),
+            MusicContextTarget::SidebarPlaylist(_, it),
+        ) => {
             if let Some(bid) = it.browse_id.clone() {
+                state.show_toast(format!("Loading '{}'…", it.title));
+                let c = client.clone();
                 let sess = state.auth_vault.active_account().cloned();
-                if let Ok(page) = api::ytmusic::fetch_ytm_browse(client, sess.as_ref(), &bid, it.params.as_deref(), None).await {
-                    let q = prepare_popup_queue(&page, &bid, page.header_playlist_id.as_deref());
-                    if !q.is_empty() {
-                        state.music.queue = q;
-                        state.music.queue_index = 0;
-                        play_music_track_at(0, None, false, state, pool, tx, client).await;
-                        state.show_toast(format!("Playing '{}'", it.title));
-                    } else {
-                        open_music_album_popup(it.title, bid, it.params, false, state, tx, client);
+                let tx_m = tx.clone();
+                let title = it.title.clone();
+                let params = it.params.clone();
+                tokio::spawn(async move {
+                    match fetch_ytm_browse_all_pages(
+                        &c,
+                        sess.as_ref(),
+                        &bid,
+                        params.as_deref(),
+                        MAX_POPUP_AUTO_PAGES,
+                    )
+                    .await
+                    {
+                        Ok(page) => {
+                            let _ = tx_m
+                                .send(AppMessage::MusicSidebarPlaylistActionReady {
+                                    action,
+                                    title,
+                                    browse_id: bid,
+                                    params,
+                                    page,
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx_m
+                                .send(AppMessage::ShowToast(format!(
+                                    "✕ Failed to load '{title}': {e}"
+                                )))
+                                .await;
+                        }
                     }
-                }
-            }
-        }
-        (MusicContextAction::ShufflePlay, MusicContextTarget::SidebarPlaylist(_, it)) => {
-            if let Some(bid) = it.browse_id.clone() {
-                let sess = state.auth_vault.active_account().cloned();
-                if let Ok(page) = api::ytmusic::fetch_ytm_browse(client, sess.as_ref(), &bid, it.params.as_deref(), None).await {
-                    let mut q = prepare_popup_queue(&page, &bid, page.header_playlist_id.as_deref());
-                    if !q.is_empty() {
-                        use rand::seq::SliceRandom;
-                        let mut rng = rand::thread_rng();
-                        q.shuffle(&mut rng);
-                        state.music.queue = q;
-                        state.music.queue_index = 0;
-                        play_music_track_at(0, None, false, state, pool, tx, client).await;
-                        state.show_toast(format!("Shuffling '{}'", it.title));
-                    }
-                }
-            }
-        }
-        (MusicContextAction::AddToQueue, MusicContextTarget::SidebarPlaylist(_, it)) => {
-            if let Some(bid) = it.browse_id.clone() {
-                let sess = state.auth_vault.active_account().cloned();
-                if let Ok(page) = api::ytmusic::fetch_ytm_browse(client, sess.as_ref(), &bid, it.params.as_deref(), None).await {
-                    let q = prepare_popup_queue(&page, &bid, page.header_playlist_id.as_deref());
-                    let count = q.len();
-                    state.music.queue.extend(q);
-                    state.show_toast(format!("Added {count} tracks from '{}' to queue", it.title));
-                }
-            }
-        }
-        (MusicContextAction::SendAllToKaraoke, MusicContextTarget::SidebarPlaylist(_, it)) => {
-            if let Some(bid) = it.browse_id.clone() {
-                let sess = state.auth_vault.active_account().cloned();
-                if let Ok(page) = api::ytmusic::fetch_ytm_browse(client, sess.as_ref(), &bid, it.params.as_deref(), None).await {
-                    let q = prepare_popup_queue(&page, &bid, page.header_playlist_id.as_deref());
-                    if !q.is_empty() {
-                        karaoke_ops::send_tracks_to_karaoke(q, state, pool, tx, client).await;
-                    } else {
-                        state.show_toast("No playable tracks found in playlist");
-                    }
-                }
+                });
             }
         }
         (MusicContextAction::CreatePlaylist, _) => {
@@ -13765,10 +14377,11 @@ async fn handle_mouse_event(
                         YtmAlbumPopupHit::SelectRow(sel_idx) => {
                             state.music.album_popup.cursor = sel_idx;
                             state.music.album_popup.page.as_ref().and_then(|p| {
-                                match ui::music::popup_target_for_cursor(
+                                match ui::music::popup_target_for_cursor_filtered(
                                     p,
                                     state.music.album_popup.section_filter,
                                     sel_idx,
+                                    &state.music.album_popup.filter_query,
                                 ) {
                                     Some((YtmAlbumPopupHit::PlayTrack(t_idx), _)) => p
                                         .tracks
@@ -13820,13 +14433,20 @@ async fn handle_mouse_event(
                     .page
                     .as_ref()
                     .map(|p| {
-                        ui::music::popup_nav_rows(p, state.music.album_popup.section_filter, 80).1
+                        ui::music::popup_nav_rows_filtered(
+                            p,
+                            state.music.album_popup.section_filter,
+                            80,
+                            &state.music.album_popup.filter_query,
+                        )
+                        .1
                     })
                     .unwrap_or(0);
                 if total > 0 {
                     if matches!(mouse.kind, MouseEventKind::ScrollDown) {
                         state.music.album_popup.cursor =
                             (state.music.album_popup.cursor + 3).min(total - 1);
+                        maybe_load_more_album_popup(state, tx, client);
                     } else {
                         state.music.album_popup.cursor =
                             state.music.album_popup.cursor.saturating_sub(3);
@@ -14456,6 +15076,106 @@ async fn handle_mouse_event(
             }
             return false;
         }
+        if state.overlay == ActiveOverlay::Proxy {
+            let in_rect = |r: ratatui::layout::Rect| -> bool {
+                r.width > 0
+                    && r.height > 0
+                    && mouse.column >= r.x
+                    && mouse.column < r.x + r.width
+                    && mouse.row >= r.y
+                    && mouse.row < r.y + r.height
+            };
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    if !state.proxy_modal.editing {
+                        let cur = state.proxy_modal.active_cursor_mut();
+                        *cur = cur.saturating_sub(1);
+                        return true;
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if !state.proxy_modal.editing {
+                        let max = state.proxy_modal.active_row_count().saturating_sub(1);
+                        let cur = state.proxy_modal.active_cursor_mut();
+                        *cur = (*cur + 1).min(max);
+                        return true;
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    if state.proxy_modal.editing {
+                        state.proxy_modal.editing = false;
+                        state.proxy_modal.edit_buf.clear();
+                    } else {
+                        state.overlay = ActiveOverlay::None;
+                        state.kitty_flush_needed = true;
+                    }
+                    return true;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some((_, hit)) = state
+                        .proxy_modal
+                        .hitboxes
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| in_rect(*r))
+                        .copied()
+                    {
+                        match hit {
+                            crate::state::ProxyHit::Tab(target_tab) => {
+                                state.proxy_modal.editing = false;
+                                state.proxy_modal.edit_buf.clear();
+                                state.proxy_modal.tab = target_tab;
+                            }
+                            crate::state::ProxyHit::AutoDetect => {
+                                state.proxy_modal.editing = false;
+                                state.proxy_modal.edit_buf.clear();
+                                trigger_proxy_auto_detect(state, tx);
+                            }
+                            crate::state::ProxyHit::QuickRow(idx) => {
+                                state.proxy_modal.editing = false;
+                                state.proxy_modal.edit_buf.clear();
+                                state.proxy_modal.tab = crate::state::ProxyModalTab::Quick;
+                                state.proxy_modal.quick_cursor = idx;
+                                handle_proxy_modal_key(KeyCode::Enter, KeyModifiers::NONE, state, tx);
+                            }
+                            crate::state::ProxyHit::ManualRow(idx) => {
+                                state.proxy_modal.editing = false;
+                                state.proxy_modal.edit_buf.clear();
+                                state.proxy_modal.tab = crate::state::ProxyModalTab::Manual;
+                                state.proxy_modal.manual_cursor = idx;
+                                handle_proxy_modal_key(KeyCode::Enter, KeyModifiers::NONE, state, tx);
+                            }
+                            crate::state::ProxyHit::Preset(idx) => {
+                                state.proxy_modal.editing = false;
+                                state.proxy_modal.edit_buf.clear();
+                                if let Some(preset) = crate::config::PROXY_PRESETS.get(idx) {
+                                    state.proxy_modal.preset_idx =
+                                        (idx + 1) % crate::config::PROXY_PRESETS.len();
+                                    apply_proxy_preset(state, preset, tx);
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    if let Some(modal) = crate::state::active_modal_rect_for(
+                        frame_area,
+                        ActiveOverlay::Proxy,
+                        state.config.modal_proportion,
+                        state.is_lite_mode(),
+                    ) {
+                        if !in_rect(modal) {
+                            state.proxy_modal.editing = false;
+                            state.proxy_modal.edit_buf.clear();
+                            state.overlay = ActiveOverlay::None;
+                            state.kitty_flush_needed = true;
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         if state.overlay == ActiveOverlay::Update {
             let in_rect = |r: ratatui::layout::Rect| -> bool {
                 r.width > 0
@@ -14495,8 +15215,8 @@ async fn handle_mouse_event(
                         }
                         return true;
                     }
-                    // Interactive 1–4 preview gallery pager clicks: [◀, 1, 2, 3, 4, ▶]
-                    if state.update_modal_tab == 0 {
+                    // Interactive 1–3 preview gallery pager clicks: [◀, 1, 2, 3, ▶]
+                    if state.update_modal_tab % 2 == 0 {
                         let count = crate::ui::update_modal::UPDATE_MODAL_PREVIEW_COUNT;
                         for (hb_idx, hb) in state.update_modal_preview_hitboxes.iter().enumerate() {
                             if hb.is_some_and(in_rect) {
@@ -17986,13 +18706,49 @@ async fn handle_overlay_key(
             }
         }
         ActiveOverlay::MusicAlbum => {
+            if state.music.album_popup.filter_editing {
+                match code {
+                    KeyCode::Esc => {
+                        state.music.album_popup.filter_editing = false;
+                        state.music.album_popup.filter_query.clear();
+                        state.music.album_popup.cursor = 0;
+                        state.music.album_popup.scroll = 0;
+                    }
+                    KeyCode::Enter => {
+                        state.music.album_popup.filter_editing = false;
+                    }
+                    KeyCode::Backspace => {
+                        state.music.album_popup.filter_query.pop();
+                        state.music.album_popup.cursor = 0;
+                        state.music.album_popup.scroll = 0;
+                    }
+                    KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.music.album_popup.filter_query.clear();
+                        state.music.album_popup.cursor = 0;
+                        state.music.album_popup.scroll = 0;
+                    }
+                    KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.music.album_popup.filter_query.push(c);
+                        state.music.album_popup.cursor = 0;
+                        state.music.album_popup.scroll = 0;
+                    }
+                    _ => {}
+                }
+                return;
+            }
             let total = state
                 .music
                 .album_popup
                 .page
                 .as_ref()
                 .map(|p| {
-                    ui::music::popup_nav_rows(p, state.music.album_popup.section_filter, 80).1
+                    ui::music::popup_nav_rows_filtered(
+                        p,
+                        state.music.album_popup.section_filter,
+                        80,
+                        &state.music.album_popup.filter_query,
+                    )
+                    .1
                 })
                 .unwrap_or(0);
             let is_artist = state
@@ -18002,8 +18758,40 @@ async fn handle_overlay_key(
                 .as_ref()
                 .is_some_and(|p| p.is_artist_profile);
             match code {
-                KeyCode::Esc | KeyCode::Char('q') => {
+                KeyCode::Esc => {
+                    if !state.music.album_popup.filter_query.is_empty() {
+                        state.music.album_popup.filter_query.clear();
+                        state.music.album_popup.cursor = 0;
+                        state.music.album_popup.scroll = 0;
+                    } else {
+                        apply_album_popup_hit(YtmAlbumPopupHit::Close, state, pool, tx, client)
+                            .await;
+                    }
+                }
+                KeyCode::Char('q') => {
                     apply_album_popup_hit(YtmAlbumPopupHit::Close, state, pool, tx, client).await;
+                }
+                KeyCode::Char('/') => {
+                    state.music.album_popup.filter_editing = true;
+                }
+                KeyCode::Char('m') => {
+                    if let Some(p) = state.music.album_popup.page.as_ref() {
+                        if let Some(s_idx) = ui::music::popup_active_more_shelf_idx(
+                            p,
+                            state.music.album_popup.section_filter,
+                            state.music.album_popup.cursor,
+                            &state.music.album_popup.filter_query,
+                        ) {
+                            apply_album_popup_hit(
+                                YtmAlbumPopupHit::ExpandShelf(s_idx),
+                                state,
+                                pool,
+                                tx,
+                                client,
+                            )
+                            .await;
+                        }
+                    }
                 }
                 KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Left => {
                     apply_album_popup_hit(YtmAlbumPopupHit::Back, state, pool, tx, client).await;
@@ -18036,6 +18824,7 @@ async fn handle_overlay_key(
                     if total > 0 {
                         state.music.album_popup.cursor =
                             (state.music.album_popup.cursor + 1).min(total - 1);
+                        maybe_load_more_album_popup(state, tx, client);
                     } else {
                         state.music.album_popup.scroll =
                             state.music.album_popup.scroll.saturating_add(1);
@@ -18054,6 +18843,7 @@ async fn handle_overlay_key(
                     if total > 0 {
                         state.music.album_popup.cursor =
                             (state.music.album_popup.cursor + 10).min(total - 1);
+                        maybe_load_more_album_popup(state, tx, client);
                     } else {
                         state.music.album_popup.scroll =
                             state.music.album_popup.scroll.saturating_add(10);
@@ -18066,6 +18856,7 @@ async fn handle_overlay_key(
                 KeyCode::End | KeyCode::Char('G') => {
                     if total > 0 {
                         state.music.album_popup.cursor = total - 1;
+                        maybe_load_more_album_popup(state, tx, client);
                     }
                 }
                 KeyCode::Enter => {
@@ -18283,6 +19074,9 @@ async fn handle_overlay_key(
             }
             _ => {}
         },
+        ActiveOverlay::Proxy => {
+            handle_proxy_modal_key(code, modifiers, state, tx);
+        }
         ActiveOverlay::Download => {
             if matches!(code, KeyCode::Tab | KeyCode::BackTab) {
                 state.download_modal_tab = (state.download_modal_tab + 1) % 2;
@@ -19735,6 +20529,498 @@ async fn cycle_active_brand_profile(
     state.login_ui.status_banner = Some(banner.clone());
     state.show_toast(format!("{banner} · Refreshing feeds & Music..."));
     reload_feeds_and_music_for_identity_change(state, pool, tx, client).await;
+}
+
+/// Synchronize live `reqwest` clients, global `yt-dlp`/updater proxy registry, and the in-process
+/// local HTTP->SOCKS5 bridge for `mpv` whenever `state.config.proxy` changes.
+async fn sync_proxy_runtime(
+    state: &mut AppState,
+    client: &mut reqwest::Client,
+    thumb_client: &mut reqwest::Client,
+    socks_bridge: &mut Option<services::proxy::SocksToHttpBridge>,
+    rebuild_clients: bool,
+) {
+    let cfg = state.config.proxy.clone();
+    services::proxy::set_active_runtime_proxies(&cfg);
+
+    if rebuild_clients {
+        let (c, tc, warn) = services::proxy::build_http_clients(&cfg);
+        *client = c;
+        *thumb_client = tc;
+        if let Some(w) = warn {
+            state.proxy_modal.health = crate::state::ProxyHealthStatus::Error(w.clone());
+            state.show_toast(format!("Proxy warning: {w}"));
+        }
+    }
+
+    // Manage the in-process HTTP CONNECT -> SOCKS5 bridge for mpv when mpv routing uses SOCKS5
+    let mpv_upstream = services::proxy::resolve_mpv_proxy_with_env(&cfg)
+        .and_then(|raw| crate::config::parse_proxy_url(&raw, cfg.remote_dns).ok());
+
+    match mpv_upstream {
+        Some(parsed) if parsed.protocol.is_socks5() => {
+            let key = parsed.to_uri(true);
+            let timeout = Duration::from_millis(cfg.connect_timeout_ms.clamp(1500, 30_000));
+            let needs_restart = socks_bridge
+                .as_ref()
+                .map(|b| !b.matches(&key, cfg.bridge_port, timeout))
+                .unwrap_or(true);
+            if needs_restart {
+                *socks_bridge = None;
+                match services::proxy::SocksToHttpBridge::start(
+                    parsed.clone(),
+                    cfg.bridge_port,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(bridge) => {
+                        state.proxy_modal.bridge_addr = Some(bridge.local_addr().to_string());
+                        *socks_bridge = Some(bridge);
+                    }
+                    Err(e) if cfg.bridge_port != 0 => {
+                        // Fall back to an ephemeral localhost port so mpv still tunnels safely
+                        match services::proxy::SocksToHttpBridge::start(parsed, 0, timeout).await {
+                            Ok(bridge) => {
+                                state.proxy_modal.bridge_addr =
+                                    Some(bridge.local_addr().to_string());
+                                *socks_bridge = Some(bridge);
+                                state.show_toast(format!(
+                                    "Bridge port {} busy — auto-bound on {}",
+                                    cfg.bridge_port,
+                                    state.proxy_modal.bridge_addr.as_deref().unwrap_or("")
+                                ));
+                            }
+                            Err(_) => {
+                                state.proxy_modal.bridge_addr = None;
+                                state.proxy_modal.health =
+                                    crate::state::ProxyHealthStatus::Error(e.clone());
+                                state.show_toast(format!("mpv bridge error: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        state.proxy_modal.bridge_addr = None;
+                        state.proxy_modal.health =
+                            crate::state::ProxyHealthStatus::Error(e.clone());
+                        state.show_toast(format!("mpv bridge error: {e}"));
+                    }
+                }
+            } else if let Some(ref b) = socks_bridge {
+                state.proxy_modal.bridge_addr = Some(b.local_addr().to_string());
+            }
+        }
+        _ => {
+            *socks_bridge = None;
+            state.proxy_modal.bridge_addr = None;
+        }
+    }
+}
+
+/// Resolve the `--http-proxy=...` URL to pass to `mpv`:
+/// uses the local HTTP->SOCKS5 bridge for SOCKS5 upstreams, or the direct HTTP/HTTPS proxy URL.
+fn resolve_mpv_http_proxy_arg(state: &AppState) -> Option<String> {
+    let cfg = &state.config.proxy;
+    if !cfg.enabled || !cfg.scope.includes_mpv() {
+        return None;
+    }
+    if let Some(ref baddr) = state.proxy_modal.bridge_addr {
+        return Some(format!("http://{baddr}"));
+    }
+    let raw = services::proxy::resolve_mpv_proxy_with_env(cfg)?;
+    let parsed = crate::config::parse_proxy_url(&raw, cfg.remote_dns).ok()?;
+    if parsed.protocol.is_socks5() {
+        None
+    } else {
+        Some(parsed.to_uri(true))
+    }
+}
+
+fn invalidate_proxy_test(state: &mut AppState) {
+    state.proxy_modal.test_generation = state.proxy_modal.test_generation.wrapping_add(1);
+    state.proxy_modal.is_testing = false;
+    state.proxy_modal.health = crate::state::ProxyHealthStatus::Idle;
+}
+
+fn trigger_proxy_test(state: &mut AppState, tx: &mpsc::Sender<AppMessage>) {
+    state.proxy_modal.test_generation = state.proxy_modal.test_generation.wrapping_add(1);
+    let gen = state.proxy_modal.test_generation;
+    state.proxy_modal.is_testing = true;
+    let cfg = state.config.proxy.clone();
+    let tx_t = tx.clone();
+    tokio::spawn(async move {
+        let result = services::proxy::test_proxy_connection(&cfg).await;
+        let _ = tx_t
+            .send(AppMessage::ProxyTestDone {
+                generation: gen,
+                result,
+            })
+            .await;
+    });
+}
+
+fn apply_proxy_preset(
+    state: &mut AppState,
+    preset: &crate::config::ProxyPreset,
+    tx: &mpsc::Sender<AppMessage>,
+) {
+    if state.config.proxy.apply_raw_url(preset.url).is_ok() {
+        state.config.proxy.username.clear();
+        state.config.proxy.password.clear();
+        state.config.proxy.enabled = true;
+        let _ = state.config.save();
+        invalidate_proxy_test(state);
+        state.show_toast(format!(
+            "Preset applied: {} ({}) · testing...",
+            preset.name, preset.url
+        ));
+        trigger_proxy_test(state, tx);
+    }
+}
+
+fn trigger_proxy_auto_detect(state: &mut AppState, tx: &mpsc::Sender<AppMessage>) {
+    if state.proxy_modal.is_detecting {
+        return;
+    }
+    state.proxy_modal.is_detecting = true;
+    let remote_dns = state.config.proxy.remote_dns;
+    let tx_d = tx.clone();
+    tokio::spawn(async move {
+        let candidates = services::proxy::auto_detect_proxies(remote_dns).await;
+        let _ = tx_d
+            .send(AppMessage::ProxyAutoDetectDone { candidates })
+            .await;
+    });
+}
+
+fn apply_pasted_proxy_uri(state: &mut AppState, raw: &str, tx: &mpsc::Sender<AppMessage>) {
+    match state.config.proxy.apply_raw_url(raw) {
+        Ok(()) => {
+            if !state.config.proxy.url.is_empty() {
+                state.config.proxy.enabled = true;
+            }
+            let _ = state.config.save();
+            state.proxy_modal.health = crate::state::ProxyHealthStatus::Idle;
+            state.show_toast(format!(
+                "◈ Proxy set: {} · testing...",
+                state.config.proxy.redacted_display_url()
+            ));
+            trigger_proxy_test(state, tx);
+        }
+        Err(e) => {
+            state.proxy_modal.health = crate::state::ProxyHealthStatus::Error(e.clone());
+            state.show_toast(format!("Invalid proxy URI: {e}"));
+        }
+    }
+}
+
+fn commit_proxy_modal_edit(state: &mut AppState, tx: &mpsc::Sender<AppMessage>) {
+    use crate::state::ProxyModalTab;
+    let buf = state.proxy_modal.edit_buf.trim().to_string();
+    state.proxy_modal.editing = false;
+    state.proxy_modal.edit_buf.clear();
+
+    let tab = state.proxy_modal.tab;
+    let cursor = state.proxy_modal.active_cursor();
+    let mut should_test = false;
+
+    match (tab, cursor) {
+        (ProxyModalTab::Quick, 2) => {
+            if buf.is_empty() {
+                state.config.proxy.url.clear();
+                state.config.proxy.enabled = false;
+            } else {
+                match state.config.proxy.apply_raw_url(&buf) {
+                    Ok(()) => {
+                        state.config.proxy.enabled = true;
+                        should_test = true;
+                    }
+                    Err(e) => {
+                        state.proxy_modal.health =
+                            crate::state::ProxyHealthStatus::Error(e.clone());
+                        state.show_toast(format!("Invalid proxy address: {e}"));
+                        return;
+                    }
+                }
+            }
+        }
+        (ProxyModalTab::Manual, 2) => {
+            // Host
+            if buf.is_empty() || buf.chars().any(char::is_whitespace) {
+                state.show_toast("Invalid proxy host");
+                return;
+            }
+            let proto = state.config.proxy.protocol();
+            let port = state.config.proxy.port();
+            state.config.proxy.set_structured(proto, &buf, port);
+            should_test = state.config.proxy.enabled;
+        }
+        (ProxyModalTab::Manual, 3) => {
+            // Port
+            match buf.parse::<u16>() {
+                Ok(p) if p > 0 => {
+                    let proto = state.config.proxy.protocol();
+                    let host = state.config.proxy.host();
+                    state.config.proxy.set_structured(proto, &host, p);
+                    should_test = state.config.proxy.enabled;
+                }
+                _ => {
+                    state.show_toast("Port must be a number between 1 and 65535");
+                    return;
+                }
+            }
+        }
+        (ProxyModalTab::Manual, 4) => {
+            // Username
+            state.config.proxy.username = buf;
+            should_test = state.config.proxy.enabled;
+        }
+        (ProxyModalTab::Manual, 5) => {
+            // Password
+            state.config.proxy.password = buf;
+            should_test = state.config.proxy.enabled;
+        }
+        (ProxyModalTab::Manual, 7) => {
+            // mpv Proxy Override
+            if buf.is_empty() {
+                state.config.proxy.mpv_url.clear();
+            } else {
+                match crate::config::normalize_proxy_url(&buf, state.config.proxy.remote_dns) {
+                    Ok(norm) => state.config.proxy.mpv_url = norm,
+                    Err(e) => {
+                        state.show_toast(format!("Invalid mpv override URI: {e}"));
+                        return;
+                    }
+                }
+            }
+        }
+        (ProxyModalTab::Manual, 9) => {
+            // no_proxy bypass list
+            state.config.proxy.no_proxy = if buf.is_empty() {
+                crate::config::default_no_proxy()
+            } else {
+                buf
+            };
+        }
+        (ProxyModalTab::Manual, 10) => {
+            // Local bridge port (0 = Auto)
+            match buf.parse::<u16>() {
+                Ok(p) => state.config.proxy.bridge_port = p,
+                Err(_) => {
+                    state.show_toast("Bridge port must be 0 (Auto) or 1..65535");
+                    return;
+                }
+            }
+        }
+        (ProxyModalTab::Manual, 11) => {
+            // Connect timeout ms
+            match buf.parse::<u64>() {
+                Ok(ms) if (1500..=30_000).contains(&ms) => {
+                    state.config.proxy.connect_timeout_ms = ms;
+                }
+                _ => {
+                    state.show_toast("Timeout must be between 1500 and 30000 ms");
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    invalidate_proxy_test(state);
+    let _ = state.config.save();
+    if should_test {
+        trigger_proxy_test(state, tx);
+    }
+}
+
+fn handle_proxy_modal_key(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+) {
+    use crate::state::{ProxyHealthStatus, ProxyModalTab};
+
+    // Inline text editing mode
+    if state.proxy_modal.editing {
+        match code {
+            KeyCode::Esc => {
+                state.proxy_modal.editing = false;
+                state.proxy_modal.edit_buf.clear();
+            }
+            KeyCode::Enter => {
+                commit_proxy_modal_edit(state, tx);
+            }
+            KeyCode::Backspace => {
+                state.proxy_modal.edit_buf.pop();
+            }
+            KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+                state.proxy_modal.edit_buf.clear();
+            }
+            KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                state.proxy_modal.edit_buf.push(c);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match code {
+        KeyCode::Esc => {
+            state.overlay = ActiveOverlay::None;
+            state.kitty_flush_needed = true;
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            state.proxy_modal.tab = match state.proxy_modal.tab {
+                ProxyModalTab::Quick => ProxyModalTab::Manual,
+                ProxyModalTab::Manual => ProxyModalTab::Quick,
+            };
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            let cur = state.proxy_modal.active_cursor_mut();
+            *cur = cur.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            let max = state.proxy_modal.active_row_count().saturating_sub(1);
+            let cur = state.proxy_modal.active_cursor_mut();
+            *cur = (*cur + 1).min(max);
+        }
+        KeyCode::Char('a') => {
+            trigger_proxy_auto_detect(state, tx);
+        }
+        KeyCode::Char('t') => {
+            trigger_proxy_test(state, tx);
+        }
+        KeyCode::Char('v') => {
+            if let Some(clip) = services::platform::read_clipboard_text() {
+                apply_pasted_proxy_uri(state, &clip, tx);
+            } else {
+                state.show_toast("Clipboard empty — copy a proxy URI or press [Enter] to type");
+            }
+        }
+        KeyCode::Char('p') => {
+            let presets = crate::config::PROXY_PRESETS;
+            let idx = state.proxy_modal.preset_idx % presets.len();
+            let preset = presets[idx];
+            state.proxy_modal.preset_idx = (idx + 1) % presets.len();
+            apply_proxy_preset(state, &preset, tx);
+        }
+        KeyCode::Char('r') if state.proxy_modal.tab == ProxyModalTab::Manual => {
+            state.config.proxy = crate::config::ProxyConfig::default();
+            invalidate_proxy_test(state);
+            state.proxy_modal.last_detected_source = None;
+            let _ = state.config.save();
+            state.show_toast("Proxy configuration reset to defaults");
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            let tab = state.proxy_modal.tab;
+            let cur = state.proxy_modal.active_cursor();
+            match (tab, cur) {
+                // Row 0 in both tabs: Enable Proxy toggle
+                (_, 0) => {
+                    state.config.proxy.enabled = !state.config.proxy.enabled;
+                    let _ = state.config.save();
+                    if state.config.proxy.enabled {
+                        invalidate_proxy_test(state);
+                        if !state.config.proxy.url.trim().is_empty()
+                            || state.config.proxy.follow_system_env
+                        {
+                            trigger_proxy_test(state, tx);
+                        } else {
+                            state.show_toast("Proxy ON — press [a] Auto-Detect or set an address");
+                        }
+                    } else {
+                        invalidate_proxy_test(state);
+                        state.show_toast("Proxy OFF (reverted to direct connections)");
+                    }
+                }
+                // Quick Tab rows
+                (ProxyModalTab::Quick, 1) => {
+                    state.config.proxy.scope = state.config.proxy.scope.next();
+                    let _ = state.config.save();
+                }
+                (ProxyModalTab::Quick, 2) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.redacted_display_url();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Quick, 3) => {
+                    state.config.proxy.remote_dns = !state.config.proxy.remote_dns;
+                    let proto = if state.config.proxy.protocol().is_socks5() {
+                        if state.config.proxy.remote_dns {
+                            crate::config::ProxyProtocol::Socks5h
+                        } else {
+                            crate::config::ProxyProtocol::Socks5
+                        }
+                    } else {
+                        state.config.proxy.protocol()
+                    };
+                    if !state.config.proxy.url.trim().is_empty() {
+                        let host = state.config.proxy.host();
+                        let port = state.config.proxy.port();
+                        state.config.proxy.set_structured(proto, &host, port);
+                    }
+                    let _ = state.config.save();
+                }
+                // Manual (Pro) Tab rows
+                (ProxyModalTab::Manual, 1) => {
+                    let next_proto = state.config.proxy.protocol().next();
+                    let host = state.config.proxy.host();
+                    let port = state.config.proxy.port();
+                    state.config.proxy.set_structured(next_proto, &host, port);
+                    state.proxy_modal.health = ProxyHealthStatus::Idle;
+                    let _ = state.config.save();
+                }
+                (ProxyModalTab::Manual, 2) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.host();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Manual, 3) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.port().to_string();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Manual, 4) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.username.clone();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Manual, 5) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.password.clone();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Manual, 6) => {
+                    state.config.proxy.scope = state.config.proxy.scope.next();
+                    let _ = state.config.save();
+                }
+                (ProxyModalTab::Manual, 7) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.mpv_url.clone();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Manual, 8) => {
+                    state.config.proxy.ytdlp_route = state.config.proxy.ytdlp_route.next();
+                    let _ = state.config.save();
+                }
+                (ProxyModalTab::Manual, 9) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.no_proxy.clone();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Manual, 10) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.bridge_port.to_string();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Manual, 11) => {
+                    state.proxy_modal.edit_buf = state.config.proxy.connect_timeout_ms.to_string();
+                    state.proxy_modal.editing = true;
+                }
+                (ProxyModalTab::Manual, 12) => {
+                    state.config.proxy.follow_system_env = !state.config.proxy.follow_system_env;
+                    state.proxy_modal.health = ProxyHealthStatus::Idle;
+                    let _ = state.config.save();
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

@@ -4967,6 +4967,9 @@ pub async fn report_youtube_watch_progress(
                 if let Ok(_permit) = crate::api::ytdlp::YTDLP_SEM.acquire().await {
                     let watch_url = format!("https://www.youtube.com/watch?v={clean_id}");
                     let mut cmd = tokio::process::Command::new(ytdlp_bin);
+                    if let Some(proxy_url) = crate::services::proxy::active_ytdlp_proxy() {
+                        cmd.arg("--proxy").arg(proxy_url);
+                    }
                     cmd.arg("--ignore-config")
                         .arg("--no-warnings")
                         .arg("--simulate")

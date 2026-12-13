@@ -352,6 +352,13 @@ pub struct PlayOptions {
     pub content_profile: Option<ContentProfile>,
     pub is_sprout: bool,
     pub direct_stream: Option<SelectedStreamPair>,
+    /// HTTP/HTTPS proxy URL passed directly to `mpv --http-proxy=...` (either a direct HTTP proxy
+    /// or Phaenna's in-process local HTTP->SOCKS5 bridge `http://127.0.0.1:<port>`).
+    pub http_proxy: Option<String>,
+    /// Upstream proxy URL passed to `mpv`'s `ytdl_hook` (`--ytdl-raw-options-append=proxy=...`).
+    pub ytdl_proxy: Option<String>,
+    /// Optional `no_proxy` bypass list exported to `mpv` alongside `HTTP_PROXY`/`HTTPS_PROXY`.
+    pub no_proxy: Option<String>,
 }
 
 /// Resolve a crisp UI sans-serif font with uniform full-height Latin digits (`0-9`) so
@@ -4121,6 +4128,11 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             if opts.force_ipv4 {
                 flags.push("ytdl-raw-options-append=force-ipv4=".to_string());
             }
+            if let Some(ref ytdl_proxy) = opts.ytdl_proxy {
+                if !ytdl_proxy.trim().is_empty() {
+                    flags.push(format!("ytdl-raw-options-append=proxy={}", ytdl_proxy.trim()));
+                }
+            }
             if !use_live_pipeline
                 && opts
                     .network_mode
@@ -4145,6 +4157,14 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
                         flags.push("ytdl-raw-options-append=mark-watched=".to_string());
                     }
                 }
+            }
+        }
+    }
+
+    if opts.local_file.is_none() {
+        if let Some(ref http_proxy) = opts.http_proxy {
+            if !http_proxy.trim().is_empty() {
+                flags.push(format!("http-proxy={}", http_proxy.trim()));
             }
         }
     }
@@ -4300,6 +4320,23 @@ pub fn spawn_player(opts: &PlayOptions) -> Result<Option<Child>> {
     })?;
     let args = build_mpv_args(opts);
     let mut cmd = Command::new(bin);
+    if opts.local_file.is_none() {
+        if let Some(ref http_proxy) = opts.http_proxy {
+            let trimmed = http_proxy.trim();
+            if !trimmed.is_empty() {
+                cmd.env("http_proxy", trimmed)
+                    .env("https_proxy", trimmed)
+                    .env("HTTP_PROXY", trimmed)
+                    .env("HTTPS_PROXY", trimmed);
+                if let Some(ref np) = opts.no_proxy {
+                    let np_trimmed = np.trim();
+                    if !np_trimmed.is_empty() {
+                        cmd.env("no_proxy", np_trimmed).env("NO_PROXY", np_trimmed);
+                    }
+                }
+            }
+        }
+    }
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -4476,6 +4513,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
         };
 
         let args = build_mpv_args(&opts);
@@ -4580,6 +4620,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
         };
 
         let m_args = build_mpv_args(&opts);
@@ -4648,6 +4691,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
         };
 
         let args = build_mpv_args(&opts);
@@ -4715,6 +4761,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
             auto_fullscreen: false,
             auto_pip: false,
             audio_headless: false,
@@ -4902,6 +4951,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
         };
         let vid_args = build_mpv_args(&vid_opts);
         if host_caps.has_focus_on {
@@ -4959,6 +5011,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
         };
         let args = build_mpv_args(&opts);
         assert!(args.iter().any(|a| a == "--idle=yes"));
@@ -5140,6 +5195,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
         };
 
         let kitty_args = build_mpv_args(&base);
@@ -5223,6 +5281,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
         };
 
         let args = build_mpv_args(&opts);
@@ -5370,6 +5431,9 @@ mod tests {
             content_profile: None,
             is_sprout: false,
             direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
         };
         let args = build_mpv_args(&opts);
         assert!(args.iter().any(|a| a == "--hwdec=no"));
@@ -5397,5 +5461,21 @@ mod tests {
         assert!(PHAENNA_LOADER_LUA.contains("local compact = (aspect < 1.35)"));
         assert!(PHAENNA_LOADER_LUA.contains("\\clip("));
         assert!(!PHAENNA_LOADER_LUA.contains('⚡'));
+
+        // Verify mpv proxy flags are emitted only when configured
+        assert!(!gpu_args.iter().any(|a| a.starts_with("--http-proxy=")));
+        assert!(!gpu_args
+            .iter()
+            .any(|a| a.starts_with("--ytdl-raw-options-append=proxy=")));
+
+        opts.http_proxy = Some("http://127.0.0.1:54321".to_string());
+        opts.ytdl_proxy = Some("socks5h://127.0.0.1:10808".to_string());
+        let proxy_args = build_mpv_args(&opts);
+        assert!(proxy_args
+            .iter()
+            .any(|a| a == "--http-proxy=http://127.0.0.1:54321"));
+        assert!(proxy_args
+            .iter()
+            .any(|a| a == "--ytdl-raw-options-append=proxy=socks5h://127.0.0.1:10808"));
     }
 }

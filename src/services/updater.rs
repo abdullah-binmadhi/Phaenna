@@ -87,22 +87,22 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[IMPROVED] Faster Playback Startup, Smaller App & Unified Popups: Resting on a video card quietly pre-warms the stream so pressing [Enter] starts noticeably faster (auto-skipped in Data Saver mode), the app binary is ~30% leaner with thin-LTO optimization, all modals match your Popup & Studio Size preset, and 'phaenna doctor' now shows tool versions & graphics setup.",
-    "[NEW] Popup & Studio Size Presets (macOS Kitty & 4K Fix): Playback Studio and Settings now stay cleanly fitted with zero empty space on macOS Kitty and large displays. How to use: Press [s] for Settings, select Popup & Studio Size, and pick Fitted (default), Balanced, or Classic (legacy v2.5 size).",
-    "[NEW] Real-Time YouTube Live Chat (Split-View & mpv): Watch streams with live chat right beside the video in Sprout Split-View, or press [Shift+C] in native mpv for a Twitch-style overlay! Includes Top/Live toggle ([Alt+s]), Super Chats, animated stickers/GIFs, badges, pinned banners, and live chatting ([m] in TUI / [;] in mpv).",
-    "[NEW] Full YouTube Playlists & Queue Control: Browse all your YouTube playlists right in the Watch Later [6] chip bar ([<]/[>] switch, [x] remove video, [Shift+X] delete playlist, [Shift+K/J] reorder), press [P] on any video to save/create/delete playlists, or press [Shift+E] to export your queue as a private playlist.",
-    "[NEW] Offline Download Queue & Local Library: Press [D] to queue multiple videos or songs in the background without interrupting active downloads, then press [Tab] for your Offline Library to play downloaded files offline with zero internet ([Enter] play · [x] delete).",
-    "[NEW] Subscriptions Live Now Strip & SponsorBlock Highlights: Live subscribed channels surface in a dedicated LIVE NOW strip at the top of Subscriptions, Settings now lets you customize every SponsorBlock category individually, and [Shift+H] jumps straight to community Highlights in Detail & mpv.",
-    "[NEW] Home Topic Chips & Smarter Recommendations: Filter your Home feed by topic ([<]/[>]) just like YouTube, enjoy youtube.com-grade recommendations without ad/shelf noise, hide paid Members-Only videos by default (toggleable in Settings), and sync Not Interested actions to your account.",
-    "[NEW] Smart Video Decoding Recipes & Adaptive Tiled HUD: Open Studio [p] -> [2] Quality & GPU for 5 one-click decoding presets + built-in [ ! ] Guide, and press [i] in mpv for a HUD that reshapes live across Hyprland, Sway, KDE, GNOME, macOS, and Windows.",
-    "[NEW] YouTube Music Grid Toggle & Clean Player Bar: Cycle [ ▣ Grid: Medium / Compact / Large ] to see more albums at once, with a tighter 2-row player deck and a full clickable Volume Slider.",
-    "[IMPROVED] Honest GPU Status, Silky Playback & Clean Sign-In: Real hardware decoder telemetry (VideoToolbox, VA-API, NVDEC, D3D11, Vulkan), smoother Wayland/Linux pacing, crisp word wrapping across Settings, clean Guest Mode on sign-out, and one-step Safari WebKit sign-in on macOS.",
-    "[FIXED] Apple Silicon (Asahi Linux) Zero-Copy 4K Hardware Decode & Installer Reliability: Automatic OpenGL EGL DMABUF interop fixes green/magenta colors on Asahi AVD (4K SDR & 10-bit HDR), expands multi-distro Linux VA-API detection across Arch/Fedora/Debian/Ubuntu, adds best-effort vainfo support, and hardens Linux/Windows installers.",
+    "[NEW] Built-In Proxy & Tunnel for Phaenna + Video Playback: Route both browsing and video playback through your SOCKS5 or HTTP proxy right inside Phaenna — with zero extra tools needed. How to use: Press [s] for Settings, open Proxy & Tunnel, and press [a] for One-Click Auto-Setup (automatically detects V2Ray, Clash, Sing-box, Hiddify, Tor, SSH tunnels, or your system proxy), or press [v] to paste a proxy link.",
+    "[NEW] Simple Quick View + Full Manual Pro Controls: Casual users get a clean 1-click setup screen with popular app presets ([p]) and a live connection test ([t]). Power users can press [Tab] for full manual control over protocol, host, port, masked login credentials, separate video-player proxy override, bypass rules, custom local port, and timeouts.",
+    "[NEW] Live Top-Bar Proxy Badge & Instant Switching: See your active proxy type and speed right in the top bar (e.g. [⇄ SOCKS5 · 48ms]). Turning your proxy on, off, or switching servers applies immediately to feeds, thumbnails, downloads, updates, and videos without restarting Phaenna, while keeping local TV casting and phone remote working directly on your home Wi-Fi.",
+    "[NEW] Redesigned Music Artist Pages & Instant Search Filter: Opening any artist in YouTube Music now gives you clean tabs (All · Top Songs · Albums · Singles · Videos · About) with expandable [More >] shelves ([m]) to browse their full discography. Press [/] inside any artist, album, or playlist popup to filter songs and releases on the spot.",
+    "[FIXED] Full YouTube Music Playlists & Liked Songs Loading: Large playlists and Liked Songs now load all of your tracks completely instead of cutting off early, and no longer accidentally mix unrelated bottom-of-page suggestions into your playlists.",
+    "[FIXED] Crisp Alignment for International Song Titles: Japanese, Chinese, Korean, and other wide-character titles inside Music popups now align cleanly so play counts, like hearts, and click targets never drift out of place.",
 ];
 
 /// Permanent Community Shoutouts & Contributors credited in the Update Modal's Shoutouts tab.
 /// Names here are permanent and never removed across future releases.
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str, &str)] = &[
+    (
+        "DorzdMensch",
+        "v2.6",
+        "Suggested adding an in-app SOCKS proxy option for both Phaenna and mpv, inspiring v2.6's One-Click Auto-Detect Proxy & Tunnel screen, full Manual Pro controls, and built-in mpv SOCKS5 bridge!",
+    ),
     (
         "@Liferenko",
         "v2.3",
@@ -810,14 +810,22 @@ pub async fn check_for_updates(client: &reqwest::Client) -> Result<Option<Update
 }
 
 pub fn build_download_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(AppError::Network)
+        .timeout(Duration::from_secs(600));
+    let (proxy_url, no_proxy) = crate::services::proxy::active_app_proxy();
+    if let Some(ref url) = proxy_url {
+        if let Ok(mut p) = reqwest::Proxy::all(url) {
+            if !no_proxy.trim().is_empty() {
+                p = p.no_proxy(reqwest::NoProxy::from_string(&no_proxy));
+            }
+            builder = builder.proxy(p);
+        }
+    }
+    builder.build().map_err(AppError::Network)
 }
 
 fn range_header_value(downloaded: u64) -> Option<String> {

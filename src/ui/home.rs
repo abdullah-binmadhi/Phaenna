@@ -722,6 +722,28 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
 
         // Right-side live indicators & What's New / Update trigger pill
         let mut right_parts: Vec<(String, Style, bool)> = Vec::new();
+        if state.config.proxy.enabled {
+            let proto = state.config.proxy.protocol_badge();
+            let (lbl, col) = match &state.proxy_modal.health {
+                crate::state::ProxyHealthStatus::Connected { latency_ms, .. } => (
+                    format!(" [⇄ {proto} · {latency_ms}ms] "),
+                    Color::Rgb(52, 211, 153),
+                ),
+                crate::state::ProxyHealthStatus::Error(_) => (
+                    format!(" [⇄ {proto} ERR] "),
+                    Color::Rgb(248, 113, 113),
+                ),
+                crate::state::ProxyHealthStatus::Idle => (
+                    format!(" [⇄ {proto}] "),
+                    theme.secondary,
+                ),
+            };
+            right_parts.push((
+                lbl,
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+                false,
+            ));
+        }
         if state.is_fetching_more {
             let lbl = if let Some((cur, tot)) = state.pagination_progress {
                 format!(" +Loading {cur}/{tot} ")

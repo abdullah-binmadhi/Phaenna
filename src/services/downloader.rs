@@ -27,6 +27,7 @@ pub struct DownloadTask {
     pub force_ipv4: bool,
     pub concurrent_fragments: u8,
     pub rate_limit: Option<String>,
+    pub proxy_url: Option<String>,
 }
 
 /// Parse yt-dlp `[download]  42.3% of ... at  3.25MiB/s ETA 00:12` output.
@@ -135,6 +136,13 @@ pub fn spawn_download_task(task: DownloadTask, pool: SqlitePool, tx: Sender<AppM
             .unwrap_or_else(|| "yt-dlp".to_string());
 
         let mut cmd = Command::new(bin);
+        if let Some(proxy_url) = task
+            .proxy_url
+            .clone()
+            .or_else(crate::services::proxy::active_ytdlp_proxy)
+        {
+            cmd.arg("--proxy").arg(proxy_url);
+        }
         if let Some(ref cpath) = task.cookies_path {
             if cpath.exists() {
                 cmd.arg("--cookies").arg(cpath);

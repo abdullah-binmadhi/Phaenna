@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod loading_art;
 pub mod pip;
 pub mod platform;
+pub mod proxy;
 pub mod remote;
 pub mod shaders;
 pub mod substyler;

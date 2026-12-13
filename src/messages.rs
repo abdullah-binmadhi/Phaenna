@@ -14,6 +14,7 @@ use crate::db::karaoke::{KaraokePlaylistEntry, KaraokePlaylistSummary};
 use crate::services::auth::GoogleAccountSession;
 use crate::services::cast::CastDevice;
 use crate::services::ipc::{LiveIpcEvent, PlayerCommand};
+use crate::services::proxy::{DetectedProxy, ProxyTestResult};
 use crate::services::updater::UpdateInfo;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -336,18 +337,41 @@ pub enum AppMessage {
     },
     MusicAlbumPopupLoaded {
         browse_id: String,
+        generation: u64,
         title: String,
         page: YtmPage,
     },
+    MusicAlbumPopupMoreLoaded {
+        browse_id: String,
+        generation: u64,
+        page: YtmPage,
+    },
+    MusicAlbumPopupMoreFailed {
+        browse_id: String,
+        generation: u64,
+        error: String,
+    },
     MusicAlbumPopupFailed {
         browse_id: String,
+        generation: u64,
         error: String,
+    },
+    MusicSidebarPlaylistActionReady {
+        action: crate::state::MusicContextAction,
+        title: String,
+        browse_id: String,
+        params: Option<String>,
+        page: YtmPage,
     },
     MusicPageFailed {
         section: crate::state::YtmSection,
         error: String,
     },
     MusicUpNextLoaded {
+        video_id: String,
+        queue: YtmUpNextQueue,
+    },
+    MusicUpNextMoreLoaded {
         video_id: String,
         queue: YtmUpNextQueue,
     },
@@ -378,5 +402,14 @@ pub enum AppMessage {
         video_id: String,
         audio_candidates: Vec<YtmTrack>,
         lrc_candidates: Vec<(String, YtmLyrics)>,
+    },
+
+    // Proxy & Tunnel Auto-Detect & Live Verification
+    ProxyAutoDetectDone {
+        candidates: Vec<DetectedProxy>,
+    },
+    ProxyTestDone {
+        generation: u64,
+        result: ProxyTestResult,
     },
 }

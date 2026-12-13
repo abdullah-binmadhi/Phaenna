@@ -1237,6 +1237,65 @@ impl ProcessResourceSampler {
     }
 }
 
+/// Read plain text from the OS clipboard for one-key paste actions (e.g. Proxy URI paste).
+pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("pbpaste")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (!s.is_empty()).then_some(s);
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-paste", &["--no-newline"][..]));
+        }
+        if std::env::var_os("DISPLAY").is_some() {
+            candidates.push(("xclip", &["-o", "-selection", "clipboard"][..]));
+            candidates.push(("xsel", &["-ob"][..]));
+        }
+        for (bin, args) in candidates {
+            if let Ok(out) = Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (!s.is_empty()).then_some(s);
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
