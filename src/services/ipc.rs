@@ -14,7 +14,9 @@ use crate::config::{
 use crate::db;
 use crate::messages::AppMessage;
 use crate::services::auth::GoogleAccountSession;
-use crate::services::shaders::{prepare_video_shaders_with_mastering, VideoMasteringProfile};
+use crate::services::shaders::{
+    prepare_video_shaders_with_mastering, ssim_downscaler_active_for, VideoMasteringProfile,
+};
 use crate::services::substyler::SubtitleStyleConfig;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -348,15 +350,42 @@ fn mastering_ipc_commands(
         ManualMasteringConfig::from_preset(perf)
     };
     eff.hwdec = manual.hwdec;
-    let (max_b, back_b) = eff.demuxer_cache.limits();
+    let dev = crate::services::platform::detect_device_profile();
+    let (max_b, back_b) = eff
+        .demuxer_cache
+        .effective_for_host(perf, dev.ram_gb)
+        .limits();
+    let ssim_active = ssim_downscaler_active_for(shader, perf, Some(eff));
+    let dscale_algo = if ssim_active { "mitchell" } else { "hermite" };
+    let linear_down = if ssim_active {
+        "no"
+    } else if perf == PerformanceMode::Quality {
+        "yes"
+    } else {
+        "no"
+    };
+    let perf_tag = match perf {
+        PerformanceMode::Efficient => "ECO",
+        PerformanceMode::Quality => "MAX",
+        PerformanceMode::Balanced => "BAL",
+        PerformanceMode::Manual => {
+            if eff.glsl_stage == crate::config::GlslStageMode::FullMastering {
+                "MAX"
+            } else {
+                "BAL"
+            }
+        }
+    };
     let mut cmds = vec![
         json!({"command": ["set_property", "demuxer-max-bytes", max_b]}).to_string(),
         json!({"command": ["set_property", "demuxer-max-back-bytes", back_b]}).to_string(),
         json!({"command": ["set_property", "tone-mapping", eff.tone_map.mpv_value()]}).to_string(),
         json!({"command": ["set_property", "hdr-compute-peak", if eff.hdr_compute_peak { "yes" } else { "no" }]}).to_string(),
-        json!({"command": ["set_property", "dscale", "hermite"]}).to_string(),
+        json!({"command": ["set_property", "dscale", dscale_algo]}).to_string(),
+        json!({"command": ["set_property", "linear-downscaling", linear_down]}).to_string(),
+        json!({"command": ["script-message", "phaenna-set-perf", perf_tag]}).to_string(),
         json!({"command": ["script-message", "phaenna-set-governor", eff.governor_mode.mpv_opt_value()]}).to_string(),
-        json!({"command": ["script-message", "phaenna-set-deband", if eff.deband != DebandTier::Off { "1" } else { "0" }]}).to_string(),
+        json!({"command": ["script-message", "phaenna-set-deband", if eff.deband != DebandTier::Off && shader != VideoShaderMode::Off { "1" } else { "0" }]}).to_string(),
         json!({"command": ["script-message", "phaenna-set-hdr-peak", if eff.hdr_compute_peak { "1" } else { "0" }]}).to_string(),
     ];
     if apply_hwdec {
@@ -419,6 +448,7 @@ fn mastering_ipc_commands(
     } else {
         cmds.push(json!({"command": ["change-list", "glsl-shaders", "clr", ""]}).to_string());
     }
+    cmds.push(json!({"command": ["script-message", "phaenna-shaders-reset"]}).to_string());
     cmds
 }
 
@@ -486,6 +516,7 @@ impl PlayerCommand {
             }
             Self::SetShaderMode(mode, _profile, perf) => {
                 let mut cmds = Vec::new();
+                let ssim_active = ssim_downscaler_active_for(*mode, *perf, None);
                 if let Some(shaders) = prepare_video_shaders_with_mastering(*mode, *perf, None) {
                     cmds.push(
                         json!({"command": ["change-list", "glsl-shaders", "set", shaders]})
@@ -494,9 +525,12 @@ impl PlayerCommand {
                     if *perf != PerformanceMode::Efficient {
                         let eff = ManualMasteringConfig::from_preset(*perf);
                         cmds.push(json!({"command": ["set_property", "deband", "yes"]}).to_string());
+                        cmds.push(json!({"command": ["script-message", "phaenna-set-deband", "1"]}).to_string());
                         cmds.push(
                             json!({"command": ["set_property", "tone-mapping", eff.tone_map.mpv_value()]}).to_string(),
                         );
+                    } else {
+                        cmds.push(json!({"command": ["script-message", "phaenna-set-deband", "0"]}).to_string());
                     }
                 } else {
                     cmds.push(
@@ -504,7 +538,17 @@ impl PlayerCommand {
                             .to_string(),
                     );
                     cmds.push(json!({"command": ["set_property", "deband", "no"]}).to_string());
+                    cmds.push(json!({"command": ["script-message", "phaenna-set-deband", "0"]}).to_string());
                 }
+                cmds.push(
+                    json!({"command": ["set_property", "dscale", if ssim_active { "mitchell" } else { "hermite" }]})
+                        .to_string(),
+                );
+                cmds.push(
+                    json!({"command": ["set_property", "linear-downscaling", if ssim_active { "no" } else if *perf == PerformanceMode::Quality { "yes" } else { "no" }]})
+                        .to_string(),
+                );
+                cmds.push(json!({"command": ["script-message", "phaenna-shaders-reset"]}).to_string());
                 cmds
             }
             Self::SetPerformanceMode(perf, shader, _profile) => {
@@ -529,21 +573,32 @@ impl PlayerCommand {
             }
             Self::SetMotionMode(motion) => match motion {
                 MotionMode::Off => vec![
+                    json!({"command": ["set_property", "override-display-fps", 0]}).to_string(),
                     json!({"command": ["set_property", "interpolation", "no"]}).to_string(),
                     json!({"command": ["set_property", "video-sync", "audio"]}).to_string(),
+                    json!({"command": ["script-message", "phaenna-set-motion", "off"]}).to_string(),
                 ],
                 MotionMode::Cadence => vec![
+                    json!({"command": ["set_property", "override-display-fps", 0]}).to_string(),
                     json!({"command": ["set_property", "video-sync", "display-resample"]})
                         .to_string(),
-                    json!({"command": ["set_property", "interpolation", "yes"]}).to_string(),
+                    json!({"command": ["set_property", "video-sync-max-video-change", 5]})
+                        .to_string(),
                     json!({"command": ["set_property", "tscale", "oversample"]}).to_string(),
+                    json!({"command": ["script-message", "phaenna-set-motion", "cadence"]})
+                        .to_string(),
                 ],
                 MotionMode::Smooth120Hz => vec![
+                    json!({"command": ["set_property", "override-display-fps", 0]}).to_string(),
                     json!({"command": ["set_property", "video-sync", "display-resample"]})
                         .to_string(),
-                    json!({"command": ["set_property", "interpolation", "yes"]}).to_string(),
-                    json!({"command": ["set_property", "tscale", "catmull_rom"]}).to_string(),
-                    json!({"command": ["set_property", "override-display-fps", 120]}).to_string(),
+                    json!({"command": ["set_property", "video-sync-max-video-change", 5]})
+                        .to_string(),
+                    json!({"command": ["set_property", "interpolation-threshold", 0.01]})
+                        .to_string(),
+                    json!({"command": ["set_property", "tscale", "oversample"]}).to_string(),
+                    json!({"command": ["script-message", "phaenna-set-motion", "smooth120"]})
+                        .to_string(),
                 ],
             },
             Self::SetPictureProp { prop, value } => {

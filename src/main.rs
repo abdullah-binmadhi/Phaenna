@@ -86,7 +86,7 @@ use crate::services::ipc::{
 };
 use crate::services::remote::start_remote_server;
 use crate::services::shaders::{
-    download_artcnn_shader_pack, download_neural_shader_pack, VideoMasteringProfile,
+    cleanup_legacy_shader_files, download_shader_pack, shader_pack_installed, VideoMasteringProfile,
 };
 use crate::services::substyler::SubtitleStyleConfig;
 use crate::services::terminal_video::{
@@ -470,6 +470,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             true,
         );
     }
+
+    // 6b. Clean deprecated FSRCNNX cache & auto-sync unified ArtCNN-C4F16 + SSimDownscaler pack
+    // in the background so users never have to hunt in Settings after installing or updating.
+    cleanup_legacy_shader_files();
+    spawn_auto_shader_pack_sync(&state.config, &client);
 
     // ── Main Event Loop ───────────────────────────────────────────────────────
     const SEARCH_LOCAL_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -10125,11 +10130,8 @@ async fn execute_hub_action(
         HubActionId::OrganicGrain => {
             apply_manual_toggle(state, ManualToggle::OrganicGrain);
         }
-        HubActionId::InstallArtCnnShaders => {
-            spawn_artcnn_shader_download(state, tx, client);
-        }
-        HubActionId::InstallNeuralShaders => {
-            spawn_neural_shader_download(state, tx, client);
+        HubActionId::InstallShaderPack => {
+            spawn_shader_pack_download(state, tx, client, true);
         }
         HubActionId::SubtitlesEnabled => {
             state.config.subtitles_enabled = !state.config.subtitles_enabled;
@@ -10618,35 +10620,31 @@ fn active_mastering_profile(state: &AppState) -> VideoMasteringProfile {
         .unwrap_or(VideoMasteringProfile::StandardHd)
 }
 
-fn spawn_artcnn_shader_download(
-    state: &mut AppState,
-    tx: &mpsc::Sender<AppMessage>,
-    client: &reqwest::Client,
-) {
-    state.show_toast("Downloading ArtCNN-C4F16 light neural 4K shader pack...");
+/// Silent non-blocking startup/post-update sync for the unified ArtCNN-C4F16 + SSimDownscaler pack.
+/// Skips automatically when shaders are Off (e.g. Raspberry Pi) or both files are already cached.
+fn spawn_auto_shader_pack_sync(cfg: &Config, client: &reqwest::Client) {
+    if cfg.shader_mode == VideoShaderMode::Off || shader_pack_installed() {
+        return;
+    }
     let c_s = client.clone();
-    let tx_s = tx.clone();
     tokio::spawn(async move {
-        let msg = match download_artcnn_shader_pack(&c_s).await {
-            Ok(path) => format!("ArtCNN-C4F16 installed ({})", path.display()),
-            Err(e) => format!("ArtCNN shader download failed: {}", e),
-        };
-        let _ = tx_s.send(AppMessage::ShowToast(msg)).await;
+        let _ = download_shader_pack(&c_s, false).await;
     });
 }
 
-fn spawn_neural_shader_download(
+fn spawn_shader_pack_download(
     state: &mut AppState,
     tx: &mpsc::Sender<AppMessage>,
     client: &reqwest::Client,
+    force: bool,
 ) {
-    state.show_toast("Downloading FSRCNNX 4K neural CNN shader pack...");
+    state.show_toast("Syncing Shader Pack (ArtCNN-C4F16 FP16 + SSimDownscaler)...");
     let c_s = client.clone();
     let tx_s = tx.clone();
     tokio::spawn(async move {
-        let msg = match download_neural_shader_pack(&c_s).await {
-            Ok(path) => format!("FSRCNNX Neural Cinema 4K installed ({})", path.display()),
-            Err(e) => format!("Neural shader download failed: {}", e),
+        let msg = match download_shader_pack(&c_s, force).await {
+            Ok(_) => "Shader Pack installed (ArtCNN-C4F16 + SSimDownscaler)".to_string(),
+            Err(e) => format!("Shader pack sync failed: {}", e),
         };
         let _ = tx_s.send(AppMessage::ShowToast(msg)).await;
     });
@@ -10769,11 +10767,31 @@ fn sync_live_hud_presets(state: &AppState) {
     });
 }
 
+/// Select a paired Picture EQ preset and immediately synchronize all 6 live UI sliders
+/// + clear A/B bypass (while leaving `custom_grade` safely intact for switching back to Custom).
+fn apply_paired_picture_preset(state: &mut AppState, preset: PicturePreset) {
+    state.config.picture.preset = preset;
+    let grade = state.config.picture.active_grade();
+    state.live_playback.brightness = grade.brightness;
+    state.live_playback.contrast = grade.contrast;
+    state.live_playback.saturation = grade.saturation;
+    state.live_playback.gamma = grade.gamma;
+    state.live_playback.hue = grade.hue;
+    state.live_playback.sharpness = grade.sharpness;
+    state.live_playback.picture_bypass = false;
+}
+
 fn apply_shader_mode(state: &mut AppState, mode: VideoShaderMode) {
     state.config.shader_mode = mode;
     state.studio.active_profile = None;
     state.config.active_content_profile = None;
+    // Always visibly select the paired zero-cost Picture EQ preset so the user sees it active
+    // in Picture Equalizer (including live slider positions). Custom sliders stay safely
+    // preserved in `custom_grade`, and users can switch back to `Custom` or `Neutral` anytime.
+    let rec_pic = mode.recommended_picture_preset();
+    apply_paired_picture_preset(state, rec_pic);
     let _ = state.config.save();
+    let pic_suffix = format!(" · Picture: {}", rec_pic.short_label());
     if state.has_live_ipc() {
         let prof = active_mastering_profile(state);
         if state.config.performance_mode == PerformanceMode::Manual {
@@ -10791,11 +10809,14 @@ fn apply_shader_mode(state: &mut AppState, mode: VideoShaderMode) {
         }
         resync_picture_eq_for_pipeline_change(state);
         sync_live_hud_presets(state);
-        state.show_toast(format!("Live 4K Shader: {}", mode.short_label()));
+        state.show_toast(format!("Live 4K Shader: {}{}", mode.short_label(), pic_suffix));
     } else {
-        state.show_toast(format!("4K Shader: {}", mode.short_label()));
+        state.show_toast(format!("4K Shader: {}{}", mode.short_label(), pic_suffix));
     }
-    state.log_studio_event("SHADER", format!("Shader -> {}", mode.short_label()));
+    state.log_studio_event(
+        "SHADER",
+        format!("Shader -> {}{}", mode.short_label(), pic_suffix),
+    );
 }
 
 fn apply_performance_mode(state: &mut AppState, mode: PerformanceMode) {
@@ -11358,7 +11379,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
     match profile {
         ContentProfile::Cinema24p => {
             state.config.performance_mode = PerformanceMode::Quality;
-            state.config.shader_mode = VideoShaderMode::Reference4K;
+            state.config.shader_mode = VideoShaderMode::NeuralCinema;
             state.config.motion_mode = MotionMode::Cadence;
         }
         ContentProfile::Sports60p => {
@@ -11374,7 +11395,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
                 glsl_stage: GlslStageMode::Guided444,
                 deband: DebandTier::Off,
                 gpu_scaler: GpuScalerMode::Spline36,
-                demuxer_cache: DemuxerCachePreset::Medium160M,
+                demuxer_cache: DemuxerCachePreset::Small48M,
                 organic_grain: OrganicGrainTier::Off,
                 governor_mode: DynamicGovernorMode::Auto,
             };
@@ -11410,7 +11431,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
                 glsl_stage: GlslStageMode::LightCas,
                 deband: DebandTier::Off,
                 gpu_scaler: GpuScalerMode::Spline36,
-                demuxer_cache: DemuxerCachePreset::Medium160M,
+                demuxer_cache: DemuxerCachePreset::Small48M,
                 organic_grain: OrganicGrainTier::Off,
                 governor_mode: DynamicGovernorMode::CoolGuard,
             };
@@ -11418,7 +11439,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
         ContentProfile::GamingFast => {
             state.config.performance_mode = PerformanceMode::Manual;
             state.config.shader_mode = VideoShaderMode::Reference4K;
-            state.config.motion_mode = MotionMode::Off;
+            state.config.motion_mode = MotionMode::Cadence;
             state.config.manual_mastering = ManualMasteringConfig {
                 super_res: SuperResMode::Off,
                 codec_priority: CodecPriority::AutoSilicon,
@@ -11428,7 +11449,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
                 glsl_stage: GlslStageMode::Guided444,
                 deband: DebandTier::Off,
                 gpu_scaler: GpuScalerMode::Spline36,
-                demuxer_cache: DemuxerCachePreset::Medium160M,
+                demuxer_cache: DemuxerCachePreset::Small48M,
                 organic_grain: OrganicGrainTier::Off,
                 governor_mode: DynamicGovernorMode::Auto,
             };
@@ -11440,7 +11461,7 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
         }
         ContentProfile::HdrShowcase => {
             state.config.performance_mode = PerformanceMode::Manual;
-            state.config.shader_mode = VideoShaderMode::Reference4K;
+            state.config.shader_mode = VideoShaderMode::NeuralCinema;
             state.config.motion_mode = MotionMode::Cadence;
             state.config.manual_mastering = ManualMasteringConfig {
                 super_res: SuperResMode::Auto1080p,
@@ -11462,6 +11483,11 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
             state.config.motion_mode = MotionMode::Off;
         }
     }
+    // Always visibly select the paired zero-cost Picture EQ preset so Picture Equalizer
+    // (preset badge + all 6 live sliders) reflects the active profile immediately.
+    // Saved `custom_grade` sliders remain intact so users can switch back anytime.
+    let rec_pic = profile.recommended_picture_preset();
+    apply_paired_picture_preset(state, rec_pic);
     let _ = state.config.save();
     if state.has_live_ipc() {
         let prof = active_mastering_profile(state);
@@ -11482,8 +11508,12 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
         resync_picture_eq_for_pipeline_change(state);
         sync_live_hud_presets(state);
     }
-    state.log_studio_event("MODE", format!("Profile -> {}", profile.short_label()));
-    state.show_toast(format!("Content Profile: {}", profile.label()));
+    let pic_suffix = format!(" · Picture: {}", rec_pic.short_label());
+    state.log_studio_event(
+        "MODE",
+        format!("Profile -> {}{}", profile.short_label(), pic_suffix),
+    );
+    state.show_toast(format!("Content Profile: {}{}", profile.label(), pic_suffix));
 }
 
 fn apply_hwdec_recipe(state: &mut AppState, mode: crate::config::HwdecMode) {
@@ -12254,11 +12284,8 @@ async fn apply_play_options_hit(
         PlayOptionsHit::SeedManualFrom(preset) => {
             seed_manual_from(state, preset);
         }
-        PlayOptionsHit::DownloadNeuralShaders => {
-            spawn_neural_shader_download(state, tx, client);
-        }
-        PlayOptionsHit::DownloadArtCnnShaders => {
-            spawn_artcnn_shader_download(state, tx, client);
+        PlayOptionsHit::DownloadShaderPack => {
+            spawn_shader_pack_download(state, tx, client, true);
         }
         PlayOptionsHit::ScrollAudioTracks(delta) => {
             let total = state.live_playback.audio_tracks.len();

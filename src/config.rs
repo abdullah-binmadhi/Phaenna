@@ -586,19 +586,19 @@ impl VideoShaderMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "Off (Raw Stream)",
-            Self::Balanced => "Balanced (Deblock + Luma CAS + Deband)",
-            Self::Reference4K => "Reference 4K Studio (AV1/VP9 Deblock + 4:4:4 Chroma + 2x RCAS 4K)",
-            Self::NeuralCinema => "Neural Cinema 4K (FSRCNNX 16-0-4-1 CNN + Deblock + 4:4:4)",
-            Self::Anime4K => "Anime4K Restore (Line Reconstruction + Deband + 2x Upscale)",
+            Self::Balanced => "Balanced (Deblock + 4:4:4 + SSIM)",
+            Self::Reference4K => "Reference 4K Studio (Deblock + 4:4:4 + 2x RCAS + SSIM)",
+            Self::NeuralCinema => "Neural Cinema 4K (ArtCNN-C4F16 FP16 + SSIM + 4:4:4)",
+            Self::Anime4K => "Anime4K Restore (Line Reconstruction + 2x + SSIM)",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Off => "Off (Raw Stream)",
-            Self::Balanced => "Balanced (Deblock + CAS)",
+            Self::Balanced => "Balanced (Deblock + SSIM)",
             Self::Reference4K => "Reference 4K Studio",
-            Self::NeuralCinema => "Neural Cinema 4K (CNN)",
+            Self::NeuralCinema => "Neural Cinema 4K (ArtCNN)",
             Self::Anime4K => "Anime4K Restore (2x)",
         }
     }
@@ -606,10 +606,21 @@ impl VideoShaderMode {
     pub const fn detail_summary(self) -> &'static str {
         match self {
             Self::Off => "Native decoded stream without post-processing",
-            Self::Balanced => "Bilateral deblock + Luma CAS + 16-bit deband",
-            Self::Reference4K => "AV1/VP9 deblock + 4:4:4 chroma + 2x RCAS 4K",
-            Self::NeuralCinema => "FSRCNNX 16-0-4-1 neural CNN + 4:4:4 chroma",
-            Self::Anime4K => "Line-art contour reconstruction + 2x upscale",
+            Self::Balanced => "Bilateral deblock + 4:4:4 chroma + SSimDownscaler",
+            Self::Reference4K => "AV1/VP9 deblock + 4:4:4 + 2x RCAS + SSIM",
+            Self::NeuralCinema => "ArtCNN-C4F16 FP16 neural CNN + SSimDownscaler",
+            Self::Anime4K => "Line-art contour reconstruction + 2x + SSIM",
+        }
+    }
+
+    /// Curated zero-cost Picture EQ preset paired with this upscaling mode.
+    /// Users can switch back to `PicturePreset::Neutral` (or `Custom`) at any time.
+    pub const fn recommended_picture_preset(self) -> PicturePreset {
+        match self {
+            Self::Reference4K => PicturePreset::NaturalEnhance,
+            Self::NeuralCinema => PicturePreset::Cinema,
+            Self::Anime4K => PicturePreset::AnimeVivid,
+            Self::Balanced | Self::Off => PicturePreset::Neutral,
         }
     }
 }
@@ -1514,6 +1525,18 @@ impl DemuxerCachePreset {
             Self::Small48M => ("48MiB", "16MiB"),
             Self::Medium160M => ("160MiB", "48MiB"),
             Self::Large512M => ("512MiB", "128MiB"),
+        }
+    }
+
+    /// Cap non-Manual demuxer cache to `Small48M` (64 MiB total vs 208 MiB) on <=8 GB RAM hosts
+    /// to prevent RAM pressure while keeping ample VOD buffer headroom.
+    pub const fn effective_for_host(self, perf: PerformanceMode, ram_gb: Option<u32>) -> Self {
+        if matches!(perf, PerformanceMode::Manual) {
+            return self;
+        }
+        match (self, ram_gb) {
+            (Self::Medium160M, Some(gb)) if gb <= 8 => Self::Small48M,
+            _ => self,
         }
     }
 
@@ -2756,14 +2779,27 @@ impl ContentProfile {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Cinema24p => "Smooth 24p motion, clean anti-banding & subtle film texture",
-            Self::Sports60p => "Fluid 60fps clarity, zero film grain & crisp fast motion",
-            Self::Anime2x => "Sharp line restoration on ≤1080p & clean flat color gradients",
-            Self::CrispCode => "Maximum text & UI sharpness with zero grain or blur",
-            Self::GamingFast => "Sharp detail, low latency & cool GPU headroom",
-            Self::PodcastChill => "Ultra-cool Eco graphics & silent fans for talk videos",
-            Self::HdrShowcase => "Balanced HDR tone-mapping, rich color & smooth shadows",
-            Self::CoolBattery => "Coolest possible playback, lowest RAM & maximum battery",
+            Self::Cinema24p => "ArtCNN FP16 neural upscale + SSIM + Cinema grade & 24p cadence",
+            Self::Sports60p => "Fluid 60fps clarity + SSIM downscale + Natural grade (low RAM)",
+            Self::Anime2x => "Sharp line restoration on <=1080p + SSIM + Anime Vivid grade",
+            Self::CrispCode => "Razor-sharp text via SSIM + Studio Crisp grade (zero grain, low RAM)",
+            Self::GamingFast => "Zero-latency detail + SSIM + Natural grade & low RAM headroom",
+            Self::PodcastChill => "Ultra-cool Eco graphics, Neutral picture & silent fans",
+            Self::HdrShowcase => "ArtCNN FP16 + SSIM + HDR Pop grade & balanced bt.2446a tone-map",
+            Self::CoolBattery => "Coolest possible playback, lowest RAM, Neutral picture & max battery",
+        }
+    }
+
+    /// Curated zero-cost Picture EQ preset paired with this Content Profile.
+    /// Users can switch back to `PicturePreset::Neutral` (or `Custom`) at any time.
+    pub const fn recommended_picture_preset(self) -> PicturePreset {
+        match self {
+            Self::Cinema24p => PicturePreset::Cinema,
+            Self::HdrShowcase => PicturePreset::HdrPop,
+            Self::Anime2x => PicturePreset::AnimeVivid,
+            Self::CrispCode => PicturePreset::StudioCrisp,
+            Self::Sports60p | Self::GamingFast => PicturePreset::NaturalEnhance,
+            Self::PodcastChill | Self::CoolBattery => PicturePreset::Neutral,
         }
     }
 }
@@ -3725,6 +3761,51 @@ mod tests {
         assert_eq!(s, VideoShaderMode::Balanced);
         assert_eq!(s.next(), VideoShaderMode::Reference4K);
         assert_eq!(s.next().next(), VideoShaderMode::NeuralCinema);
+        assert_eq!(
+            VideoShaderMode::Reference4K.recommended_picture_preset(),
+            PicturePreset::NaturalEnhance
+        );
+        assert_eq!(
+            VideoShaderMode::NeuralCinema.recommended_picture_preset(),
+            PicturePreset::Cinema
+        );
+        assert_eq!(
+            VideoShaderMode::Anime4K.recommended_picture_preset(),
+            PicturePreset::AnimeVivid
+        );
+        assert_eq!(
+            VideoShaderMode::Balanced.recommended_picture_preset(),
+            PicturePreset::Neutral
+        );
+        assert_eq!(
+            VideoShaderMode::Off.recommended_picture_preset(),
+            PicturePreset::Neutral
+        );
+        assert_eq!(
+            ContentProfile::Cinema24p.recommended_picture_preset(),
+            PicturePreset::Cinema
+        );
+        assert_eq!(
+            ContentProfile::CrispCode.recommended_picture_preset(),
+            PicturePreset::StudioCrisp
+        );
+        assert_eq!(
+            ContentProfile::CoolBattery.recommended_picture_preset(),
+            PicturePreset::Neutral
+        );
+        // Host RAM safeguard caps non-Manual Medium160M to Small48M on <=8GB machines
+        assert_eq!(
+            DemuxerCachePreset::Medium160M.effective_for_host(PerformanceMode::Balanced, Some(8)),
+            DemuxerCachePreset::Small48M
+        );
+        assert_eq!(
+            DemuxerCachePreset::Medium160M.effective_for_host(PerformanceMode::Balanced, Some(16)),
+            DemuxerCachePreset::Medium160M
+        );
+        assert_eq!(
+            DemuxerCachePreset::Medium160M.effective_for_host(PerformanceMode::Manual, Some(8)),
+            DemuxerCachePreset::Medium160M
+        );
         assert_eq!(s.next().next().next(), VideoShaderMode::Anime4K);
         assert_eq!(s.next().next().next().next(), VideoShaderMode::Off);
 

@@ -1346,6 +1346,8 @@ local host_mpv_rss_mb = nil
 local host_heatpipe_w = nil
 local user_eq_sharp = tonumber(mp.get_opt("phaenna_eq_sharp") or "0") or 0.0
 local user_eq_sharp_int = tonumber(mp.get_opt("phaenna_eq_sharp_int") or "0") or 0
+local suspended_artcnn_path = nil
+local suspended_ssim_path = nil
 
 local gov_tier = 0
 local last_step_up_time = 0
@@ -1387,7 +1389,11 @@ end
 local function sync_motion_cadence()
     if gov_mode == "off" or perf_mode == "ECO" then return end
     local minimized = mp.get_property_bool("window-minimized", false)
-    if motion_mode == "cadence" then
+    if motion_mode == "off" then
+        live_cadence_on = false
+        prev_sync = set_prop_diff(prev_sync, "video-sync", "audio", false)
+        prev_interp = set_prop_diff(prev_interp, "interpolation", false, true)
+    elseif motion_mode == "cadence" then
         local c_fps = mp.get_property_number("container-fps", 0) or 0
         if c_fps <= 0 then c_fps = mp.get_property_number("estimated-vf-fps", 0) or 0 end
         local disp_fps = mp.get_property_number("display-fps", 0) or 0
@@ -1402,10 +1408,18 @@ local function sync_motion_cadence()
         prev_sync = set_prop_diff(prev_sync, "video-sync", sync_mode, false)
         prev_interp = set_prop_diff(prev_interp, "interpolation", want_interp, true)
     elseif motion_mode == "smooth120" then
-        local want_smooth = (not pip_active) and (not minimized) and (gov_tier < 2)
-        live_cadence_on = want_smooth
-        prev_sync = set_prop_diff(prev_sync, "video-sync", want_smooth and "display-resample" or "audio", false)
-        prev_interp = set_prop_diff(prev_interp, "interpolation", want_smooth, true)
+        local c_fps = mp.get_property_number("container-fps", 0) or 0
+        if c_fps <= 0 then c_fps = mp.get_property_number("estimated-vf-fps", 0) or 0 end
+        local disp_fps = mp.get_property_number("display-fps", 0) or 0
+        local valid_disp = (disp_fps >= 23 and disp_fps <= 240)
+        local ratio = (valid_disp and c_fps > 0) and (disp_fps / c_fps) or 1.0
+        local nearest = math.max(1.0, math.floor(ratio + 0.5))
+        local is_exact_match = (math.abs(ratio - nearest) / nearest) <= 0.004
+        local want_lock = (not pip_active) and (not minimized) and (gov_tier < 2) and valid_disp
+        local want_interp = want_lock and (not is_exact_match)
+        live_cadence_on = want_interp
+        prev_sync = set_prop_diff(prev_sync, "video-sync", want_lock and "display-resample" or "audio", false)
+        prev_interp = set_prop_diff(prev_interp, "interpolation", want_interp, true)
     end
 end
 
@@ -1539,10 +1553,17 @@ local function governor_tick()
     -- Respect user's explicit deband & hdr-compute-peak choices and NEVER toggle
     -- pipeline-recompiling properties on VBR bitrate fluctuations mid-playback.
     if perf_mode ~= "ECO" then
+        -- 4K >=50fps (>=380 MP/s) on battery or COOLING tier has only a 16.67ms frame budget;
+        -- shedding 4-pass SSimDownscaler + deband keeps 0 dropped frames while staying active
+        -- on 4K 24/30fps, 1440p, 1080p, and plugged-in AC.
+        local mpix_s_gov = (vw > 0 and vh > 0 and fps > 0) and ((vw * vh * fps) / 1e6) or 0
+        local high_rate_4k60_cool = (mpix_s_gov >= 380.0) and (gov_tier >= 1 or host_on_battery)
+
         local want_deband = user_deband_enabled
             and (not minimized)
             and (not pip_active)
             and (gov_tier < 2)
+            and (not high_rate_4k60_cool)
         local deband_s = want_deband and "yes" or "no"
         prev_deband = set_prop_diff(prev_deband, "deband", deband_s, false)
 
@@ -1551,6 +1572,67 @@ local function governor_tick()
 
         if gov_tier ~= prev_tier then
             sync_motion_cadence()
+        end
+
+        -- Zero-throttle neural guard: dynamically suspend ArtCNN when thermally pressured,
+        -- minimized, or in PiP, then restore cleanly after cooldown.
+        -- Guard against re-injecting shaders onto an explicitly cleared (Off) pipeline.
+        local cur_shaders_now = mp.get_property_native("glsl-shaders")
+        local shaders_empty = (type(cur_shaders_now) ~= "table") or (#cur_shaders_now == 0)
+        if shaders_empty then
+            suspended_artcnn_path = nil
+            suspended_ssim_path = nil
+        else
+            local suspend_neural = minimized or pip_active or (gov_tier >= 2)
+            if suspend_neural and suspended_artcnn_path == nil then
+                for _, sp in ipairs(cur_shaders_now) do
+                    if type(sp) == "string" and sp:lower():find("artcnn") then
+                        suspended_artcnn_path = sp
+                        mp.commandv("change-list", "glsl-shaders", "remove", sp)
+                        break
+                    end
+                end
+            elseif (not suspend_neural) and suspended_artcnn_path ~= nil then
+                local already_present = false
+                for _, sp in ipairs(cur_shaders_now) do
+                    if sp == suspended_artcnn_path then
+                        already_present = true
+                        break
+                    end
+                end
+                if not already_present then
+                    mp.commandv("change-list", "glsl-shaders", "append", suspended_artcnn_path)
+                end
+                suspended_artcnn_path = nil
+            end
+
+            -- Zero-drop 4K60 / battery guard for 4-pass SSimDownscaler:
+            -- drops back to lightweight 1-pass hermite when 4K >=50fps on battery/COOLING or gov_tier >= 2.
+            local suspend_ssim = minimized or pip_active or (gov_tier >= 2) or high_rate_4k60_cool
+            if suspend_ssim and suspended_ssim_path == nil then
+                for _, sp in ipairs(cur_shaders_now) do
+                    if type(sp) == "string" and sp:lower():find("ssim") then
+                        suspended_ssim_path = sp
+                        mp.commandv("change-list", "glsl-shaders", "remove", sp)
+                        mp.set_property("dscale", "hermite")
+                        break
+                    end
+                end
+            elseif (not suspend_ssim) and suspended_ssim_path ~= nil then
+                local already_present = false
+                for _, sp in ipairs(cur_shaders_now) do
+                    if sp == suspended_ssim_path then
+                        already_present = true
+                        break
+                    end
+                end
+                if not already_present then
+                    mp.set_property("dscale", "mitchell")
+                    mp.set_property("linear-downscaling", "no")
+                    mp.commandv("change-list", "glsl-shaders", "append", suspended_ssim_path)
+                end
+                suspended_ssim_path = nil
+            end
         end
     end
 end
@@ -1577,6 +1659,30 @@ mp.register_script_message("phaenna-set-governor", function(mode)
         governor_tick()
         sync_motion_cadence()
     end
+end)
+mp.register_script_message("phaenna-set-motion", function(mode)
+    if mode and mode ~= "" then
+        motion_mode = mode
+        prev_sync = nil
+        prev_interp = nil
+        sync_motion_cadence()
+    end
+end)
+mp.register_script_message("phaenna-set-perf", function(p)
+    if p and p ~= "" then
+        perf_mode = p
+        prev_shader_opts = nil
+        prev_deband = nil
+        governor_tick()
+        sync_motion_cadence()
+    end
+end)
+mp.register_script_message("phaenna-shaders-reset", function()
+    suspended_artcnn_path = nil
+    suspended_ssim_path = nil
+    prev_shader_opts = nil
+    prev_deband = nil
+    governor_tick()
 end)
 mp.register_script_message("phaenna-set-deband", function(enabled_s)
     user_deband_enabled = (enabled_s == "1" or enabled_s == "true" or enabled_s == "yes")
@@ -1747,7 +1853,7 @@ local function measure_vo_passes()
         if ns > 0 then
             total_ns = total_ns + ns
             local d = tostring(pass["desc"] or ""):lower()
-            if d:find("phaenna") or d:find("artcnn") or d:find("fsrcnn") or d:find("anime4k") or d:find("user") or d:find("hook") then
+            if d:find("phaenna") or d:find("artcnn") or d:find("ssim") or d:find("anime4k") or d:find("user") or d:find("hook") then
                 shader_ns = shader_ns + ns
             elseif d:find("sharpen") or d:find("color") or d:find("tone") or d:find("dither") then
                 piceq_ns = piceq_ns + ns
@@ -1840,7 +1946,16 @@ local function render_info_hud()
     local vol = mp.get_property_number("volume", 100) or 100
     local muted = mp.get_property_bool("mute", false)
     local glsl_list = mp.get_property_native("glsl-shaders")
-    local glsl_count = (type(glsl_list) == "table") and #glsl_list or 0
+    local glsl_count = 0
+    if type(glsl_list) == "table" then
+        for _, sp in ipairs(glsl_list) do
+            local low = type(sp) == "string" and sp:lower() or ""
+            -- Do not count <=1080p gated upscalers as active passes on 1440p/4K streams.
+            if not (vh > 1080 and low:find("_1080p")) then
+                glsl_count = glsl_count + 1
+            end
+        end
+    end
     local deband_on = mp.get_property_bool("deband", false)
     local scaler_live = esc_ass(mp.get_property("scale", hud_scaler_lbl))
     local interp_on = mp.get_property_bool("interpolation", false)
@@ -3639,13 +3754,16 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
         ManualMasteringConfig::from_preset(opts.performance_mode)
     };
     eff_master.hwdec = opts.manual_mastering.hwdec;
+    let dev = crate::services::platform::detect_device_profile();
+    let caps = crate::services::platform::detect_player_capabilities();
     let (max_buf, back_buf) = if use_live_pipeline {
         opts.live_mode.demuxer_limits()
     } else {
-        eff_master.demuxer_cache.limits()
+        eff_master
+            .demuxer_cache
+            .effective_for_host(opts.performance_mode, dev.ram_gb)
+            .limits()
     };
-    let dev = crate::services::platform::detect_device_profile();
-    let caps = crate::services::platform::detect_player_capabilities();
     let hwdec_val = eff_master.hwdec.resolve_mpv_hwdec(dev, caps);
     let sw_queue_active = eff_master.hwdec.wants_sw_decode_queue(dev, caps);
     let is_terminal_box = !opts.audio_headless && opts.terminal_box.is_piped_terminal();
@@ -4016,25 +4134,23 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
                 flags.push("interpolation=no".to_string());
             }
             MotionMode::Cadence => {
-                // Start cool on audio sync; Dynamic Governor turns interpolation ON only for
-                // genuine non-integer refresh mismatches (e.g. 24@60Hz) when on AC & cooled.
-                flags.push("video-sync=audio".to_string());
+                // Lock directly to true hardware VSync (`display-resample`) with fast clock
+                // convergence (`video-sync-max-video-change=5`) to eliminate VSync drift micro-stutter.
+                // Dynamic Governor keeps interpolation OFF on integer refresh ratios (zero blur/lag)
+                // and engages crisp oversample on non-integer panels (e.g. 60fps on 144/165Hz).
+                flags.push("video-sync=display-resample".to_string());
+                flags.push("video-sync-max-video-change=5".to_string());
                 flags.push("interpolation=no".to_string());
-                flags.push(
-                    if opts.performance_mode == PerformanceMode::Quality {
-                        "tscale=mitchell"
-                    } else {
-                        "tscale=oversample"
-                    }
-                    .to_string(),
-                );
+                flags.push("tscale=oversample".to_string());
             }
             MotionMode::Smooth120Hz => {
+                // Lock to the display's real hardware refresh rate (never fake `override-display-fps=120`,
+                // which caused periodic beat judder on non-120.000Hz panels) with clean `oversample` pacing.
                 flags.push("video-sync=display-resample".to_string());
+                flags.push("video-sync-max-video-change=5".to_string());
                 flags.push("interpolation=yes".to_string());
-                flags.push("tscale=catmull_rom".to_string());
+                flags.push("tscale=oversample".to_string());
                 flags.push("interpolation-threshold=0.01".to_string());
-                flags.push("override-display-fps=120".to_string());
             }
         }
         if !opts.is_live {
@@ -4522,7 +4638,14 @@ mod tests {
         assert!(args.iter().any(|a| a == "--input-ipc-server=/tmp/yt-test.sock"));
         assert!(args.iter().any(|a| a == "--start=42.5"));
         assert!(args.iter().any(|a| a.starts_with("--glsl-shaders=")));
-        assert!(args.iter().any(|a| a == "--demuxer-max-bytes=160MiB"));
+        let dev = crate::services::platform::detect_device_profile();
+        let expected_max = crate::config::DemuxerCachePreset::Medium160M
+            .effective_for_host(PerformanceMode::Quality, dev.ram_gb)
+            .limits()
+            .0;
+        assert!(args
+            .iter()
+            .any(|a| a == &format!("--demuxer-max-bytes={expected_max}")));
         assert!(args.iter().any(|a| a.contains("format-sort=")));
         assert!(args.iter().any(|a| a == "--ytdl-raw-options-append=audio-multistreams="));
         assert!(args.iter().any(|a| a == "--alang=und,orig"));
@@ -4530,7 +4653,9 @@ mod tests {
         assert!(args.iter().any(|a| a == "--audio-stream-silence=yes"));
         assert!(args.iter().any(|a| a == "--hr-seek=yes"));
         assert!(args.iter().any(|a| a == "--video-sync=display-resample"));
-        assert!(args.iter().any(|a| a == "--override-display-fps=120"));
+        assert!(args.iter().any(|a| a == "--video-sync-max-video-change=5"));
+        assert!(!args.iter().any(|a| a.starts_with("--override-display-fps=")));
+        assert!(PHAENNA_LOADER_LUA.contains("phaenna-set-motion"));
         assert!(args.iter().any(|a| a.starts_with("--input-conf=")));
         assert!(args.iter().any(|a| a.starts_with("--script=")));
         assert!(args.last().unwrap().ends_with("v=dQw4w9WgXcQ"));
@@ -4553,7 +4678,12 @@ mod tests {
         let bal_args = build_mpv_args(&bal_opts);
         assert!(bal_args.iter().any(|a| a == "--hdr-compute-peak=no"));
         assert!(bal_args.iter().any(|a| a == "--cscale=bilinear"));
-        assert!(bal_args.iter().any(|a| a == "--dscale=hermite"));
+        let expected_bal_dscale = if crate::services::shaders::ssim_shader_installed() {
+            "--dscale=mitchell"
+        } else {
+            "--dscale=hermite"
+        };
+        assert!(bal_args.iter().any(|a| a == expected_bal_dscale));
         assert!(bal_args.iter().any(|a| a.contains("phaenna_gov=auto")));
         assert!(bal_args.iter().any(|a| a.contains("phaenna_grain=0.008")));
 

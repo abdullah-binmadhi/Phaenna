@@ -50,8 +50,15 @@ pub fn estimate_mastering_impact(cfg: &Config) -> StudioImpactEstimate {
             if cfg.shader_mode == VideoShaderMode::NeuralCinema
                 && eff.super_res != SuperResMode::Off
             {
-                gpu += 10;
+                gpu += 6;
             }
+        }
+        if crate::services::shaders::ssim_downscaler_active_for(
+            cfg.shader_mode,
+            cfg.performance_mode,
+            Some(eff),
+        ) {
+            gpu += 2;
         }
     }
     gpu += match eff.gpu_scaler {
@@ -392,11 +399,11 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
         sh_rows[0],
     );
     let shaders = [
-        (VideoShaderMode::Reference4K, "Reference 4K", "Crisp clarity & rich color"),
-        (VideoShaderMode::NeuralCinema, "Neural Upscale", "AI detail boost for 1080p"),
-        (VideoShaderMode::Anime4K, "Anime Clarity", "Clean line restoration"),
-        (VideoShaderMode::Balanced, "Balanced Clean", "Light color & anti-banding"),
-        (VideoShaderMode::Off, "Original (Off)", "Unprocessed native video"),
+        (VideoShaderMode::Reference4K, "Reference 4K", "Crisp 4K + SSIM · Natural EQ"),
+        (VideoShaderMode::NeuralCinema, "Neural Upscale", "ArtCNN FP16 + SSIM · Cinema EQ"),
+        (VideoShaderMode::Anime4K, "Anime Clarity", "Line restore + SSIM · Vivid EQ"),
+        (VideoShaderMode::Balanced, "Balanced Clean", "Deblock + SSIM · Neutral EQ"),
+        (VideoShaderMode::Off, "Original (Off)", "Unprocessed native · Neutral"),
     ];
     let mut sh_lines = Vec::new();
     for (idx, (mode, name, desc)) in shaders.iter().enumerate() {

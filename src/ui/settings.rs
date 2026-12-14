@@ -28,8 +28,7 @@ pub enum HubActionId {
     PerformanceMode,
     DynamicGovernor,
     OrganicGrain,
-    InstallNeuralShaders,
-    InstallArtCnnShaders,
+    InstallShaderPack,
     SubtitlesEnabled,
     SubtitlePreset,
     SubtitleCollisionGuard,
@@ -536,28 +535,16 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             description: "Cycle PTS-seeded midtone micro-grain (OFF / Subtle Studio / Cinema Film) for uncompressed-grade texture & zero 8-bit banding.",
         },
         HubItem {
-            id: HubActionId::InstallArtCnnShaders,
+            id: HubActionId::InstallShaderPack,
             category: "VIDEO & SUBTITLE MASTERING",
-            label: "Download ArtCNN Light Pack",
-            keywords: "artcnn neural cnn download shader 4k upscale light fast install c4f16",
-            badge: if crate::services::shaders::artcnn_shader_installed() {
+            label: "Shader Pack (ArtCNN + SSIM)",
+            keywords: "artcnn ssim downscaler neural cnn download shader 4k upscale light fast install c4f16 sync",
+            badge: if crate::services::shaders::shader_pack_installed() {
                 "[ INSTALLED ]".to_string()
             } else {
-                "[ Download ]".to_string()
+                "[ Sync / Download ]".to_string()
             },
-            description: "Download ArtCNN_C4F16.glsl (~45% lighter GPU compute than FSRCNNX with crisp natural texture).",
-        },
-        HubItem {
-            id: HubActionId::InstallNeuralShaders,
-            category: "VIDEO & SUBTITLE MASTERING",
-            label: "Download FSRCNNX 4K Pack",
-            keywords: "fsrcnnx neural cnn download shader 4k upscale install",
-            badge: if crate::services::shaders::neural_shader_installed() {
-                "[ INSTALLED ]".to_string()
-            } else {
-                "[ Download ]".to_string()
-            },
-            description: "Download FSRCNNX_x2_16-0-4-1.glsl to unlock Neural Cinema 4K CNN upscaling.",
+            description: "Auto-synced FP16 ArtCNN-C4F16 neural upscaler + SSimDownscaler (press Enter to re-sync).",
         },
         HubItem {
             id: HubActionId::SubtitlesEnabled,
