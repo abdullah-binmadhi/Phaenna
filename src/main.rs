@@ -17070,7 +17070,7 @@ async fn handle_key_event(
         {
             apply_video_feedback_shortcut(true, state, pool, client).await;
         }
-        KeyCode::Char(']') => {
+        KeyCode::Char('n') | KeyCode::Char(']') => {
             maybe_trigger_infinite_scroll(state, pool, tx, client, true);
         }
         KeyCode::Char('<')

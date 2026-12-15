@@ -28,7 +28,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ("1 - 7 / Tab", "Switch top tabs (Continue Watching, Home, Shorts, Subscriptions, History, Watch Later, Music)"),
             ("PgDn / PgUp", "Scroll down a full page and automatically load more videos"),
             ("x / X", "Home Feed/Shorts: not interested in selected video (x) or also don't recommend its channel (X)"),
-            ("] / g / G", "Load more videos (]) or jump to the top (g) or bottom (G) of the feed"),
+            ("n / ] / g / G", "Load more videos (n or ]) or jump to the top (g) or bottom (G) of the feed"),
             ("f", "Open Filter & Sort options (All, Longform, Shorts, newest, most viewed)"),
             ("S", "Switch Shorts between Algorithm Suggested and Subscribed channels"),
             ("r", "Refresh your feeds to check for newly uploaded videos"),
