@@ -17060,12 +17060,12 @@ async fn handle_key_event(
             trigger_swr_feed_refreshes(state, pool, tx, client, true);
             state.show_toast("Refreshing all YouTube shelves...");
         }
-        KeyCode::Char('n')
+        KeyCode::Char('x')
             if matches!(active_cat, Category::Recommended | Category::Shorts) =>
         {
             apply_video_feedback_shortcut(false, state, pool, client).await;
         }
-        KeyCode::Char('N')
+        KeyCode::Char('X')
             if matches!(active_cat, Category::Recommended | Category::Shorts) =>
         {
             apply_video_feedback_shortcut(true, state, pool, client).await;
