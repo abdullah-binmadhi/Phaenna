@@ -13229,6 +13229,83 @@ async fn toggle_channel_subscription(
     }
 }
 
+async fn apply_not_interested_feedback(
+    video: &VideoItem,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+) {
+    let _ = crate::db::user::dismiss_video(pool, &video.id, now_unix()).await;
+    state.dismissed_video_ids.insert(video.id.clone());
+    state.dismissed_video_ids.insert(video.clean_id().to_string());
+    if let (Some(tok), Some(sess)) = (
+        video.not_interested_token.clone(),
+        state.auth_vault.active_account().cloned(),
+    ) {
+        let c_fb = client.clone();
+        tokio::spawn(async move {
+            let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
+        });
+    }
+}
+
+async fn apply_dont_recommend_channel_feedback(
+    video: &VideoItem,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+) {
+    let ch_name = video.display_uploader().to_string();
+    if let Ok(key) = crate::db::user::mute_channel(
+        pool,
+        video.channel_id.as_deref(),
+        &ch_name,
+        now_unix(),
+    )
+    .await
+    {
+        state.muted_channel_keys.insert(key);
+    }
+    let name_key = crate::db::user::normalize_channel_mute_key(None, &ch_name);
+    if name_key != "name:" {
+        state.muted_channel_keys.insert(name_key);
+    }
+    if let (Some(tok), Some(sess)) = (
+        video.dont_recommend_channel_token.clone(),
+        state.auth_vault.active_account().cloned(),
+    ) {
+        let c_fb = client.clone();
+        tokio::spawn(async move {
+            let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
+        });
+    }
+}
+
+async fn apply_video_feedback_shortcut(
+    include_channel: bool,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+) {
+    let Some(video) = state.current_home_video() else {
+        return;
+    };
+    let ch_name = video.display_uploader().to_string();
+    apply_not_interested_feedback(&video, state, pool, client).await;
+    if include_channel {
+        apply_dont_recommend_channel_feedback(&video, state, pool, client).await;
+    }
+    state.purge_hidden_videos();
+    state.kitty_flush_needed = true;
+    if include_channel {
+        state.show_toast(format!(
+            "Removed video and won't recommend {ch_name} again (synced to YouTube)"
+        ));
+    } else {
+        state.show_toast("Removed video from feed (synced to YouTube)");
+    }
+}
+
 async fn execute_context_menu_action(
     action: crate::state::ContextMenuAction,
     video: VideoItem,
@@ -13279,47 +13356,14 @@ async fn execute_context_menu_action(
             .await;
         }
         ContextMenuAction::NotInterested => {
-            let _ = crate::db::user::dismiss_video(pool, &video.id, now_unix()).await;
-            state.dismissed_video_ids.insert(video.id.clone());
-            state.dismissed_video_ids.insert(video.clean_id().to_string());
-            if let (Some(tok), Some(sess)) = (
-                video.not_interested_token.clone(),
-                state.auth_vault.active_account().cloned(),
-            ) {
-                let c_fb = client.clone();
-                tokio::spawn(async move {
-                    let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
-                });
-            }
+            apply_not_interested_feedback(&video, state, pool, client).await;
             state.purge_hidden_videos();
             state.kitty_flush_needed = true;
             state.show_toast("Removed video from feed (synced to YouTube)");
         }
         ContextMenuAction::DontRecommendChannel => {
             let ch_name = video.display_uploader().to_string();
-            if let Ok(key) = crate::db::user::mute_channel(
-                pool,
-                video.channel_id.as_deref(),
-                &ch_name,
-                now_unix(),
-            )
-            .await
-            {
-                state.muted_channel_keys.insert(key);
-            }
-            let name_key = crate::db::user::normalize_channel_mute_key(None, &ch_name);
-            if name_key != "name:" {
-                state.muted_channel_keys.insert(name_key);
-            }
-            if let (Some(tok), Some(sess)) = (
-                video.dont_recommend_channel_token.clone(),
-                state.auth_vault.active_account().cloned(),
-            ) {
-                let c_fb = client.clone();
-                tokio::spawn(async move {
-                    let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
-                });
-            }
+            apply_dont_recommend_channel_feedback(&video, state, pool, client).await;
             state.purge_hidden_videos();
             state.kitty_flush_needed = true;
             state.show_toast(format!("Won't recommend {ch_name} again (synced to YouTube)"));
@@ -17016,7 +17060,17 @@ async fn handle_key_event(
             trigger_swr_feed_refreshes(state, pool, tx, client, true);
             state.show_toast("Refreshing all YouTube shelves...");
         }
-        KeyCode::Char('n') | KeyCode::Char(']') => {
+        KeyCode::Char('n')
+            if matches!(active_cat, Category::Recommended | Category::Shorts) =>
+        {
+            apply_video_feedback_shortcut(false, state, pool, client).await;
+        }
+        KeyCode::Char('N')
+            if matches!(active_cat, Category::Recommended | Category::Shorts) =>
+        {
+            apply_video_feedback_shortcut(true, state, pool, client).await;
+        }
+        KeyCode::Char(']') => {
             maybe_trigger_infinite_scroll(state, pool, tx, client, true);
         }
         KeyCode::Char('<')
@@ -21064,5 +21118,89 @@ mod ghostty_protocol_tests {
         // Must NOT force raw Kitty escapes when running inside tmux or GNU screen
         assert!(!should_force_ghostty_kitty(Some("ghostty"), Some("xterm-ghostty"), true, false));
         assert!(!should_force_ghostty_kitty(Some("ghostty"), Some("xterm-ghostty"), false, true));
+    }
+}
+
+#[cfg(test)]
+mod recommendation_feedback_tests {
+    use super::apply_video_feedback_shortcut;
+    use crate::config::Config;
+    use crate::db::cache::VideoItem;
+    use crate::state::{AppState, Category};
+
+    fn recommended_videos() -> Vec<VideoItem> {
+        vec![
+            VideoItem {
+                id: "vid_chan_a_01".into(),
+                title: "First from Channel A".into(),
+                uploader: Some("Channel A".into()),
+                channel_id: Some("UC_CHANNEL_A".into()),
+                ..Default::default()
+            },
+            VideoItem {
+                id: "vid_chan_a_02".into(),
+                title: "Second from Channel A".into(),
+                uploader: Some("Channel A".into()),
+                channel_id: Some("UC_CHANNEL_A".into()),
+                ..Default::default()
+            },
+            VideoItem {
+                id: "vid_chan_b_01".into(),
+                title: "First from Channel B".into(),
+                uploader: Some("Channel B".into()),
+                channel_id: Some("UC_CHANNEL_B".into()),
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_not_interested_shortcut_removes_only_selected_video() {
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let mut state = AppState::new(Config::default());
+        let idx = state
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::Recommended)
+            .unwrap();
+        state.active_category = idx;
+        state.categories[idx].1 = recommended_videos();
+        state.category_cursors[idx] = 0;
+
+        let client = reqwest::Client::new();
+        apply_video_feedback_shortcut(false, &mut state, &pool, &client).await;
+
+        let remaining = state.current_filtered_videos();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|v| v.id != "vid_chan_a_01"));
+        assert!(state.dismissed_video_ids.contains("vid_chan_a_01"));
+        assert!(state.muted_channel_keys.is_empty());
+        let persisted = crate::db::user::get_dismissed_video_ids(&pool).await.unwrap();
+        assert!(persisted.contains("vid_chan_a_01"));
+    }
+
+    #[tokio::test]
+    async fn test_not_interested_plus_dont_recommend_removes_channel_and_persists_mute() {
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let mut state = AppState::new(Config::default());
+        let idx = state
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::Recommended)
+            .unwrap();
+        state.active_category = idx;
+        state.categories[idx].1 = recommended_videos();
+        state.category_cursors[idx] = 0;
+
+        let client = reqwest::Client::new();
+        apply_video_feedback_shortcut(true, &mut state, &pool, &client).await;
+
+        let remaining = state.current_filtered_videos();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "vid_chan_b_01");
+        assert!(state.dismissed_video_ids.contains("vid_chan_a_01"));
+        assert!(state.muted_channel_keys.contains("id:UC_CHANNEL_A"));
+        let persisted = crate::db::user::get_muted_channel_keys(&pool).await.unwrap();
+        assert!(persisted.contains("id:UC_CHANNEL_A"));
     }
 }
