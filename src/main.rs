@@ -144,6 +144,181 @@ pub(crate) fn should_force_ghostty_kitty(
     term_program.is_some_and(|p| p.eq_ignore_ascii_case("ghostty"))
         || term.is_some_and(|t| t.to_ascii_lowercase().contains("ghostty"))
 }
+
+/// Minimum `KONSOLE_VERSION` (22.04.0 = `220400`) with KDE Konsole inline image graphics support.
+pub(crate) const KONSOLE_HD_MIN_VERSION: u32 = 220400;
+
+/// Parse `KONSOLE_VERSION` (e.g. `"240802"` -> `Some(240802)`).
+pub(crate) fn parse_konsole_version(raw: Option<&str>) -> Option<u32> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+}
+
+/// Returns `true` when running directly inside KDE Konsole or a Konsole KPart host (e.g. Yakuake)
+/// without a terminal multiplexer (`tmux` / GNU `screen`).
+pub(crate) fn is_konsole_terminal(
+    konsole_version: Option<&str>,
+    konsole_dbus_session: Option<&str>,
+    term_program: Option<&str>,
+    in_tmux: bool,
+    in_screen: bool,
+) -> bool {
+    if in_tmux || in_screen {
+        return false;
+    }
+    konsole_version.is_some_and(|s| !s.trim().is_empty())
+        || konsole_dbus_session.is_some_and(|s| !s.trim().is_empty())
+        || term_program.is_some_and(|p| p.eq_ignore_ascii_case("konsole"))
+}
+
+/// Returns `true` when the detected Konsole version supports inline HD OSC 1337 graphics (>= 22.04).
+pub(crate) fn konsole_supports_hd_inline(konsole_version: Option<&str>) -> bool {
+    match parse_konsole_version(konsole_version) {
+        Some(v) => v >= KONSOLE_HD_MIN_VERSION,
+        None => true,
+    }
+}
+
+pub(crate) fn is_current_env_konsole() -> bool {
+    is_konsole_terminal(
+        std::env::var("KONSOLE_VERSION").ok().as_deref(),
+        std::env::var("KONSOLE_DBUS_SESSION").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var_os("TMUX").is_some(),
+        std::env::var_os("STY").is_some(),
+    )
+}
+
+/// Resolve the active `ratatui-image` `ProtocolType` and whether to use cell-locked
+/// `StatefulKonsoleIterm2` (`OSC 1337` in cell units) for the current terminal & config override.
+pub(crate) fn resolve_effective_graphics_protocol(
+    pref: crate::config::TerminalGraphicsProtocol,
+    detected: ProtocolType,
+    is_konsole: bool,
+    konsole_version: Option<&str>,
+    force_ghostty_kitty: bool,
+) -> (ProtocolType, bool) {
+    use crate::config::TerminalGraphicsProtocol;
+    match pref {
+        TerminalGraphicsProtocol::Kitty => (ProtocolType::Kitty, false),
+        TerminalGraphicsProtocol::KonsoleIterm2 => (ProtocolType::Iterm2, true),
+        TerminalGraphicsProtocol::Sixel => (ProtocolType::Sixel, false),
+        TerminalGraphicsProtocol::Halfblocks => (ProtocolType::Halfblocks, false),
+        TerminalGraphicsProtocol::Auto => {
+            if is_konsole {
+                if konsole_supports_hd_inline(konsole_version) {
+                    (ProtocolType::Iterm2, true)
+                } else {
+                    (ProtocolType::Halfblocks, false)
+                }
+            } else if force_ghostty_kitty {
+                (ProtocolType::Kitty, false)
+            } else {
+                (detected, false)
+            }
+        }
+    }
+}
+
+/// Apply `state.config.terminal_graphics_protocol` live to `state.picker` & `state.use_konsole_cell_iterm2`.
+fn apply_terminal_graphics_protocol(state: &mut AppState) {
+    let konsole_ver = std::env::var("KONSOLE_VERSION").ok();
+    let force_ghostty = should_force_ghostty_kitty(
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+        std::env::var_os("TMUX").is_some(),
+        std::env::var_os("STY").is_some(),
+    );
+    let (proto, use_cell_iterm2) = resolve_effective_graphics_protocol(
+        state.config.terminal_graphics_protocol,
+        state.detected_protocol_type,
+        state.is_konsole,
+        konsole_ver.as_deref(),
+        force_ghostty,
+    );
+    let prev_proto = state.picker.as_ref().map(|p| p.protocol_type);
+    let prev_konsole_hd = state.use_konsole_cell_iterm2;
+    if let Some(ref mut picker) = state.picker {
+        picker.protocol_type = proto;
+    }
+    state.use_konsole_cell_iterm2 = use_cell_iterm2;
+    if prev_proto != Some(proto) || prev_konsole_hd != use_cell_iterm2 {
+        state.protocol_switch_clear_needed = true;
+    }
+}
+
+/// Lightweight layout/scroll fingerprint used in KDE Konsole to issue atomic synchronized
+/// screen clears on view, scroll, modal, or focus-preview transitions (preventing stale
+/// inline graphic placements from ghosting across frames).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KonsoleViewportKey {
+    screen: Screen,
+    overlay: ActiveOverlay,
+    has_ctx_menu: bool,
+    has_playlist_prompt: bool,
+    has_settings_dropdown: bool,
+    has_toast: bool,
+    active_category: usize,
+    active_home_chip: usize,
+    shorts_source: crate::state::ShortsSource,
+    active_playlist_idx: usize,
+    active_grid_scroll: usize,
+    active_cursor: usize,
+    cw_grid_mode: bool,
+    detail_scroll: u16,
+    channel_cursor: usize,
+    search_cursor: usize,
+    music_section: crate::state::YtmSection,
+    music_scroll: usize,
+    music_right_drawer: bool,
+    update_modal_tab: usize,
+    update_modal_preview_idx: usize,
+    term_video_active: bool,
+    term_video_rect: Option<ratatui::layout::Rect>,
+    term_size: (u16, u16),
+}
+
+impl KonsoleViewportKey {
+    fn capture(state: &AppState, term_size: (u16, u16)) -> Self {
+        Self {
+            screen: state.screen,
+            overlay: state.overlay,
+            has_ctx_menu: state.context_menu.is_some()
+                || state.music_context_menu.is_some()
+                || state.terminal_video.context_menu.is_some(),
+            has_playlist_prompt: state.playlist_prompt.is_some(),
+            has_settings_dropdown: state.settings_dropdown.is_some(),
+            has_toast: state.toast.is_some(),
+            active_category: state.active_category,
+            active_home_chip: state.active_home_chip,
+            shorts_source: state.shorts_source,
+            active_playlist_idx: state.active_playlist_idx,
+            active_grid_scroll: state
+                .grid_scroll_rows
+                .get(state.active_category)
+                .copied()
+                .unwrap_or(0),
+            active_cursor: state
+                .category_cursors
+                .get(state.active_category)
+                .copied()
+                .unwrap_or(0),
+            cw_grid_mode: state.continue_watching_grid_mode,
+            detail_scroll: state.detail_scroll,
+            channel_cursor: state.channel_cursor,
+            search_cursor: state.search_cursor,
+            music_section: state.music.section,
+            music_scroll: state.music.scroll,
+            music_right_drawer: state.music.right_drawer_open,
+            update_modal_tab: state.update_modal_tab,
+            update_modal_preview_idx: state.update_modal_preview_idx,
+            term_video_active: state.terminal_video.active,
+            term_video_rect: state.terminal_video.viewport_rect,
+            term_size,
+        }
+    }
+}
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::io;
@@ -369,18 +544,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let mut picker = Picker::from_termios().unwrap_or_else(|_| Picker::new((8, 16)));
     #[cfg(not(unix))]
     let mut picker = Picker::new((8, 16));
-    picker.guess_protocol();
-    // libghostty / Ghostty implements the Kitty graphics protocol, but on Windows
-    // ratatui-image only checks env vars (not stdio queries) and misses TERM_PROGRAM=ghostty.
-    if should_force_ghostty_kitty(
-        std::env::var("TERM_PROGRAM").ok().as_deref(),
-        std::env::var("TERM").ok().as_deref(),
-        std::env::var_os("TMUX").is_some(),
-        std::env::var_os("STY").is_some(),
-    ) {
-        picker.protocol_type = ProtocolType::Kitty;
-    }
+    let is_konsole = is_current_env_konsole();
+    // Avoid sending Kitty Unicode-placeholder probes when Konsole is already detected via env
+    // so Konsole never gets misclassified as Unicode-placeholder Kitty.
+    let detected_proto = if is_konsole {
+        ProtocolType::Iterm2
+    } else {
+        picker.guess_protocol()
+    };
+    state.is_konsole = is_konsole;
+    state.detected_protocol_type = detected_proto;
     state.picker = Some(picker);
+    apply_terminal_graphics_protocol(&mut state);
 
     let (tx, mut rx) = mpsc::channel::<AppMessage>(256);
     let (mut client, mut thumb_client, proxy_init_warn) =
@@ -481,6 +656,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     const SEARCH_SUGGEST_DEBOUNCE: Duration = Duration::from_millis(240);
     const SEARCH_REMOTE_DEBOUNCE: Duration = Duration::from_millis(350);
     let mut needs_redraw = true;
+    let mut last_konsole_viewport_key: Option<KonsoleViewportKey> = None;
     loop {
         if SIGNAL_EXIT_REQUESTED.load(Ordering::Relaxed) {
             break;
@@ -711,14 +887,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let _ = execute!(out_handle, BeginSynchronizedUpdate);
             let mut flushed_all_kitty = false;
             if needs_redraw {
+                let mut force_screen_clear = false;
                 if state.kitty_flush_needed {
                     state.kitty_flush_needed = false;
+                    let proto_switched = std::mem::take(&mut state.protocol_switch_clear_needed);
                     state.image_cache.clear();
                     state.image_cache_order.clear();
                     let is_kitty = state
                         .picker
                         .as_ref()
                         .is_some_and(|p| p.protocol_type == ProtocolType::Kitty);
+                    let kitty_capable =
+                        is_kitty || state.detected_protocol_type == ProtocolType::Kitty || state.is_konsole;
                     if is_kitty {
                         if state.terminal_video.active && state.terminal_video.is_kitty {
                             // Clear all screen placements while preserving GPU image `999_001` so
@@ -731,7 +911,35 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             state.terminal_video.last_kitty_emitted_seq = 0;
                         }
                         flushed_all_kitty = true;
+                        if proto_switched {
+                            force_screen_clear = true;
+                        }
+                    } else if proto_switched || state.is_konsole {
+                        // Wipe any leftover Kitty/OSC1337/Sixel placements on live protocol switch
+                        // (including Kitty -> Half-Block or Konsole HD -> Half-Block).
+                        if kitty_capable {
+                            let _ = std::io::Write::write_all(&mut out_handle, b"\x1b_Ga=d,d=A\x1b\\");
+                        }
+                        force_screen_clear = true;
                     }
+                }
+                if state.konsole_needs_clear_on_transition() {
+                    let tsz = terminal
+                        .size()
+                        .map(|s| (s.width, s.height))
+                        .unwrap_or((0, 0));
+                    let vkey = KonsoleViewportKey::capture(&state, tsz);
+                    if force_screen_clear || last_konsole_viewport_key.as_ref() != Some(&vkey) {
+                        // Atomic CSI 2 J clear inside BeginSynchronizedUpdate wipes Konsole's
+                        // _graphicsImages buffer cleanly so thumbnails never ghost over modals or scrolls.
+                        let _ = terminal.clear();
+                        last_konsole_viewport_key = Some(vkey);
+                    }
+                } else {
+                    if force_screen_clear {
+                        let _ = terminal.clear();
+                    }
+                    last_konsole_viewport_key = None;
                 }
                 terminal.draw(|frame| ui::render_app(frame, &mut state))?;
             }
@@ -5531,7 +5739,9 @@ async fn read_pipe_ring<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec
 fn can_use_kitty_shm() -> bool {
     #[cfg(unix)]
     {
-        std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("SSH_TTY").is_none()
+        std::env::var_os("SSH_CONNECTION").is_none()
+            && std::env::var_os("SSH_TTY").is_none()
+            && !is_current_env_konsole()
     }
     #[cfg(not(unix))]
     {
@@ -9944,6 +10154,16 @@ async fn apply_settings_dropdown_pick(
                 state.show_toast(format!("Thumbnail Style: {}", st.label()));
             }
         }
+        HubActionId::TerminalGraphics => {
+            let protos = crate::config::TerminalGraphicsProtocol::all();
+            if let Some(&proto) = protos.get(pick_idx) {
+                state.config.terminal_graphics_protocol = proto;
+                let _ = state.config.save();
+                apply_terminal_graphics_protocol(state);
+                state.kitty_flush_needed = true;
+                state.show_toast(format!("Terminal Graphics: {}", proto.label()));
+            }
+        }
         HubActionId::ModalProportion => {
             let modes = crate::config::ModalProportion::all();
             if let Some(&prop) = modes.get(pick_idx) {
@@ -10230,6 +10450,17 @@ async fn execute_hub_action(
             state.show_toast(format!(
                 "Thumbnail Style: {}",
                 state.config.thumbnail_style.label()
+            ));
+        }
+        HubActionId::TerminalGraphics => {
+            state.config.terminal_graphics_protocol =
+                state.config.terminal_graphics_protocol.next();
+            let _ = state.config.save();
+            apply_terminal_graphics_protocol(state);
+            state.kitty_flush_needed = true;
+            state.show_toast(format!(
+                "Terminal Graphics: {}",
+                state.config.terminal_graphics_protocol.label()
             ));
         }
         HubActionId::ModalProportion => {
@@ -13229,6 +13460,313 @@ async fn toggle_channel_subscription(
     }
 }
 
+/// True when `video` carries a real channel ID or non-synthetic uploader/channel name.
+/// Prevents muting the synthetic `"Unknown"` fallback on Shorts/items missing channel metadata.
+fn video_has_identifiable_channel(video: &VideoItem) -> bool {
+    if video
+        .channel_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    let raw_name = video
+        .uploader
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            video
+                .channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    raw_name.is_some_and(|n| !n.eq_ignore_ascii_case("unknown"))
+}
+
+async fn apply_not_interested_feedback(
+    video: &VideoItem,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+) -> (Option<String>, Option<String>, bool) {
+    let _ = crate::db::user::dismiss_video(pool, &video.id, now_unix()).await;
+    let newly_raw = state
+        .dismissed_video_ids
+        .insert(video.id.clone())
+        .then(|| video.id.clone());
+    let clean = video.clean_id().to_string();
+    let newly_clean = state
+        .dismissed_video_ids
+        .insert(clean.clone())
+        .then_some(clean);
+    let synced = if let (Some(tok), Some(sess)) = (
+        video.not_interested_token.clone(),
+        state.auth_vault.active_account().cloned(),
+    ) {
+        let c_fb = client.clone();
+        tokio::spawn(async move {
+            let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
+        });
+        true
+    } else {
+        false
+    };
+    (newly_raw, newly_clean, synced)
+}
+
+/// Persists channel mute when the video has an identifiable channel and dispatches InnerTube
+/// feedback when available. Returns `(newly_muted_keys_added, synced_to_youtube)`.
+async fn apply_dont_recommend_channel_feedback(
+    video: &VideoItem,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+) -> (Vec<String>, bool) {
+    let mut added_keys = Vec::new();
+    if video_has_identifiable_channel(video) {
+        let ch_name = video.display_uploader().to_string();
+        if let Ok(key) = crate::db::user::mute_channel(
+            pool,
+            video.channel_id.as_deref(),
+            &ch_name,
+            now_unix(),
+        )
+        .await
+        {
+            if key != "name:" && state.muted_channel_keys.insert(key.clone()) {
+                added_keys.push(key);
+            }
+        }
+        let name_key = crate::db::user::normalize_channel_mute_key(None, &ch_name);
+        if name_key != "name:"
+            && !ch_name.eq_ignore_ascii_case("unknown")
+            && state.muted_channel_keys.insert(name_key.clone())
+            && !added_keys.contains(&name_key)
+        {
+            added_keys.push(name_key);
+        }
+    }
+    let synced = if let (Some(tok), Some(sess)) = (
+        video.dont_recommend_channel_token.clone(),
+        state.auth_vault.active_account().cloned(),
+    ) {
+        let c_fb = client.clone();
+        tokio::spawn(async move {
+            let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
+        });
+        true
+    } else {
+        false
+    };
+    (added_keys, synced)
+}
+
+fn capture_hide_undo_snapshot(
+    state: &AppState,
+    newly_dismissed_video_id: Option<String>,
+    newly_dismissed_clean_id: Option<String>,
+    muted_keys: Vec<String>,
+    channel_label: Option<String>,
+) -> crate::state::FeedHideUndoEntry {
+    let will_hide = |v: &VideoItem| -> bool {
+        if state.dismissed_video_ids.contains(&v.id)
+            || state.dismissed_video_ids.contains(v.clean_id())
+        {
+            return true;
+        }
+        let k1 = crate::db::user::normalize_channel_mute_key(
+            v.channel_id.as_deref(),
+            v.display_uploader(),
+        );
+        let k2 = crate::db::user::normalize_channel_mute_key(None, v.display_uploader());
+        state.muted_channel_keys.contains(&k1)
+            || (k2 != "name:" && state.muted_channel_keys.contains(&k2))
+    };
+
+    let mut removed_from_categories = Vec::new();
+    for (cat_idx, (cat, items)) in state.categories.iter().enumerate() {
+        if *cat == Category::Music {
+            continue;
+        }
+        for (pos, item) in items.iter().enumerate() {
+            if will_hide(item) {
+                removed_from_categories.push((cat_idx, pos, item.clone()));
+            }
+        }
+    }
+    let removed_from_shorts_suggested = state
+        .shorts_suggested
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| will_hide(item))
+        .map(|(pos, item)| (pos, item.clone()))
+        .collect();
+    let removed_from_shorts_subscribed = state
+        .shorts_subscribed
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| will_hide(item))
+        .map(|(pos, item)| (pos, item.clone()))
+        .collect();
+
+    crate::state::FeedHideUndoEntry {
+        newly_dismissed_video_id,
+        newly_dismissed_clean_id,
+        muted_channel_keys: muted_keys,
+        channel_label,
+        removed_from_categories,
+        removed_from_shorts_suggested,
+        removed_from_shorts_subscribed,
+        prev_active_category: state.active_category,
+        prev_cursor: state
+            .category_cursors
+            .get(state.active_category)
+            .copied()
+            .unwrap_or(0),
+    }
+}
+
+async fn apply_video_feedback_action(
+    video: &VideoItem,
+    include_channel: bool,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+) {
+    let ch_identifiable = video_has_identifiable_channel(video);
+    let ch_name = video.display_uploader().to_string();
+    let (newly_raw, newly_clean, synced_vid) =
+        apply_not_interested_feedback(video, state, pool, client).await;
+    let (muted_keys, synced_ch) = if include_channel {
+        apply_dont_recommend_channel_feedback(video, state, pool, client).await
+    } else {
+        (Vec::new(), false)
+    };
+    let synced = synced_vid || synced_ch;
+    let sync_tag = if synced {
+        "synced to YouTube"
+    } else {
+        "saved locally"
+    };
+
+    let channel_label = if include_channel && !muted_keys.is_empty() {
+        Some(ch_name.clone())
+    } else {
+        None
+    };
+    let undo_entry = capture_hide_undo_snapshot(
+        state,
+        newly_raw,
+        newly_clean,
+        muted_keys,
+        channel_label,
+    );
+    state.feed_hide_undo_stack.push(undo_entry);
+    if state.feed_hide_undo_stack.len() > 20 {
+        state.feed_hide_undo_stack.remove(0);
+    }
+
+    let short_ch = if ch_name.chars().count() > 26 {
+        format!("{}…", ch_name.chars().take(25).collect::<String>())
+    } else {
+        ch_name.clone()
+    };
+    state.purge_hidden_videos();
+    state.kitty_flush_needed = true;
+    if include_channel {
+        if ch_identifiable {
+            state.show_toast(format!(
+                "Muted {short_ch} ({sync_tag}) · [u] Undo"
+            ));
+        } else {
+            state.show_toast(format!(
+                "Hidden video · channel unknown ({sync_tag}) · [u] Undo"
+            ));
+        }
+    } else {
+        state.show_toast(format!(
+            "Hidden from feed ({sync_tag}) · [u] Undo"
+        ));
+    }
+}
+
+async fn apply_video_feedback_shortcut(
+    include_channel: bool,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+) {
+    let Some(video) = state.current_home_video() else {
+        return;
+    };
+    apply_video_feedback_action(&video, include_channel, state, pool, client).await;
+}
+
+async fn undo_last_feed_hide(state: &mut AppState, pool: &SqlitePool) -> bool {
+    let Some(entry) = state.feed_hide_undo_stack.pop() else {
+        state.show_toast("Nothing to undo");
+        return false;
+    };
+
+    if let Some(ref vid) = entry.newly_dismissed_video_id {
+        let _ = crate::db::user::undismiss_video(pool, vid).await;
+        state.dismissed_video_ids.remove(vid);
+    }
+    if let Some(ref clean) = entry.newly_dismissed_clean_id {
+        let _ = crate::db::user::undismiss_video(pool, clean).await;
+        state.dismissed_video_ids.remove(clean);
+    }
+
+    for key in &entry.muted_channel_keys {
+        let _ = crate::db::user::unmute_channel_key(pool, key).await;
+        state.muted_channel_keys.remove(key);
+    }
+
+    for (cat_idx, orig_pos, item) in entry.removed_from_categories {
+        if let Some((_, list)) = state.categories.get_mut(cat_idx) {
+            if !list.iter().any(|v| v.id == item.id) {
+                let insert_at = orig_pos.min(list.len());
+                list.insert(insert_at, item);
+            }
+        }
+    }
+    for (orig_pos, item) in entry.removed_from_shorts_suggested {
+        if !state.shorts_suggested.iter().any(|v| v.id == item.id) {
+            let insert_at = orig_pos.min(state.shorts_suggested.len());
+            state.shorts_suggested.insert(insert_at, item);
+        }
+    }
+    for (orig_pos, item) in entry.removed_from_shorts_subscribed {
+        if !state.shorts_subscribed.iter().any(|v| v.id == item.id) {
+            let insert_at = orig_pos.min(state.shorts_subscribed.len());
+            state.shorts_subscribed.insert(insert_at, item);
+        }
+    }
+    state.sync_active_shorts_list();
+    if entry.prev_active_category == state.active_category {
+        let filtered_len = state.current_filtered_videos().len();
+        if filtered_len > 0 {
+            state.category_cursors[state.active_category] =
+                entry.prev_cursor.min(filtered_len - 1);
+        }
+    }
+    state.kitty_flush_needed = true;
+    if let Some(ch) = entry.channel_label {
+        let short_ch = if ch.chars().count() > 26 {
+            format!("{}…", ch.chars().take(25).collect::<String>())
+        } else {
+            ch
+        };
+        state.show_toast(format!("Restored video & unmuted {short_ch}"));
+    } else {
+        state.show_toast("Restored video to feed");
+    }
+    true
+}
+
 async fn execute_context_menu_action(
     action: crate::state::ContextMenuAction,
     video: VideoItem,
@@ -13279,50 +13817,10 @@ async fn execute_context_menu_action(
             .await;
         }
         ContextMenuAction::NotInterested => {
-            let _ = crate::db::user::dismiss_video(pool, &video.id, now_unix()).await;
-            state.dismissed_video_ids.insert(video.id.clone());
-            state.dismissed_video_ids.insert(video.clean_id().to_string());
-            if let (Some(tok), Some(sess)) = (
-                video.not_interested_token.clone(),
-                state.auth_vault.active_account().cloned(),
-            ) {
-                let c_fb = client.clone();
-                tokio::spawn(async move {
-                    let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
-                });
-            }
-            state.purge_hidden_videos();
-            state.kitty_flush_needed = true;
-            state.show_toast("Removed video from feed (synced to YouTube)");
+            apply_video_feedback_action(&video, false, state, pool, client).await;
         }
         ContextMenuAction::DontRecommendChannel => {
-            let ch_name = video.display_uploader().to_string();
-            if let Ok(key) = crate::db::user::mute_channel(
-                pool,
-                video.channel_id.as_deref(),
-                &ch_name,
-                now_unix(),
-            )
-            .await
-            {
-                state.muted_channel_keys.insert(key);
-            }
-            let name_key = crate::db::user::normalize_channel_mute_key(None, &ch_name);
-            if name_key != "name:" {
-                state.muted_channel_keys.insert(name_key);
-            }
-            if let (Some(tok), Some(sess)) = (
-                video.dont_recommend_channel_token.clone(),
-                state.auth_vault.active_account().cloned(),
-            ) {
-                let c_fb = client.clone();
-                tokio::spawn(async move {
-                    let _ = send_innertube_feedback(&c_fb, &sess, &tok).await;
-                });
-            }
-            state.purge_hidden_videos();
-            state.kitty_flush_needed = true;
-            state.show_toast(format!("Won't recommend {ch_name} again (synced to YouTube)"));
+            apply_video_feedback_action(&video, true, state, pool, client).await;
         }
     }
 }
@@ -17015,6 +17513,28 @@ async fn handle_key_event(
         KeyCode::Char('r') | KeyCode::Char('R') => {
             trigger_swr_feed_refreshes(state, pool, tx, client, true);
             state.show_toast("Refreshing all YouTube shelves...");
+        }
+        KeyCode::Char('x')
+            if matches!(active_cat, Category::Recommended | Category::Shorts) =>
+        {
+            apply_video_feedback_shortcut(false, state, pool, client).await;
+            if state.current_filtered_videos().len() <= 6 {
+                maybe_trigger_infinite_scroll(state, pool, tx, client, false);
+            }
+        }
+        KeyCode::Char('X')
+            if matches!(active_cat, Category::Recommended | Category::Shorts) =>
+        {
+            apply_video_feedback_shortcut(true, state, pool, client).await;
+            if state.current_filtered_videos().len() <= 6 {
+                maybe_trigger_infinite_scroll(state, pool, tx, client, false);
+            }
+        }
+        KeyCode::Char('u')
+            if !modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(active_cat, Category::Recommended | Category::Shorts) =>
+        {
+            undo_last_feed_hide(state, pool).await;
         }
         KeyCode::Char('n') | KeyCode::Char(']') => {
             maybe_trigger_infinite_scroll(state, pool, tx, client, true);
@@ -21064,5 +21584,214 @@ mod ghostty_protocol_tests {
         // Must NOT force raw Kitty escapes when running inside tmux or GNU screen
         assert!(!should_force_ghostty_kitty(Some("ghostty"), Some("xterm-ghostty"), true, false));
         assert!(!should_force_ghostty_kitty(Some("ghostty"), Some("xterm-ghostty"), false, true));
+    }
+
+    #[test]
+    fn test_konsole_detection_version_gating_and_protocol_resolution() {
+        use super::{
+            is_konsole_terminal, konsole_supports_hd_inline, parse_konsole_version,
+            resolve_effective_graphics_protocol,
+        };
+        use crate::config::TerminalGraphicsProtocol;
+        use ratatui_image::picker::ProtocolType;
+
+        assert_eq!(parse_konsole_version(Some("240802")), Some(240802));
+        assert_eq!(parse_konsole_version(Some("  ")), None);
+
+        // Modern Konsole (>= 22.04) -> cell-locked Konsole HD (Iterm2)
+        assert!(is_konsole_terminal(Some("240802"), Some("/Sessions/1"), None, false, false));
+        assert!(konsole_supports_hd_inline(Some("240802")));
+        assert_eq!(
+            resolve_effective_graphics_protocol(
+                TerminalGraphicsProtocol::Auto,
+                ProtocolType::Kitty,
+                true,
+                Some("240802"),
+                false,
+            ),
+            (ProtocolType::Iterm2, true)
+        );
+
+        // Legacy Konsole (< 22.04) -> safe Halfblocks fallback
+        assert!(!konsole_supports_hd_inline(Some("211203")));
+        assert_eq!(
+            resolve_effective_graphics_protocol(
+                TerminalGraphicsProtocol::Auto,
+                ProtocolType::Kitty,
+                true,
+                Some("211203"),
+                false,
+            ),
+            (ProtocolType::Halfblocks, false)
+        );
+
+        // Multiplexer guard (tmux / screen) must not treat session as raw Konsole
+        assert!(!is_konsole_terminal(Some("240802"), Some("/Sessions/1"), None, true, false));
+        assert!(!is_konsole_terminal(Some("240802"), Some("/Sessions/1"), None, false, true));
+
+        // Explicit user Settings overrides always take precedence
+        assert_eq!(
+            resolve_effective_graphics_protocol(
+                TerminalGraphicsProtocol::Halfblocks,
+                ProtocolType::Iterm2,
+                true,
+                Some("240802"),
+                false,
+            ),
+            (ProtocolType::Halfblocks, false)
+        );
+        assert_eq!(
+            resolve_effective_graphics_protocol(
+                TerminalGraphicsProtocol::Sixel,
+                ProtocolType::Iterm2,
+                true,
+                Some("240802"),
+                false,
+            ),
+            (ProtocolType::Sixel, false)
+        );
+        assert_eq!(
+            resolve_effective_graphics_protocol(
+                TerminalGraphicsProtocol::KonsoleIterm2,
+                ProtocolType::Halfblocks,
+                false,
+                None,
+                false,
+            ),
+            (ProtocolType::Iterm2, true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod recommendation_feedback_tests {
+    use super::{apply_video_feedback_shortcut, undo_last_feed_hide};
+    use crate::config::Config;
+    use crate::db::cache::VideoItem;
+    use crate::state::{AppState, Category};
+
+    fn recommended_videos() -> Vec<VideoItem> {
+        vec![
+            VideoItem {
+                id: "vid_chan_a_01".into(),
+                title: "First from Channel A".into(),
+                uploader: Some("Channel A".into()),
+                channel_id: Some("UC_CHANNEL_A".into()),
+                ..Default::default()
+            },
+            VideoItem {
+                id: "vid_chan_a_02".into(),
+                title: "Second from Channel A".into(),
+                uploader: Some("Channel A".into()),
+                channel_id: Some("UC_CHANNEL_A".into()),
+                ..Default::default()
+            },
+            VideoItem {
+                id: "vid_chan_b_01".into(),
+                title: "First from Channel B".into(),
+                uploader: Some("Channel B".into()),
+                channel_id: Some("UC_CHANNEL_B".into()),
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_not_interested_shortcut_removes_only_selected_video() {
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let mut state = AppState::new(Config::default());
+        let idx = state
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::Recommended)
+            .unwrap();
+        state.active_category = idx;
+        state.categories[idx].1 = recommended_videos();
+        state.category_cursors[idx] = 0;
+
+        let client = reqwest::Client::new();
+        apply_video_feedback_shortcut(false, &mut state, &pool, &client).await;
+
+        let remaining = state.current_filtered_videos();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|v| v.id != "vid_chan_a_01"));
+        assert!(state.dismissed_video_ids.contains("vid_chan_a_01"));
+        assert!(state.muted_channel_keys.is_empty());
+        assert!(state.toast.as_ref().unwrap().0.contains("saved locally"));
+        let persisted = crate::db::user::get_dismissed_video_ids(&pool).await.unwrap();
+        assert!(persisted.contains("vid_chan_a_01"));
+    }
+
+    #[tokio::test]
+    async fn test_not_interested_plus_dont_recommend_removes_channel_and_persists_mute_and_undo() {
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let mut state = AppState::new(Config::default());
+        let idx = state
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::Recommended)
+            .unwrap();
+        state.active_category = idx;
+        state.categories[idx].1 = recommended_videos();
+        state.category_cursors[idx] = 0;
+
+        let client = reqwest::Client::new();
+        apply_video_feedback_shortcut(true, &mut state, &pool, &client).await;
+
+        let remaining = state.current_filtered_videos();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "vid_chan_b_01");
+        assert!(state.dismissed_video_ids.contains("vid_chan_a_01"));
+        assert!(state.muted_channel_keys.contains("id:UC_CHANNEL_A"));
+        let persisted = crate::db::user::get_muted_channel_keys(&pool).await.unwrap();
+        assert!(persisted.contains("id:UC_CHANNEL_A"));
+
+        // Pressing [u] undoes both the video dismissal and channel mute in memory + SQLite.
+        assert!(undo_last_feed_hide(&mut state, &pool).await);
+        let restored = state.current_filtered_videos();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[0].id, "vid_chan_a_01");
+        assert!(state.dismissed_video_ids.is_empty());
+        assert!(state.muted_channel_keys.is_empty());
+        assert!(crate::db::user::get_dismissed_video_ids(&pool).await.unwrap().is_empty());
+        assert!(crate::db::user::get_muted_channel_keys(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_shorts_unknown_uploader_guard_does_not_mute_all_unknown_shorts() {
+        let pool = crate::db::init(":memory:").await.unwrap();
+        let mut state = AppState::new(Config::default());
+        let idx = state
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::Shorts)
+            .unwrap();
+        state.active_category = idx;
+        state.shorts_suggested = vec![
+            VideoItem {
+                id: "short_anon_01".into(),
+                title: "Short One".into(),
+                is_short_flag: true,
+                ..Default::default()
+            },
+            VideoItem {
+                id: "short_anon_02".into(),
+                title: "Short Two".into(),
+                is_short_flag: true,
+                ..Default::default()
+            },
+        ];
+        state.sync_active_shorts_list();
+        state.category_cursors[idx] = 0;
+
+        let client = reqwest::Client::new();
+        apply_video_feedback_shortcut(true, &mut state, &pool, &client).await;
+
+        // Only the selected Short is dismissed; sibling Short without uploader stays intact!
+        let remaining = state.current_filtered_videos();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "short_anon_02");
+        assert!(state.muted_channel_keys.is_empty());
+        assert!(crate::db::user::get_muted_channel_keys(&pool).await.unwrap().is_empty());
     }
 }

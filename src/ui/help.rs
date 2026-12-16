@@ -27,12 +27,13 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ("Enter / Space", "Open video details (Enter) or play the video right away (Space)"),
             ("1 - 7 / Tab", "Switch top tabs (Continue Watching, Home, Shorts, Subscriptions, History, Watch Later, Music)"),
             ("PgDn / PgUp", "Scroll down a full page and automatically load more videos"),
-            ("g / G", "Jump straight to the top (g) or bottom (G) of the current feed"),
+            ("x / X / u", "Home Feed & Shorts: not interested (x), don't recommend channel (X), or undo last hide (u)"),
+            ("n / ] / g / G", "Load more videos (n or ]) or jump to the top (g) or bottom (G) of the feed"),
             ("f", "Open Filter & Sort options (All, Longform, Shorts, newest, most viewed)"),
             ("S", "Switch Shorts between Algorithm Suggested and Subscribed channels"),
             ("r", "Refresh your feeds to check for newly uploaded videos"),
             ("a / w / D", "Add to Continue Watching (a), toggle Watch Later (w), or Download offline (D)"),
-            ("v / x / X", "Toggle Queue Deck vs Grid (v), remove item (x), or clear finished items (X)"),
+            ("v / x / X", "Continue Watching / Watch Later: Grid view (v), remove item (x), clear finished (X)"),
         ],
     },
     ShortcutSection {
@@ -420,8 +421,8 @@ pub fn render_video_context_menu(frame: &mut Frame, state: &mut AppState) {
             if is_subbed { theme.primary } else { theme.text_dim },
         ),
         (None, "──────────────────────────────".to_string(), theme.divider),
-        (Some(ContextMenuAction::NotInterested), "Not interested (Remove)".to_string(), Color::Rgb(248, 113, 113)),
-        (Some(ContextMenuAction::DontRecommendChannel), "Don't recommend channel".to_string(), Color::Rgb(248, 113, 113)),
+        (Some(ContextMenuAction::NotInterested), "Not interested (x)".to_string(), Color::Rgb(248, 113, 113)),
+        (Some(ContextMenuAction::DontRecommendChannel), "Don't recommend channel (X)".to_string(), Color::Rgb(248, 113, 113)),
     ];
 
     let area = frame.area();
@@ -768,12 +769,96 @@ pub fn render_playlist_prompt_modal(frame: &mut Frame, state: &AppState) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn wrap_toast_lines(msg: &str, max_inner_w: usize, max_lines: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let max_w = max_inner_w.max(12);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0usize;
+
+    for word in msg.split_whitespace() {
+        let word_w = UnicodeWidthStr::width(word);
+        if current.is_empty() {
+            if word_w <= max_w {
+                current.push_str(word);
+                current_w = word_w;
+            } else {
+                // Single token wider than toast box: trim cleanly with ellipsis instead of chopping mid-buffer.
+                let mut acc = String::new();
+                let mut acc_w = 0usize;
+                for ch in word.chars() {
+                    let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if acc_w + cw + 1 > max_w {
+                        break;
+                    }
+                    acc.push(ch);
+                    acc_w += cw;
+                }
+                acc.push('…');
+                current = acc;
+                current_w = UnicodeWidthStr::width(current.as_str());
+            }
+        } else if current_w + 1 + word_w <= max_w {
+            current.push(' ');
+            current.push_str(word);
+            current_w += 1 + word_w;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            if lines.len() >= max_lines {
+                if let Some(last) = lines.last_mut() {
+                    while UnicodeWidthStr::width(last.as_str()) + 1 > max_w {
+                        last.pop();
+                    }
+                    if !last.ends_with('…') {
+                        last.push('…');
+                    }
+                }
+                return lines;
+            }
+            if word_w <= max_w {
+                current.push_str(word);
+                current_w = word_w;
+            } else {
+                let mut acc = String::new();
+                let mut acc_w = 0usize;
+                for ch in word.chars() {
+                    let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if acc_w + cw + 1 > max_w {
+                        break;
+                    }
+                    acc.push(ch);
+                    acc_w += cw;
+                }
+                acc.push('…');
+                current = acc;
+                current_w = UnicodeWidthStr::width(current.as_str());
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 pub fn render_toast(frame: &mut Frame, msg: &str, state: &AppState) {
+    use unicode_width::UnicodeWidthStr;
     let theme = state.base_theme();
     let area = frame.area();
-    let max_w = area.width.saturating_sub(4).max(20);
-    let toast_w = (msg.chars().count() as u16 + 6).clamp(28, max_w.min(64));
-    let toast_h = 3;
+    let max_box_w = area.width.saturating_sub(4).clamp(24, 84);
+    let max_inner_w = max_box_w.saturating_sub(4).max(16) as usize;
+    let wrapped = wrap_toast_lines(msg, max_inner_w, 3);
+    let longest_line_w = wrapped
+        .iter()
+        .map(|l| UnicodeWidthStr::width(l.as_str()))
+        .max()
+        .unwrap_or(0);
+    let toast_w = ((longest_line_w as u16) + 6).clamp(28, max_box_w);
+    let max_box_h = area.height.saturating_sub(2).max(3);
+    let toast_h = ((wrapped.len() as u16) + 2).min(max_box_h);
     let rect = Rect {
         x: area.width.saturating_sub(toast_w + 2),
         y: area.height.saturating_sub(toast_h + 1),
@@ -785,7 +870,8 @@ pub fn render_toast(frame: &mut Frame, msg: &str, state: &AppState) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary));
-    let p = Paragraph::new(msg)
+    let text_lines: Vec<Line<'static>> = wrapped.into_iter().map(Line::from).collect();
+    let p = Paragraph::new(text_lines)
         .alignment(Alignment::Center)
         .block(block)
         .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD));
@@ -1196,6 +1282,27 @@ mod tests {
             render_toast(f, "Loaded 24 videos from SQLite WAL", &st);
         })
         .unwrap();
+
+        // Long Shift+X toast must word-wrap cleanly without cutting or concatenating words.
+        let mut narrow = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        let long_msg = "Muted Super Long Channel Name Here (synced to YouTube) · [u] Undo";
+        narrow
+            .draw(|f| render_toast(f, long_msg, &st))
+            .unwrap();
+        let buf = narrow.backend().buffer();
+        let mut rows_text = Vec::new();
+        for y in 0..18 {
+            let row: String = (0..60).map(|x| buf[(x, y)].symbol()).collect();
+            let trimmed = row.trim().trim_matches(['╭', '╮', '╰', '╯', '─', '│']).trim();
+            if !trimmed.is_empty() {
+                rows_text.push(trimmed.to_string());
+            }
+        }
+        let joined = rows_text.join(" ");
+        assert!(joined.contains("Muted Super Long Channel Name Here"), "toast cut channel name: {joined}");
+        assert!(joined.contains("(synced to YouTube)"), "toast cut sync tag: {joined}");
+        assert!(joined.contains("[u] Undo"), "toast cut undo hint: {joined}");
+        assert!(!joined.contains("Here(synced"), "toast concatenated words: {joined}");
     }
 
     #[test]

@@ -257,6 +257,21 @@ pub enum ContextMenuAction {
     DontRecommendChannel,
 }
 
+/// Snapshot saved before `[x]` / `[X]` hides videos from Home or Shorts so `[u]` can undo cleanly.
+#[derive(Debug, Clone)]
+pub struct FeedHideUndoEntry {
+    pub newly_dismissed_video_id: Option<String>,
+    pub newly_dismissed_clean_id: Option<String>,
+    pub muted_channel_keys: Vec<String>,
+    pub channel_label: Option<String>,
+    /// `(category_index, original_index, video)` snapshots removed from `state.categories`.
+    pub removed_from_categories: Vec<(usize, usize, VideoItem)>,
+    pub removed_from_shorts_suggested: Vec<(usize, VideoItem)>,
+    pub removed_from_shorts_subscribed: Vec<(usize, VideoItem)>,
+    pub prev_active_category: usize,
+    pub prev_cursor: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoContextMenuState {
     pub video: VideoItem,
@@ -2263,6 +2278,7 @@ pub struct AppState {
     pub subscribed_channel_ids: HashSet<String>,
     pub dismissed_video_ids: HashSet<String>,
     pub muted_channel_keys: HashSet<String>,
+    pub feed_hide_undo_stack: Vec<FeedHideUndoEntry>,
     pub context_menu: Option<VideoContextMenuState>,
     pub music_context_menu: Option<MusicContextMenuState>,
     pub playlist_prompt: Option<PlaylistPromptState>,
@@ -2342,6 +2358,16 @@ pub struct AppState {
 
     // Thumbnail & Ambilight Cache (keyed by (video_id, cell_w, cell_h) for 100% edge-to-edge cover)
     pub picker: Option<Picker>,
+    /// True when running directly inside KDE Konsole / Konsole KPart (outside tmux/screen).
+    pub is_konsole: bool,
+    /// True when thumbnails should use cell-locked OSC 1337 (`StatefulKonsoleIterm2`) for crisp
+    /// HiDPI-proof rendering in Konsole without Kitty Unicode placeholders.
+    pub use_konsole_cell_iterm2: bool,
+    /// Auto-detected baseline graphics protocol from startup probing (restored when switching back to `Auto`).
+    pub detected_protocol_type: ratatui_image::picker::ProtocolType,
+    /// Set when the user switches `TerminalGraphicsProtocol` live in Settings so the next redraw
+    /// wipes all previous Kitty/OSC1337/Sixel placements cleanly regardless of the new target mode.
+    pub protocol_switch_clear_needed: bool,
     pub image_cache: HashMap<(String, u16, u16), Box<dyn StatefulProtocol>>,
     pub image_cache_order: VecDeque<(String, u16, u16)>,
     pub raw_thumbs: HashMap<String, image::DynamicImage>,
@@ -2551,6 +2577,7 @@ impl AppState {
             subscribed_channel_ids: HashSet::new(),
             dismissed_video_ids: HashSet::new(),
             muted_channel_keys: HashSet::new(),
+            feed_hide_undo_stack: Vec::new(),
             context_menu: None,
             music_context_menu: None,
             playlist_prompt: None,
@@ -2630,6 +2657,10 @@ impl AppState {
             ticker_last_step_at: Instant::now(),
 
             picker: None,
+            is_konsole: false,
+            use_konsole_cell_iterm2: false,
+            detected_protocol_type: ratatui_image::picker::ProtocolType::Halfblocks,
+            protocol_switch_clear_needed: false,
             image_cache: HashMap::new(),
             image_cache_order: VecDeque::new(),
             raw_thumbs: HashMap::new(),
@@ -2788,9 +2819,33 @@ impl AppState {
                 self.category_cursors[i] = items.len() - 1;
             }
         }
+        let active_filtered_len = self.current_filtered_videos().len();
+        if active_filtered_len == 0 {
+            self.category_cursors[self.active_category] = 0;
+        } else if self.category_cursors[self.active_category] >= active_filtered_len {
+            self.category_cursors[self.active_category] = active_filtered_len - 1;
+        }
         if !self.channel_videos.is_empty() && self.channel_cursor >= self.channel_videos.len() {
             self.channel_cursor = self.channel_videos.len() - 1;
         }
+    }
+
+    /// True when Konsole is rendering inline bitmap placements (OSC 1337 or Sixel) that require
+    /// an atomic synchronized screen clear on view/scroll/modal transitions to prevent ghosting.
+    pub fn konsole_needs_clear_on_transition(&self) -> bool {
+        if !self.is_konsole {
+            return false;
+        }
+        if self.use_konsole_cell_iterm2 {
+            return true;
+        }
+        self.picker.as_ref().is_some_and(|p| {
+            matches!(
+                p.protocol_type,
+                ratatui_image::picker::ProtocolType::Iterm2
+                    | ratatui_image::picker::ProtocolType::Sixel
+            )
+        })
     }
 
     pub fn open_post_update_welcome(&mut self, version_label: String, simple_notes: Vec<String>) {

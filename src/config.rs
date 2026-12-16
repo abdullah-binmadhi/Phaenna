@@ -2323,6 +2323,68 @@ pub enum GridCardSize {
     AdaptiveLarge,
 }
 
+/// Terminal image graphics protocol preference for thumbnails and inline previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalGraphicsProtocol {
+    /// Auto-detect optimal backend (Kitty, Ghostty, Konsole HD, iTerm2, Sixel, or Half-Block).
+    #[default]
+    Auto,
+    /// Kitty Graphics Protocol with Unicode placeholders (Kitty / Ghostty).
+    Kitty,
+    /// Cell-locked iTerm2 inline images (OSC 1337 — optimal for KDE Konsole & iTerm2).
+    #[serde(alias = "iterm2", alias = "konsole")]
+    KonsoleIterm2,
+    /// Legacy DEC Sixel 256-color bitmap graphics.
+    Sixel,
+    /// Universal truecolor Unicode half-blocks (`▀`) — zero escape quirks anywhere.
+    #[serde(alias = "halfblock")]
+    Halfblocks,
+}
+
+#[allow(dead_code)]
+impl TerminalGraphicsProtocol {
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Auto,
+            Self::Kitty,
+            Self::KonsoleIterm2,
+            Self::Sixel,
+            Self::Halfblocks,
+        ]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Kitty => "Kitty",
+            Self::KonsoleIterm2 => "Konsole / iTerm2",
+            Self::Sixel => "Sixel",
+            Self::Halfblocks => "Half-Block",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "Detect best mode (Kitty / Konsole HD / Half-Block)",
+            Self::Kitty => "Kitty / Ghostty Unicode placeholders",
+            Self::KonsoleIterm2 => "Cell-locked HD inline images (OSC 1337)",
+            Self::Sixel => "Legacy VT340 256-color bitmap graphics",
+            Self::Halfblocks => "Universal truecolor Unicode blocks",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Kitty,
+            Self::Kitty => Self::KonsoleIterm2,
+            Self::KonsoleIterm2 => Self::Sixel,
+            Self::Sixel => Self::Halfblocks,
+            Self::Halfblocks => Self::Auto,
+        }
+    }
+}
+
 /// Visual rendering style for thumbnails across Home, Detail, Channel, and Music views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -3452,6 +3514,8 @@ pub struct Config {
     #[serde(default)]
     pub thumbnail_style: ThumbnailStyle,
     #[serde(default)]
+    pub terminal_graphics_protocol: TerminalGraphicsProtocol,
+    #[serde(default)]
     pub video_display_mode: VideoDisplayMode,
     #[serde(default)]
     pub google_oauth: GoogleOAuthConfig,
@@ -3522,6 +3586,7 @@ impl Default for Config {
             modal_proportion: ModalProportion::default(),
             show_members_only_videos: false,
             thumbnail_style: ThumbnailStyle::default(),
+            terminal_graphics_protocol: TerminalGraphicsProtocol::default(),
             video_display_mode: VideoDisplayMode::default(),
             google_oauth: GoogleOAuthConfig::default(),
             custom_cookies_path: None,
@@ -4313,5 +4378,46 @@ mod tests {
         assert!(!red_mpv.contains("topsecret"));
         assert!(red_mpv.contains("http://10.0.0.2:8080"));
         assert!(red_mpv.contains("[auth]"));
+    }
+
+    #[test]
+    fn test_terminal_graphics_protocol_cycling_and_toml_roundtrip() {
+        let mut cur = TerminalGraphicsProtocol::Auto;
+        let all = TerminalGraphicsProtocol::all();
+        for expected in all {
+            assert_eq!(cur, expected);
+            cur = cur.next();
+        }
+        assert_eq!(cur, TerminalGraphicsProtocol::Auto);
+
+        let cfg = Config {
+            terminal_graphics_protocol: TerminalGraphicsProtocol::KonsoleIterm2,
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            decoded.terminal_graphics_protocol,
+            TerminalGraphicsProtocol::KonsoleIterm2
+        );
+
+        let alias_konsole: Config =
+            toml::from_str("terminal_graphics_protocol = \"konsole\"").unwrap();
+        assert_eq!(
+            alias_konsole.terminal_graphics_protocol,
+            TerminalGraphicsProtocol::KonsoleIterm2
+        );
+        let alias_halfblock: Config =
+            toml::from_str("terminal_graphics_protocol = \"halfblock\"").unwrap();
+        assert_eq!(
+            alias_halfblock.terminal_graphics_protocol,
+            TerminalGraphicsProtocol::Halfblocks
+        );
+        // Legacy configs missing the field default cleanly to Auto.
+        let legacy: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            legacy.terminal_graphics_protocol,
+            TerminalGraphicsProtocol::Auto
+        );
     }
 }

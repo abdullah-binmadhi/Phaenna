@@ -87,6 +87,8 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] v2.7.2 — Native KDE Konsole Integration & Terminal Graphics Selector: Phaenna now automatically detects KDE Konsole (and Yakuake) and renders crisp, cell-locked HD thumbnails without garbled placeholder characters, HiDPI scaling drift, or ghost images when scrolling or opening menus — plus clean in-terminal video playback. How to use: Just launch Phaenna in Konsole (works automatically!), or open Settings [s] -> Terminal Graphics to switch live between Auto, Kitty, Konsole / iTerm2, Sixel, or Half-Block anytime.",
+    "[NEW] v2.7.2 — One-Key Home & Shorts Feed Cleanup ([x], [X] & [u] Undo): Instantly dismiss unwanted recommendations or silence a channel right from your Home Feed or Shorts without opening a menu, synced with YouTube and saved locally. How to use: Select any video in Home or Shorts and press [x] for Not Interested (hides that video), [X] (Shift+x) to remove the video and stop recommending its channel, or [u] to instantly undo your last hide.",
     "[NEW] v2.7.1 — Automatic Sharpness & 4K Upscaling Setup: Removed the old broken 4K pack and replaced it with a faster, lighter picture-enhancement pack that installs itself quietly in the background after you update. 1080p videos look crisper on big screens, and 4K videos look sharper on laptop screens — with zero manual setup needed.",
     "[NEW] v2.7.1 — Matching Picture Colors for Every Preset: Picking a viewing preset (Cinema, HDR, Anime, Code & Text, Sports, or Gaming) now automatically selects a matching color and contrast look in Picture Equalizer so you see the upgrade right away. Your saved Custom sliders stay safe, and you can switch back to Neutral or Custom anytime in Playback Studio [p].",
     "[FIXED] v2.7.1 — Smoother Gaming & Sports Playback (No More Micro-Stutter): Fixed tiny stutters when watching fast 60fps Gaming and Sports videos, and made switching presets while a video is playing update smoothly without glitches.",
@@ -103,14 +105,14 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
 /// Names here are permanent and never removed across future releases.
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str, &str)] = &[
     (
-        "DorzdMensch",
-        "v2.6",
-        "Suggested adding an in-app SOCKS proxy option for both Phaenna and mpv, inspiring v2.6's One-Click Auto-Detect Proxy & Tunnel screen, full Manual Pro controls, and built-in mpv SOCKS5 bridge!",
+        "@DrozdMensch",
+        "v2.6 & v2.7.2",
+        "Suggested the built-in SOCKS5/HTTP Proxy & Tunnel for Phaenna + mpv (v2.6) and came back to request native KDE Konsole integration — inspiring v2.7.2's cell-locked Konsole HD graphics renderer, ghost-free redraws, and live Terminal Graphics selector!",
     ),
     (
         "@Liferenko",
-        "v2.3",
-        "Identified and proposed debouncing Search Studio query updates (PR #7), inspiring Phaenna's non-blocking async local cache search, debounced suggestions/remote search, and bracketed paste support!",
+        "v2.3 & v2.7.2",
+        "Contributed Search Studio query debouncing (PR #7, v2.3) and returned with one-key Home & Shorts feed curation shortcuts [x] Not Interested and [X] Don't Recommend Channel (PR #10, v2.7.2)!",
     ),
     (
         "@its-Du",
@@ -237,13 +239,13 @@ pub fn simplify_release_notes(raw_body: &str) -> Vec<String> {
             for translated in translate_note_lines(line) {
                 push_unique_bullet(&mut bullets, translated);
             }
-            if bullets.len() >= 12 {
+            if bullets.len() >= 16 {
                 break;
             }
         }
     }
 
-    bullets.truncate(12);
+    bullets.truncate(16);
     if bullets.is_empty() {
         bullets.push(
             "[IMPROVED] Smoother video playback, cleaner YouTube Music browsing, and stability fixes."
@@ -254,7 +256,7 @@ pub fn simplify_release_notes(raw_body: &str) -> Vec<String> {
 }
 
 fn push_unique_bullet(bullets: &mut Vec<String>, candidate: String) {
-    if bullets.len() >= 12 {
+    if bullets.len() >= 16 {
         return;
     }
     let norm = candidate.to_ascii_lowercase();
@@ -1314,5 +1316,19 @@ Automated build for commit `abcdef1`: chore: release";
                 "[NEW] Any-browser sign-in support.".to_string(),
             ]
         );
+
+        // Verify v2.7.2 notes prepend on top of existing v2.7.1 + v2.6.0 notes and repeat shoutouts exist.
+        let current_notes = default_current_release_notes();
+        assert!(current_notes.len() >= 12);
+        assert!(current_notes[0].contains("v2.7.2") && current_notes[0].contains("Konsole"));
+        assert!(current_notes[1].contains("v2.7.2") && current_notes[1].contains("[x]"));
+        assert!(current_notes.iter().any(|n| n.contains("v2.7.1")));
+        assert!(current_notes.iter().any(|n| n.contains("Built-In Proxy & Tunnel")));
+        assert!(COMMUNITY_SHOUTOUTS
+            .iter()
+            .any(|(name, ver, _)| *name == "@DrozdMensch" && ver.contains("v2.7.2")));
+        assert!(COMMUNITY_SHOUTOUTS
+            .iter()
+            .any(|(name, ver, _)| *name == "@Liferenko" && ver.contains("v2.7.2")));
     }
 }

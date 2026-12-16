@@ -42,6 +42,7 @@ pub enum HubActionId {
     SponsorCatFiller,
     GridCardSize,
     ThumbnailStyle,
+    TerminalGraphics,
     ModalProportion,
     VideoDisplayMode,
     ThemePalette,
@@ -325,6 +326,24 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 description: "Pick Full HD, Retro Crisp (Mid pixel-art), Retro Lo-Fi, or Classic Half-Block terminal thumbnails.",
             },
             HubItem {
+                id: HubActionId::TerminalGraphics,
+                category: "APPEARANCE & MODE",
+                label: "Terminal Graphics",
+                keywords: "terminal graphics protocol konsole kitty ghostty sixel iterm2 halfblock image render kde",
+                badge: if cfg.terminal_graphics_protocol == crate::config::TerminalGraphicsProtocol::Auto
+                    && state.is_konsole
+                {
+                    if state.use_konsole_cell_iterm2 {
+                        "[ Auto · Konsole HD ▾ ]".to_string()
+                    } else {
+                        "[ Auto · Half-Block ▾ ]".to_string()
+                    }
+                } else {
+                    format!("[ {} ▾ ]", cfg.terminal_graphics_protocol.label())
+                },
+                description: "Choose how thumbnails render in your terminal (Auto detects Kitty, Ghostty, and KDE Konsole HD automatically).",
+            },
+            HubItem {
                 id: HubActionId::ModalProportion,
                 category: "APPEARANCE & MODE",
                 label: "Popup & Studio Size",
@@ -603,6 +622,24 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             description: "Choose Full HD, Retro Crisp (Mid ~160px pixel-art), Retro Lo-Fi (~96px), or Classic Half-Block terminal thumbnails.",
         },
         HubItem {
+            id: HubActionId::TerminalGraphics,
+            category: "VISUALS & THEMING",
+            label: "Terminal Graphics Protocol",
+            keywords: "terminal graphics protocol konsole kitty ghostty sixel iterm2 halfblock image render kde",
+            badge: if cfg.terminal_graphics_protocol == crate::config::TerminalGraphicsProtocol::Auto
+                && state.is_konsole
+            {
+                if state.use_konsole_cell_iterm2 {
+                    "[ Auto · Konsole HD ▾ ]".to_string()
+                } else {
+                    "[ Auto · Half-Block ▾ ]".to_string()
+                }
+            } else {
+                format!("[ {} ▾ ]", cfg.terminal_graphics_protocol.label())
+            },
+            description: "Select terminal image backend live: Auto (recommended for Kitty, Ghostty & KDE Konsole HD), Kitty, Konsole / iTerm2 (OSC 1337), Sixel, or Half-Block.",
+        },
+        HubItem {
             id: HubActionId::ModalProportion,
             category: "VISUALS & THEMING",
             label: "Popup & Studio Size",
@@ -871,6 +908,35 @@ pub fn dropdown_options_for_action(
                 options: styles
                     .iter()
                     .map(|(_, l, d)| ((*l).to_string(), (*d).to_string()))
+                    .collect(),
+                active_idx: active,
+                cursor: active,
+            })
+        }
+        HubActionId::TerminalGraphics => {
+            use crate::config::TerminalGraphicsProtocol;
+            let protos = TerminalGraphicsProtocol::all();
+            let active = protos
+                .iter()
+                .position(|&p| p == cfg.terminal_graphics_protocol)
+                .unwrap_or(0);
+            Some(SettingsDropdownState {
+                action: id,
+                title: "Terminal Graphics Protocol".to_string(),
+                options: protos
+                    .iter()
+                    .map(|p| {
+                        let lbl = if *p == TerminalGraphicsProtocol::Auto && state.is_konsole {
+                            if state.use_konsole_cell_iterm2 {
+                                "Auto (Konsole HD)".to_string()
+                            } else {
+                                "Auto (Konsole Half-Block)".to_string()
+                            }
+                        } else {
+                            p.label().to_string()
+                        };
+                        (lbl, p.description().to_string())
+                    })
                     .collect(),
                 active_idx: active,
                 cursor: active,

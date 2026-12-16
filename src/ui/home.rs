@@ -2101,13 +2101,18 @@ fn render_video_grid(
             } else {
                 "All shelf videos loaded"
             };
+            let feed_actions = if matches!(active_cat, Category::Recommended | Category::Shorts) {
+                "  ·  [x] Hide  ·  [X] Mute Ch  ·  [a] +Continue"
+            } else {
+                "  ·  [a] +Continue Watching"
+            };
             Line::from(vec![
                 Span::styled(
                     format!(" Row {}/{}  ·  {} videos ", cursor_row + 1, total_rows.max(1), videos.len()),
                     Style::default().fg(base_theme.secondary),
                 ),
                 Span::styled(
-                    format!("· {tail}  ·  [a] +Continue Watching"),
+                    format!("· {tail}{feed_actions}"),
                     Style::default().fg(base_theme.text_dim),
                 ),
             ])

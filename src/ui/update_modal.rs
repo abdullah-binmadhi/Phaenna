@@ -22,6 +22,8 @@ const CYAN: Color = Color::Rgb(56, 189, 248);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const CORAL: Color = Color::Rgb(248, 113, 113);
 
+const WHATS_NEW_V2_7_2_TERMINAL_GRAPHICS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_7_2_terminal_graphics.jpg");
 const WHATS_NEW_V2_6_PROXY_QUICK_JPG: &[u8] =
     include_bytes!("../../assets/whats_new_v2_6_proxy_quick.jpg");
 const WHATS_NEW_V2_6_PROXY_MANUAL_JPG: &[u8] =
@@ -29,7 +31,7 @@ const WHATS_NEW_V2_6_PROXY_MANUAL_JPG: &[u8] =
 const WHATS_NEW_V2_6_MUSIC_ARTIST_JPG: &[u8] =
     include_bytes!("../../assets/whats_new_v2_6_music_artist.jpg");
 
-pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 3;
+pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 4;
 pub const UPDATE_MODAL_PREVIEW_HITBOX_COUNT: usize = UPDATE_MODAL_PREVIEW_COUNT + 2;
 
 /// Render release notes alongside a single large interactive 1–3 preview gallery when the
@@ -63,17 +65,22 @@ fn render_notes_with_previews(
 
         let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_PREVIEW_COUNT] = [
             (
-                " Preview 1/3 · One-Click Proxy Setup ",
+                " Preview 1/4 · Terminal Graphics & Konsole HD ",
+                "__whats_new_v2_7_2_terminal_graphics__",
+                WHATS_NEW_V2_7_2_TERMINAL_GRAPHICS_JPG,
+            ),
+            (
+                " Preview 2/4 · One-Click Proxy Setup ",
                 "__whats_new_v2_6_proxy_quick__",
                 WHATS_NEW_V2_6_PROXY_QUICK_JPG,
             ),
             (
-                " Preview 2/3 · Pro Manual Proxy Controls ",
+                " Preview 3/4 · Pro Manual Proxy Controls ",
                 "__whats_new_v2_6_proxy_manual__",
                 WHATS_NEW_V2_6_PROXY_MANUAL_JPG,
             ),
             (
-                " Preview 3/3 · Music Artist Pages & Filters ",
+                " Preview 4/4 · Music Artist Pages & Filters ",
                 "__whats_new_v2_6_music_artist__",
                 WHATS_NEW_V2_6_MUSIC_ARTIST_JPG,
             ),
@@ -129,7 +136,7 @@ fn render_notes_with_previews(
             frame, img_area, cache_id, bytes, state,
         );
 
-        // Interactive gallery pager:   ◀   [1]   2   3   ▶
+        // Interactive gallery pager:   ◀   [1]   2   3   4   ▶
         // Render directly at the exact centered Rect we store in hitboxes so hitbox
         // columns and rendered glyphs can never drift by 1 cell across even/odd widths.
         let pager_area = right_chunks[1];
@@ -139,6 +146,7 @@ fn render_notes_with_previews(
             if idx == 0 { "[1]" } else { " 1 " },
             if idx == 1 { "[2]" } else { " 2 " },
             if idx == 2 { "[3]" } else { " 3 " },
+            if idx == 3 { "[4]" } else { " 4 " },
         ];
         let gap: u16 = 1;
         let parts: [&str; UPDATE_MODAL_PREVIEW_HITBOX_COUNT] = [
@@ -146,6 +154,7 @@ fn render_notes_with_previews(
             num_lbls[0],
             num_lbls[1],
             num_lbls[2],
+            num_lbls[3],
             next_lbl,
         ];
         let last_part_idx = parts.len() - 1;
@@ -188,7 +197,7 @@ fn render_notes_with_previews(
             let hint_row = Rect::new(pager_area.x, py.saturating_add(1), pager_area.width, 1);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    "Press ← / → or click 1–3 to flip previews",
+                    "Press ← / → or click 1–4 to flip previews",
                     Style::default().fg(Color::Rgb(130, 138, 160)),
                 )))
                 .alignment(Alignment::Center),
@@ -1002,7 +1011,7 @@ mod tests {
         term.draw(|f| render_update_modal(f, &mut st)).unwrap();
         let shout_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(shout_text.contains("Community Shoutouts"));
-        assert!(shout_text.contains("DorzdMensch"));
+        assert!(shout_text.contains("@DrozdMensch"));
         assert!(shout_text.contains("@Liferenko"));
         assert!(shout_text.contains("@its-Du"));
         assert!(shout_text.contains("@ppaauuoo"));
@@ -1014,13 +1023,14 @@ mod tests {
         assert!(shout_scrolled.contains("Ba77yogurt"));
         assert!(shout_scrolled.contains("Budget_Confection498"));
 
-        // Verify all 3 v2.6.0 showcase slides and all 5 gallery pager hitboxes render cleanly.
+        // Verify all 4 showcase slides and all 6 gallery pager hitboxes render cleanly.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.6".to_string(), default_current_release_notes());
+        st.open_post_update_welcome("v2.7.2".to_string(), default_current_release_notes());
         for (idx, expected_title, expected_label) in [
-            (0, "Preview 1/3", "One-Click Proxy Setup"),
-            (1, "Preview 2/3", "Pro Manual Proxy Controls"),
-            (2, "Preview 3/3", "Music Artist Pages & Filters"),
+            (0, "Preview 1/4", "Terminal Graphics"),
+            (1, "Preview 2/4", "One-Click Proxy Setup"),
+            (2, "Preview 3/4", "Pro Manual Proxy Controls"),
+            (3, "Preview 4/4", "Music Artist Pages & Filters"),
         ] {
             st.update_modal_preview_idx = idx;
             term.draw(|f| render_update_modal(f, &mut st)).unwrap();
@@ -1029,7 +1039,7 @@ mod tests {
             assert!(text.contains(expected_label), "missing {expected_label}");
             assert!(
                 st.update_modal_preview_hitboxes.iter().all(|h| h.is_some()),
-                "all 5 gallery pager hitboxes should be populated"
+                "all 6 gallery pager hitboxes should be populated"
             );
         }
 
@@ -1044,21 +1054,21 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mac_text.contains("Preview 1/3"));
-        assert!(mac_text.contains("One-Click Proxy Setup"));
+        assert!(mac_text.contains("Preview 1/4"));
+        assert!(mac_text.contains("Terminal Graphics"));
     }
 
     #[test]
     fn test_update_modal_preview_hitboxes_align_with_rendered_cells_across_even_and_odd_widths() {
         for (tw, th) in [(120, 38), (130, 42), (136, 34), (137, 35), (150, 38), (220, 64)] {
             let mut st = AppState::new(Config::default());
-            st.open_post_update_welcome("v2.6".to_string(), default_current_release_notes());
+            st.open_post_update_welcome("v2.7.2".to_string(), default_current_release_notes());
             let mut term = Terminal::new(TestBackend::new(tw, th)).unwrap();
             for slide_idx in 0..UPDATE_MODAL_PREVIEW_COUNT {
                 st.update_modal_preview_idx = slide_idx;
                 term.draw(|f| render_update_modal(f, &mut st)).unwrap();
                 let buf = term.backend().buffer();
-                let expected = ["◀", "1", "2", "3", "▶"];
+                let expected = ["◀", "1", "2", "3", "4", "▶"];
                 for (hb_i, needle) in expected.iter().enumerate() {
                     let hb = st.update_modal_preview_hitboxes[hb_i]
                         .unwrap_or_else(|| panic!("missing hitbox {hb_i} at {tw}x{th}"));

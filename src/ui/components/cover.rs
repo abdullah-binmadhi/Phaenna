@@ -4,9 +4,10 @@
 //! - Atomic Kitty ID allocation (`>= 100_000`)
 //! - Distortion-free Halfblock (`▀`) fallback cover widget for universal terminals
 
+use base64::Engine as _;
 use crate::db::cache::VideoItem;
 use crate::ui::home::marquee_window;
-use image::{imageops::FilterType, DynamicImage};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, Rgb};
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -158,10 +159,102 @@ pub fn fit_centered_rect(area: Rect, img_w: u32, img_h: u32, font_size: (u16, u1
     Rect::new(fit_x, fit_y, fit_cols, fit_rows)
 }
 
+/// Cell-locked iTerm2 (OSC 1337) `StatefulProtocol` engineered specifically for KDE Konsole
+/// (and Konsole KPart hosts like Yakuake):
+/// - Emits `width=<cols>;height=<rows>;preserveAspectRatio=0;doNotMoveCursor=1` in **cell units**
+///   (not `px`), eliminating KDE Plasma Wayland/X11 HiDPI fractional scaling drift.
+/// - Uses compact quality-85 JPEG decoded natively by Qt's `QImage` (no Kitty `U=1` Unicode
+///   placeholders that Konsole does not implement).
+/// - Marks covered cells with `set_skip(true)` so Ratatui's buffer diff never overwrites the
+///   placed image on static frames.
+#[derive(Clone)]
+pub struct StatefulKonsoleIterm2 {
+    image: DynamicImage,
+    encoded: String,
+    encoded_size: (u16, u16),
+}
+
+impl StatefulKonsoleIterm2 {
+    pub fn new(image: DynamicImage) -> Self {
+        Self {
+            image,
+            encoded: String::new(),
+            encoded_size: (0, 0),
+        }
+    }
+
+    fn encode_for_cells(img: &DynamicImage, cols: u16, rows: u16) -> Option<String> {
+        if cols == 0 || rows == 0 || img.width() == 0 || img.height() == 0 {
+            return None;
+        }
+        let rgb = img.to_rgb8();
+        let mut jpg = Vec::with_capacity(16 * 1024);
+        JpegEncoder::new_with_quality(&mut jpg, 85)
+            .encode_image(&DynamicImage::ImageRgb8(rgb))
+            .ok()?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        Some(format!(
+            "\x1b]1337;File=inline=1;size={};width={cols};height={rows};preserveAspectRatio=0;doNotMoveCursor=1:{b64}\x07",
+            jpg.len(),
+        ))
+    }
+}
+
+impl StatefulProtocol for StatefulKonsoleIterm2 {
+    fn needs_resize(&mut self, _resize: &Resize, area: Rect) -> Option<Rect> {
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        if self.encoded.is_empty() || self.encoded_size != (area.width, area.height) {
+            Some(area)
+        } else {
+            None
+        }
+    }
+
+    fn resize_encode(&mut self, _resize: &Resize, _background_color: Option<Rgb<u8>>, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        if let Some(seq) = Self::encode_for_cells(&self.image, area.width, area.height) {
+            self.encoded = seq;
+            self.encoded_size = (area.width, area.height);
+        }
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer) {
+        if self.encoded.is_empty() || area.width == 0 || area.height == 0 {
+            return;
+        }
+        let render_w = self.encoded_size.0.min(area.width);
+        let render_h = self.encoded_size.1.min(area.height);
+        if render_w == 0 || render_h == 0 {
+            return;
+        }
+        if let Some(cell) = buf.cell_mut((area.x, area.y)) {
+            cell.set_symbol(&self.encoded);
+        }
+        for y in area.y..area.y.saturating_add(render_h) {
+            for x in area.x..area.x.saturating_add(render_w) {
+                if x == area.x && y == area.y {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_skip(true);
+                }
+            }
+        }
+    }
+}
+
 pub fn build_stateful_protocol(
     picker: &mut Picker,
     img: DynamicImage,
+    use_konsole_cell_iterm2: bool,
 ) -> Box<dyn StatefulProtocol> {
+    if use_konsole_cell_iterm2 {
+        return Box::new(StatefulKonsoleIterm2::new(img));
+    }
     let _id = next_kitty_id();
     picker.new_resize_protocol(img)
 }
@@ -244,6 +337,7 @@ pub fn render_embedded_image_preview(
     };
 
     let key = (cache_id.to_string(), fit_rect.width, fit_rect.height);
+    let use_konsole_hd = state.use_konsole_cell_iterm2;
     if !state.image_cache.contains_key(&key) {
         if let (Some(ref mut picker), Some(raw_img)) =
             (&mut state.picker, state.raw_thumbs.get(cache_id))
@@ -252,7 +346,7 @@ pub fn render_embedded_image_preview(
             let px_w = (fit_rect.width as u32 * fw.max(6) as u32).max(32);
             let px_h = (fit_rect.height as u32 * fh.max(12) as u32).max(32);
             let scaled = raw_img.resize(px_w, px_h, FilterType::Lanczos3);
-            let proto = build_stateful_protocol(picker, scaled);
+            let proto = build_stateful_protocol(picker, scaled, use_konsole_hd);
             state.image_cache.insert(key.clone(), proto);
             state.image_cache_order.push_back(key.clone());
         }
@@ -298,6 +392,7 @@ pub fn render_thumbnail_cover(
     };
 
     let key = (video_id.to_string(), fit_rect.width, fit_rect.height);
+    let use_konsole_hd = state.use_konsole_cell_iterm2;
     if state.image_cache.contains_key(&key) {
         // Refresh LRU position on cache hit
         if let Some(pos) = state.image_cache_order.iter().position(|k| k == &key) {
@@ -320,7 +415,7 @@ pub fn render_thumbnail_cover(
         let px_w = (fit_rect.width as u32 * fw.max(6) as u32).max(32);
         let px_h = (fit_rect.height as u32 * fh.max(12) as u32).max(32);
         let scaled = stylize_thumbnail(raw_img, thumb_style, px_w, px_h);
-        let proto = build_stateful_protocol(picker, scaled);
+        let proto = build_stateful_protocol(picker, scaled, use_konsole_hd);
         state.image_cache.insert(key.clone(), proto);
         state.image_cache_order.push_back(key.clone());
     }
@@ -673,5 +768,31 @@ mod tests {
         // RetroLoFi (96px quantized -> 480px nearest) has 5px wide flat horizontal blocks.
         let lofi_rgb = lofi.to_rgb8();
         assert_eq!(lofi_rgb.get_pixel(0, 100), lofi_rgb.get_pixel(2, 100));
+    }
+
+    #[test]
+    fn test_konsole_cell_locked_iterm2_protocol_format_and_skip_cells() {
+        let mut raw = image::RgbImage::new(64, 36);
+        for (x, y, p) in raw.enumerate_pixels_mut() {
+            *p = image::Rgb([(x * 3) as u8, (y * 6) as u8, 200]);
+        }
+        let mut proto = StatefulKonsoleIterm2::new(DynamicImage::ImageRgb8(raw));
+        let area = Rect::new(3, 2, 12, 5);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 10));
+
+        proto.resize_encode_render(&Resize::Fit(None), None, area, &mut buf);
+
+        let origin = buf.cell((3, 2)).unwrap().symbol();
+        assert!(origin.starts_with("\x1b]1337;File=inline=1;size="));
+        assert!(origin.contains(";width=12;height=5;preserveAspectRatio=0;doNotMoveCursor=1:"));
+        assert!(!origin.contains("px;"), "Konsole HD must use cell units, not px");
+        assert!(origin.ends_with('\x07'));
+        // Origin cell must not be skipped; covered neighbor cells must be skipped.
+        assert!(!buf.cell((3, 2)).unwrap().skip);
+        assert!(buf.cell((4, 2)).unwrap().skip);
+        assert!(buf.cell((14, 6)).unwrap().skip);
+        // Outside rect must stay untouched.
+        assert!(!buf.cell((2, 2)).unwrap().skip);
+        assert!(!buf.cell((15, 2)).unwrap().skip);
     }
 }

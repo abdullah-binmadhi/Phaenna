@@ -1962,6 +1962,19 @@ pub async fn dismiss_video(pool: &SqlitePool, video_id: &str, now: i64) -> Resul
     Ok(())
 }
 
+pub async fn undismiss_video(pool: &SqlitePool, video_id: &str) -> Result<()> {
+    let clean = video_id.trim_start_matches("RD").trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM dismissed_videos WHERE video_id = ?1 OR video_id = ?2")
+        .bind(video_id.trim())
+        .bind(clean)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn get_dismissed_video_ids(pool: &SqlitePool) -> Result<HashSet<String>> {
     let rows: Vec<(String,)> = sqlx::query_as("SELECT video_id FROM dismissed_videos")
         .fetch_all(pool)
@@ -1997,6 +2010,18 @@ pub async fn mute_channel(
     .execute(pool)
     .await?;
     Ok(key)
+}
+
+pub async fn unmute_channel_key(pool: &SqlitePool, channel_key: &str) -> Result<()> {
+    let trimmed = channel_key.trim();
+    if trimmed.is_empty() || trimmed == "name:" {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM muted_channels WHERE channel_key = ?1")
+        .bind(trimmed)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn get_muted_channel_keys(pool: &SqlitePool) -> Result<HashSet<String>> {

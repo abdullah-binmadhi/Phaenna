@@ -30,16 +30,31 @@ pub fn trim_version_line(raw: &str) -> String {
 }
 
 /// Side-effect-free terminal graphics protocol classification from environment variables.
+#[allow(clippy::too_many_arguments)]
 pub fn classify_graphics_protocol(
     term_env: &str,
     term_prog: Option<&str>,
     has_kitty_window_id: bool,
     has_wezterm_exec: bool,
+    konsole_version: Option<&str>,
+    konsole_dbus_session: Option<&str>,
     in_tmux: bool,
     in_screen: bool,
 ) -> &'static str {
     if in_tmux || in_screen {
         "Halfblocks (multiplexer)"
+    } else if crate::is_konsole_terminal(
+        konsole_version,
+        konsole_dbus_session,
+        term_prog,
+        in_tmux,
+        in_screen,
+    ) {
+        if crate::konsole_supports_hd_inline(konsole_version) {
+            "Konsole HD (iTerm2 Cell-Locked)"
+        } else {
+            "Konsole (Halfblocks — Konsole < 22.04)"
+        }
     } else if has_kitty_window_id
         || term_env.contains("kitty")
         || crate::should_force_ghostty_kitty(term_prog, Some(term_env), in_tmux, in_screen)
@@ -85,6 +100,8 @@ pub fn run_doctor() {
 
     let term_env = std::env::var("TERM").unwrap_or_else(|_| "unknown".to_string());
     let term_prog = std::env::var("TERM_PROGRAM").ok();
+    let konsole_ver = std::env::var("KONSOLE_VERSION").ok();
+    let konsole_dbus = std::env::var("KONSOLE_DBUS_SESSION").ok();
     let in_tmux = std::env::var_os("TMUX").is_some();
     let in_screen = std::env::var_os("STY").is_some();
     let proto_guess = classify_graphics_protocol(
@@ -92,6 +109,8 @@ pub fn run_doctor() {
         term_prog.as_deref(),
         std::env::var_os("KITTY_WINDOW_ID").is_some(),
         std::env::var_os("WEZTERM_EXECUTABLE").is_some(),
+        konsole_ver.as_deref(),
+        konsole_dbus.as_deref(),
         in_tmux,
         in_screen,
     );
@@ -103,11 +122,14 @@ pub fn run_doctor() {
     #[cfg(not(unix))]
     let cell_info = String::new();
 
-    let term_gfx = if let Some(ref tp) = term_prog {
-        format!("{proto_guess} ({cell_info}TERM={term_env}, TERM_PROGRAM={tp})")
-    } else {
-        format!("{proto_guess} ({cell_info}TERM={term_env})")
-    };
+    let mut env_parts = vec![format!("TERM={term_env}")];
+    if let Some(ref tp) = term_prog {
+        env_parts.push(format!("TERM_PROGRAM={tp}"));
+    }
+    if let Some(ref kv) = konsole_ver {
+        env_parts.push(format!("KONSOLE_VERSION={kv}"));
+    }
+    let term_gfx = format!("{proto_guess} ({cell_info}{})", env_parts.join(", "));
 
     let cfg_path = Config::config_path()
         .map(|p| p.display().to_string())
@@ -160,19 +182,31 @@ mod tests {
         );
 
         assert_eq!(
-            classify_graphics_protocol("xterm-kitty", None, true, false, false, false),
+            classify_graphics_protocol("xterm-kitty", None, true, false, None, None, false, false),
             "Kitty Graphics"
         );
         assert_eq!(
-            classify_graphics_protocol("xterm-256color", Some("ghostty"), false, false, false, false),
+            classify_graphics_protocol("xterm-256color", Some("ghostty"), false, false, None, None, false, false),
             "Kitty Graphics"
         );
         assert_eq!(
-            classify_graphics_protocol("xterm-256color", Some("iTerm.app"), false, false, false, false),
+            classify_graphics_protocol("xterm-256color", Some("iTerm.app"), false, false, None, None, false, false),
             "iTerm2 Inline Images"
         );
         assert_eq!(
-            classify_graphics_protocol("xterm-kitty", Some("kitty"), true, false, true, false),
+            classify_graphics_protocol("xterm-256color", None, false, false, Some("240802"), Some("/Sessions/1"), false, false),
+            "Konsole HD (iTerm2 Cell-Locked)"
+        );
+        assert_eq!(
+            classify_graphics_protocol("xterm-256color", None, false, false, Some("211203"), Some("/Sessions/1"), false, false),
+            "Konsole (Halfblocks — Konsole < 22.04)"
+        );
+        assert_eq!(
+            classify_graphics_protocol("xterm-256color", None, false, false, Some("240802"), Some("/Sessions/1"), true, false),
+            "Halfblocks (multiplexer)"
+        );
+        assert_eq!(
+            classify_graphics_protocol("xterm-kitty", Some("kitty"), true, false, None, None, true, false),
             "Halfblocks (multiplexer)"
         );
     }

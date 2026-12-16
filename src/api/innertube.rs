@@ -2481,6 +2481,20 @@ fn extract_video_from_shorts_lockup(sl: &serde_json::Value) -> Option<VideoItem>
         })
         .filter(|v| !v.is_empty());
 
+    let mut not_interested_token = None;
+    let mut dont_recommend_channel_token = None;
+    if let Some(menu_node) = sl
+        .get("menuOnTap")
+        .or_else(|| sl.get("menuButton"))
+        .or_else(|| sl.get("menu"))
+    {
+        collect_lockup_feedback_tokens(
+            menu_node,
+            &mut not_interested_token,
+            &mut dont_recommend_channel_token,
+        );
+    }
+
     Some(VideoItem {
         id: id.clone(),
         title,
@@ -2490,6 +2504,8 @@ fn extract_video_from_shorts_lockup(sl: &serde_json::Value) -> Option<VideoItem>
         webpage_url: Some(format!("https://www.youtube.com/shorts/{id}")),
         thumbnails,
         is_short_flag: true,
+        not_interested_token,
+        dont_recommend_channel_token,
         ..Default::default()
     })
 }
@@ -2505,6 +2521,7 @@ fn extract_video_from_reel_item(r: &serde_json::Value) -> Option<VideoItem> {
     let timestamp = published_text
         .as_deref()
         .and_then(|s| parse_relative_age_to_unix(s, now_unix_secs()));
+    let (not_interested_token, dont_recommend_channel_token) = extract_renderer_feedback_tokens(r);
     let thumbnails = r
         .pointer("/thumbnail/thumbnails")
         .and_then(|v| v.as_array())
@@ -2531,6 +2548,8 @@ fn extract_video_from_reel_item(r: &serde_json::Value) -> Option<VideoItem> {
         webpage_url: Some(format!("https://www.youtube.com/shorts/{id}")),
         thumbnails,
         is_short_flag: true,
+        not_interested_token,
+        dont_recommend_channel_token,
         ..Default::default()
     })
 }
