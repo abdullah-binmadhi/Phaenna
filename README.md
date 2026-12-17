@@ -125,15 +125,12 @@ curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Phaenna/main/inst
 > - **Already installed Phaenna using Option 1 above?** You do **not** need a package manager—Phaenna already updates itself automatically!
 > - **Want to switch from Option 1 to a package manager?** Delete the old standalone file first (`rm ~/.local/bin/phaenna` on macOS/Linux) so you don't have two copies on your computer, then run your package manager command below. **Your login, playlists, watch history, and settings are stored separately and stay 100% safe.**
 
-#### Arch Linux / CachyOS / EndeavourOS / Manjaro (AUR)
-*For Arch-based Linux users using `yay` or `paru` (automatically installs `mpv`, `yt-dlp`, `deno`, and `ffmpeg` too):*
+#### Arch Linux / CachyOS / EndeavourOS / Manjaro (AUR) *(Still in progress)*
+*AUR publishing is ready and waiting on `aur.archlinux.org` to re-open new account registrations. In the meantime, Arch users can install via **Cargo (`cargo binstall phaenna`)**, **Homebrew**, or **Option 1** above:*
 ```bash
-# Install once:
+# Coming soon once AUR registrations reopen:
 yay -S phaenna-bin
 # (or: paru -S phaenna-bin)
-
-# Updates automatically whenever you run:
-yay
 ```
 
 #### macOS & Linux (Homebrew)
