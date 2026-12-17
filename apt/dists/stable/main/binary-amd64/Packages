@@ -1,0 +1,20 @@
+Package: phaenna
+Version: 2.8.1
+Architecture: amd64
+Maintainer: Abdullah Binmadhi <abdullah-binmadhi@users.noreply.github.com>
+Installed-Size: 18179
+Depends: mpv, ffmpeg, ca-certificates
+Recommends: yt-dlp, curl
+Filename: pool/main/phaenna_2.8.1_amd64.deb
+Size: 8764986
+MD5sum: 035c7ae58ba6943163ae8e577327d836
+SHA1: 9b55171cdf22cf67b5884b4bf7c6519a36ff8376
+SHA256: 069d6d9443bfaef4f0c6538a776d86590aa6bb9dc625aec9917c34811639f518
+Section: video
+Priority: optional
+Homepage: https://github.com/abdullah-binmadhi/Phaenna
+Description: Phaenna — High-definition terminal YouTube & YouTube Music client
+ Fast, lightweight terminal YouTube & YouTube Music theatre powered by mpv,
+ with crisp thumbnails, SponsorBlock auto-skip, Karaoke mode, and proxy support.
+License: MIT
+
