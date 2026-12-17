@@ -384,6 +384,12 @@ enum Commands {
     },
     /// Run System Doctor runtime dependency diagnostic
     Doctor,
+    /// Check for or install the latest Phaenna update from the terminal
+    Update {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 pub(crate) fn now_unix() -> i64 {
@@ -461,6 +467,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         match cmd {
             Commands::Doctor => {
                 app::doctor::run_doctor();
+                return Ok(());
+            }
+            Commands::Update { check } => {
+                run_cli_update(&cfg, check).await?;
                 return Ok(());
             }
             Commands::Remote { port } => {
@@ -634,8 +644,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         state.overlay = ActiveOverlay::ModePicker;
     }
 
-    // 6. Optional non-blocking GitHub Releases check (supports SemVer & rolling main@sha)
-    if state.config.update.check_on_startup {
+    // 6. Optional non-blocking GitHub Releases check (supports SemVer & rolling main@sha).
+    // Guarded against immediate re-checks right after an automatic self-relaunch.
+    if state.config.update.check_on_startup && !services::updater::was_just_auto_relaunched() {
         spawn_update_check(
             &pool,
             &tx,
@@ -759,6 +770,33 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 state.log_studio_event("SLEEP", "Sleep timer elapsed — stopped playback");
                 state.show_toast("Sleep Timer expired — stopped playback");
                 needs_redraw = true;
+            }
+        }
+
+        if state.deferred_auto_relaunch
+            && !state.is_busy_for_auto_relaunch()
+            && state.overlay == ActiveOverlay::None
+        {
+            state.deferred_auto_relaunch = false;
+            state.auto_relaunch_at = Some(Instant::now() + Duration::from_millis(1300));
+            if let Some(ref ver) = state.update_completed_version {
+                state.update_status = Some(format!(
+                    "Updated to {} — relaunching Phaenna automatically...",
+                    ver
+                ));
+                state.show_toast(format!(
+                    "◈ Relaunching Phaenna into {}... ([Esc] to cancel)",
+                    ver
+                ));
+            }
+            needs_redraw = true;
+        }
+        if let Some(deadline) = state.auto_relaunch_at {
+            if Instant::now() >= deadline {
+                state.auto_relaunch_at = None;
+                state.should_relaunch = true;
+                state.should_quit = true;
+                break;
             }
         }
 
@@ -1098,6 +1136,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         }
 
         let is_animating = state.toast.is_some()
+            || state.auto_relaunch_at.is_some()
             || state.has_live_ipc()
             || state.terminal_video.active
             || !state.loading_feeds.is_empty()
@@ -1250,9 +1289,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let _ = terminal.show_cursor();
     drop(terminal);
 
-    // Flush SQLite WAL cleanly with a hard bound, then exit immediately so background
-    // `spawn_blocking` / LAN remote / HTTP tasks cannot hang `#[tokio::main]` shutdown.
+    // Release local listeners (proxy bridge / LAN remote) and flush SQLite WAL cleanly
+    // before exiting or seamlessly exec-relaunching into the updated binary.
+    drop(socks_bridge);
+    state.remote_handle.take();
     let _ = tokio::time::timeout(Duration::from_millis(300), pool.close()).await;
+    if state.should_relaunch {
+        services::updater::relaunch_current_binary();
+    }
     std::process::exit(0);
 }
 
@@ -4090,14 +4134,18 @@ async fn handle_app_message(
             state.is_checking_update = false;
             if let Some(info) = update_opt {
                 let new_ver = info.latest_version.clone();
-                let is_brew = info.is_homebrew;
-                if is_brew {
+                let is_external = info.is_externally_managed();
+                if is_external {
+                    let hint = info
+                        .external_upgrade_hint()
+                        .unwrap_or_else(|| format!("Phaenna {new_ver} available! Press [U]"));
                     state.available_update = Some(info.clone());
-                    if was_checking {
+                    if was_checking || state.overlay == ActiveOverlay::None {
                         state.open_update_modal(info);
-                    } else {
-                        state.show_toast(format!("Phaenna {new_ver} available: brew upgrade phaenna"));
+                    } else if state.overlay == ActiveOverlay::ModePicker {
+                        state.update_modal_pending = true;
                     }
+                    state.show_toast(format!("Phaenna {new_ver} available — {hint}"));
                 } else if state.config.update.auto_install && !was_checking {
                     state.is_updating = true;
                     state.available_update = Some(info.clone());
@@ -4111,6 +4159,8 @@ async fn handle_app_message(
                     state.available_update = Some(info.clone());
                     if state.overlay == ActiveOverlay::None || was_checking {
                         state.open_update_modal(info);
+                    } else if state.overlay == ActiveOverlay::ModePicker {
+                        state.update_modal_pending = true;
                     }
                     state.show_toast(format!("Update {new_ver} available! Press [U]"));
                 }
@@ -4136,7 +4186,6 @@ async fn handle_app_message(
             state.is_updating = false;
             state.update_progress = 100.0;
             state.update_completed_version = Some(ver.clone());
-            state.update_status = Some(format!("Updated to {} — press [Enter] to exit!", ver));
             let notes = state
                 .available_update
                 .as_ref()
@@ -4152,8 +4201,42 @@ async fn handle_app_message(
                 new_version: ver.clone(),
                 simple_notes: notes,
             });
-            state.overlay = ActiveOverlay::Update;
-            state.show_toast(format!("Phaenna updated to {}! Press [Enter] to relaunch.", ver));
+            if state.config.update.auto_install {
+                if state.is_busy_for_auto_relaunch() {
+                    state.deferred_auto_relaunch = true;
+                    state.auto_relaunch_at = None;
+                    state.update_status = Some(format!(
+                        "Updated to {} — will relaunch automatically when playback ends!",
+                        ver
+                    ));
+                    state.show_toast(format!(
+                        "◈ Phaenna updated to {}! Will relaunch automatically when playback ends (or press [U]).",
+                        ver
+                    ));
+                } else {
+                    state.deferred_auto_relaunch = false;
+                    state.auto_relaunch_at = Some(Instant::now() + Duration::from_millis(1300));
+                    state.update_status = Some(format!(
+                        "Updated to {} — relaunching Phaenna automatically...",
+                        ver
+                    ));
+                    state.overlay = ActiveOverlay::Update;
+                    state.show_toast(format!(
+                        "◈ Phaenna updated to {}! Relaunching automatically... ([Esc] to cancel)",
+                        ver
+                    ));
+                }
+            } else {
+                state.update_status = Some(format!(
+                    "Updated to {} — press [Enter] to relaunch!",
+                    ver
+                ));
+                state.overlay = ActiveOverlay::Update;
+                state.show_toast(format!(
+                    "Phaenna updated to {}! Press [Enter] to relaunch.",
+                    ver
+                ));
+            }
         }
         AppMessage::UpdateFailed(err) => {
             state.is_updating = false;
@@ -4843,6 +4926,92 @@ async fn toggle_video_vote(
     }
 }
 
+async fn run_cli_update(cfg: &Config, check_only: bool) -> anyhow::Result<()> {
+    let channel = services::updater::detect_install_channel();
+    let exe_path = services::updater::current_executable_display_path();
+    println!(
+        "Phaenna v{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        short_sha(env!("PHAENNA_GIT_SHA"))
+    );
+    println!("  Install Channel : {}", channel.label());
+    println!("  Executable      : {}", exe_path);
+
+    let (client, _, proxy_warn) = services::proxy::build_http_clients(&cfg.proxy);
+    if let Some(warn) = proxy_warn {
+        eprintln!("  Proxy warning   : {warn}");
+    }
+    println!("Checking GitHub Releases for updates...");
+
+    let info = match check_for_updates(&client).await {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            println!("Phaenna is already up to date.");
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("Update check failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "\nUpdate available: {}  ->  {}",
+        info.current_version, info.latest_version
+    );
+    if !info.simple_notes.is_empty() {
+        println!("\nWhat's New:");
+        for note in info.simple_notes.iter().take(6) {
+            println!("  • {note}");
+        }
+    }
+
+    if info.is_externally_managed() {
+        if let Some(hint) = info.external_upgrade_hint() {
+            println!("\n{hint}");
+        }
+        return Ok(());
+    }
+
+    if check_only {
+        println!("\nRun `phaenna update` to download and install this update.");
+        return Ok(());
+    }
+
+    println!("\nDownloading {}...", info.asset_name);
+    let (tx, mut rx) = mpsc::channel::<AppMessage>(32);
+    let progress_task = tokio::spawn(async move {
+        let mut last_line = String::new();
+        while let Some(msg) = rx.recv().await {
+            if let AppMessage::UpdateProgress(pct, status) = msg {
+                let line = format!("  [{pct:5.1}%] {status}");
+                if line != last_line {
+                    println!("{line}");
+                    last_line = line;
+                }
+            }
+        }
+    });
+
+    let res = services::updater::download_and_install_update(&client, &info, &tx).await;
+    drop(tx);
+    let _ = progress_task.await;
+
+    match res {
+        Ok(()) => {
+            println!(
+                "\nPhaenna updated to {}! Launch `phaenna` to enjoy the new version.",
+                info.latest_version
+            );
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("\nUpdate failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn spawn_update_check(
     pool: &SqlitePool,
     tx: &mpsc::Sender<AppMessage>,
@@ -4872,7 +5041,7 @@ fn spawn_update_check(
             Ok(update_opt) => {
                 let _ = mark_synced(&pool_u, "update_check", now).await;
                 if let Some(ref info) = update_opt {
-                    if auto_install && !info.is_homebrew {
+                    if auto_install && !info.is_externally_managed() {
                         spawn_self_update(client_u.clone(), info.clone(), tx_u.clone());
                     }
                 }
@@ -15476,8 +15645,9 @@ async fn handle_mouse_event(
                     state.config.ui_mode_chosen = true;
                     let _ = state.config.save();
                     sync_ui_mode_to_live_player(state);
-                    state.overlay = ActiveOverlay::None;
-                    state.show_toast("Sprout Mode enabled! Switch anytime in Settings [s].");
+                    state.dismiss_mode_picker(Some(
+                        "Sprout Mode enabled! Switch anytime in Settings [s].".to_string(),
+                    ));
                     return true;
                 }
                 if state.mode_picker_hitboxes[1].is_some_and(in_rect) {
@@ -15485,8 +15655,9 @@ async fn handle_mouse_event(
                     state.config.ui_mode_chosen = true;
                     let _ = state.config.save();
                     sync_ui_mode_to_live_player(state);
-                    state.overlay = ActiveOverlay::None;
-                    state.show_toast("Savage Mode enabled! Switch anytime in Settings [s].");
+                    state.dismiss_mode_picker(Some(
+                        "Savage Mode enabled! Switch anytime in Settings [s].".to_string(),
+                    ));
                     return true;
                 }
             }
@@ -20028,7 +20199,7 @@ async fn handle_overlay_key(
                     | KeyCode::Char('U')
                     | KeyCode::Char('y')
                     | KeyCode::Char('Y') => {
-                        if !info.is_homebrew && !state.is_updating {
+                        if !info.is_externally_managed() && !state.is_updating {
                             state.is_updating = true;
                             state.update_modal_phase =
                                 Some(crate::state::UpdateModalPhase::Downloading {
@@ -20040,7 +20211,7 @@ async fn handle_overlay_key(
                         }
                     }
                     KeyCode::Char('b') | KeyCode::Char('B') => {
-                        if !info.is_homebrew && !state.is_updating {
+                        if !info.is_externally_managed() && !state.is_updating {
                             state.is_updating = true;
                             spawn_self_update(client.clone(), info.clone(), tx.clone());
                             state.close_update_modal();
@@ -20069,11 +20240,26 @@ async fn handle_overlay_key(
                     }
                 }
                 Some(crate::state::UpdateModalPhase::RestartRequired { .. }) => match code {
-                    KeyCode::Enter | KeyCode::Char('q') => {
+                    KeyCode::Enter => {
+                        state.auto_relaunch_at = None;
+                        state.deferred_auto_relaunch = false;
+                        state.should_relaunch = true;
+                        state.should_quit = true;
+                    }
+                    KeyCode::Char('q') => {
+                        state.auto_relaunch_at = None;
+                        state.deferred_auto_relaunch = false;
+                        state.should_relaunch = false;
                         state.should_quit = true;
                     }
                     KeyCode::Esc | KeyCode::Char('U') => {
+                        let had_auto = state.auto_relaunch_at.is_some() || state.deferred_auto_relaunch;
                         state.close_update_modal();
+                        if had_auto {
+                            state.show_toast(
+                                "Auto-relaunch cancelled — press [U] -> [Enter] anytime to relaunch.",
+                            );
+                        }
                     }
                     _ => {}
                 },
@@ -20107,17 +20293,22 @@ async fn handle_overlay_key(
                     }
                     KeyCode::Enter => {
                         if state.update_completed_version.is_some() {
+                            state.auto_relaunch_at = None;
+                            state.deferred_auto_relaunch = false;
+                            state.should_relaunch = true;
                             state.should_quit = true;
                         } else if !state.is_updating {
                             if let Some(info) = state.available_update.clone() {
-                                state.is_updating = true;
-                                state.update_modal_phase =
-                                    Some(crate::state::UpdateModalPhase::Downloading {
-                                        info: Some(info.clone()),
-                                        progress_pct: 0.0,
-                                        speed: "Connecting...".to_string(),
-                                    });
-                                spawn_self_update(client.clone(), info, tx.clone());
+                                if !info.is_externally_managed() {
+                                    state.is_updating = true;
+                                    state.update_modal_phase =
+                                        Some(crate::state::UpdateModalPhase::Downloading {
+                                            info: Some(info.clone()),
+                                            progress_pct: 0.0,
+                                            speed: "Connecting...".to_string(),
+                                        });
+                                    spawn_self_update(client.clone(), info, tx.clone());
+                                }
                             }
                         }
                     }
@@ -20158,16 +20349,18 @@ async fn handle_overlay_key(
                 state.config.ui_mode_chosen = true;
                 let _ = state.config.save();
                 sync_ui_mode_to_live_player(state);
-                state.overlay = ActiveOverlay::None;
-                state.show_toast("Sprout Mode enabled! Switch anytime in Settings [s].");
+                state.dismiss_mode_picker(Some(
+                    "Sprout Mode enabled! Switch anytime in Settings [s].".to_string(),
+                ));
             }
             KeyCode::Char('2') => {
                 state.config.ui_mode = crate::config::UiMode::Pro;
                 state.config.ui_mode_chosen = true;
                 let _ = state.config.save();
                 sync_ui_mode_to_live_player(state);
-                state.overlay = ActiveOverlay::None;
-                state.show_toast("Savage Mode enabled! Switch anytime in Settings [s].");
+                state.dismiss_mode_picker(Some(
+                    "Savage Mode enabled! Switch anytime in Settings [s].".to_string(),
+                ));
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 state.config.ui_mode = if state.mode_picker_lite {
@@ -20178,16 +20371,16 @@ async fn handle_overlay_key(
                 state.config.ui_mode_chosen = true;
                 let _ = state.config.save();
                 sync_ui_mode_to_live_player(state);
-                state.overlay = ActiveOverlay::None;
-                state.show_toast(format!(
+                let mode_toast = format!(
                     "{} Mode enabled! Switch anytime in Settings [s].",
                     state.config.ui_mode.label()
-                ));
+                );
+                state.dismiss_mode_picker(Some(mode_toast));
             }
             KeyCode::Esc => {
                 state.config.ui_mode_chosen = true;
                 let _ = state.config.save();
-                state.overlay = ActiveOverlay::None;
+                state.dismiss_mode_picker(None);
             }
             _ => {}
         },

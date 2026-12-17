@@ -138,11 +138,15 @@ pub fn run_doctor() {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
 
+    let install_channel = crate::services::updater::detect_install_channel();
+    let exe_path = crate::services::updater::current_executable_display_path();
+
     println!(
         "Phaenna v{} ({})",
         crate::services::updater::short_version(),
         env!("PHAENNA_GIT_SHA")
     );
+    println!("  Install  : {} ({})", install_channel.label(), exe_path);
     println!("  mpv      : {mpv_ver}");
     println!("  yt-dlp   : {ytdlp_ver}");
     println!("  deno     : {deno_ver}");

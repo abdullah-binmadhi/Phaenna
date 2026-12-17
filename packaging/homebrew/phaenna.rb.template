@@ -1,0 +1,46 @@
+class Phaenna < Formula
+  desc "High-definition terminal YouTube & YouTube Music client with mpv playback"
+  homepage "https://github.com/abdullah-binmadhi/Phaenna"
+  version "__VERSION__"
+  license "MIT"
+
+  depends_on "deno"
+  depends_on "ffmpeg"
+  depends_on "mpv"
+  depends_on "yt-dlp"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/abdullah-binmadhi/Phaenna/releases/download/v__VERSION__/phaenna-macos-aarch64"
+      sha256 "__SHA256_MACOS_AARCH64__"
+    end
+    on_intel do
+      url "https://github.com/abdullah-binmadhi/Phaenna/releases/download/v__VERSION__/phaenna-macos-x86_64"
+      sha256 "__SHA256_MACOS_X86_64__"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/abdullah-binmadhi/Phaenna/releases/download/v__VERSION__/phaenna-linux-aarch64"
+      sha256 "__SHA256_LINUX_AARCH64__"
+    end
+    on_intel do
+      url "https://github.com/abdullah-binmadhi/Phaenna/releases/download/v__VERSION__/phaenna-linux-x86_64"
+      sha256 "__SHA256_LINUX_X86_64__"
+    end
+  end
+
+  def install
+    binary = if OS.mac?
+      Hardware::CPU.arm? ? "phaenna-macos-aarch64" : "phaenna-macos-x86_64"
+    else
+      Hardware::CPU.arm? ? "phaenna-linux-aarch64" : "phaenna-linux-x86_64"
+    end
+    bin.install binary => "phaenna"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/phaenna --version")
+  end
+end

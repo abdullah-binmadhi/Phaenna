@@ -5,7 +5,7 @@
           | | * | |           |  __/|  _  |/ ___ \| |___| |\  | |\  |/ ___ \
      ---  '-\---/-'  ---      |_|   |_| |_/_/   \_\_____|_| \_|_| \_/_/   \_\
        /   /  |  \   \
-          '   |   '         Fast, Ad-Free YouTube & Music App  |  v2.5
+          '   |   '         Fast, Ad-Free YouTube & Music App  |  v2.8
 ```
 
 **Phaenna** is a fast, lightweight YouTube and YouTube Music app that runs right inside your terminal—with crisp thumbnails, sharper video quality, automatic ad & sponsor skipping, built-in Karaoke mode, and a fraction of the memory a web browser uses.
@@ -47,65 +47,151 @@ https://github.com/user-attachments/assets/5bd339eb-e127-4a01-97a5-e6269d898e5f
 - **Built-in YouTube Music & Karaoke:** Browse your Music home feed, playlists, albums, and artists with a 10-band Equalizer and 18 sound presets—plus a full-screen **Karaoke Mode** with large, word-by-word synced lyrics and vocal reduction.
 - **Right-Click Everything:** Right-click any video, song, album, or sidebar playlist for instant actions—*Play Now*, *Play Next*, *Add to Karaoke*, *Subscribe*, *Not Interested*, *Create / Rename / Delete Playlists*, and more.
 - **Live Comments Over Video:** Open full multi-page YouTube comments right over your video, expand replies, translate comments, post replies, and refresh the newest comments anytime.
-- **Handy Extras Built In:** Safe Google Sign-In, Watch History & Continue Watching sync, Offline Downloads, 7-Day Upload Calendar, Personal Watch Stats, Mobile Phone Remote (QR code), Smart TV Casting, and 1-click self-updates.
+- **Handy Extras Built In:** Safe Google Sign-In, Watch History & Continue Watching sync, Offline Downloads, 7-Day Upload Calendar, Personal Watch Stats, Mobile Phone Remote (QR code), Smart TV Casting, and hands-free automatic updates.
 
 ---
 
 ## Installation & Updates
 
-### macOS & Linux
+### Which Way Should I Install?
 
-#### First-Time Install — Pick a Terminal *(Important)*
-> **Why this matters:** Standard built-in terminals make video thumbnails and album covers look blurry or pixelated. Installing **Ghostty** or **Kitty** gives you razor-sharp artwork, smooth scrolling, and clean transparent backgrounds.
+Pick **one** of the two methods below—both give you the exact same Phaenna experience:
 
-Each command below installs your chosen terminal along with Phaenna and its media player tools (`mpv`, `yt-dlp`, `deno`, `ffmpeg`) automatically.
+| Method | Who Is It For? | How Updates Work |
+| :--- | :--- | :--- |
+| **[Option 1: All-In-One Installer](#option-1--all-in-one-installer-easiest--recommended-for-most-people)** | **Most people & first-time users.** Installs a sharp modern terminal, video player tools, and Phaenna in one step. | **Automatic inside Phaenna.** Phaenna downloads updates and restarts itself for you—nothing to run. |
+| **[Option 2: Package Manager](#option-2--package-managers-for-users-who-prefer-system-updaters)** | **Users who already have a terminal** and prefer installing & updating all their apps together with `brew`, `yay`, `apt`, `scoop`, or `cargo`. | **Automatic with your system updater.** Phaenna updates whenever you update the rest of your computer. |
 
-**Option A — Install with Ghostty:**
+---
+
+### Option 1 — All-In-One Installer *(Easiest — Recommended for Most People)*
+
+> **Why terminal choice matters:** Standard built-in terminals make video thumbnails and album covers look blurry or pixelated. **Ghostty**, **Kitty**, or **KDE Konsole** (macOS/Linux) and **WezTerm**, **Rio**, or **Windows Terminal** (Windows) give you razor-sharp artwork and smooth scrolling.
+
+#### macOS & Linux
+
+Each command below installs your chosen terminal, the required video/audio tools (`mpv`, `yt-dlp`, `deno`, `ffmpeg`), and Phaenna automatically:
+
+**Install with Ghostty:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Phaenna/main/install.sh | bash -s -- --terminal ghostty
 ```
 
-**Option B — Install with Kitty:**
+**Install with Kitty:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Phaenna/main/install.sh | bash -s -- --terminal kitty
 ```
 
-#### Update Phaenna *(Already Have a Terminal)*
-Updates Phaenna and its media tools without reinstalling a terminal:
+**Already have a terminal you like (Konsole, Ghostty, Kitty, WezTerm)?**
+Installs Phaenna and its media tools without touching your terminal:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Phaenna/main/install.sh | bash -s -- --no-terminal
 ```
 
----
+#### Windows 10 / 11 (PowerShell)
 
-### Windows 10 / 11 (PowerShell)
-
-#### First-Time Install — Pick a Terminal *(Important)*
-> **Why this matters:** The classic Windows Command Prompt cannot display sharp video thumbnails or album covers. Pick any of these three modern Windows terminals for crisp artwork and smooth performance:
+> **Why this matters:** Classic Windows Command Prompt cannot display sharp video thumbnails. Pick one of these modern terminals for crisp artwork:
 > - **WezTerm** — Fast, GPU-powered, sharp thumbnails and rich customization.
-> - **Rio** — Ultra-fast modern terminal with crisp artwork (the closest Windows sibling to Ghostty/Kitty).
-> - **Windows Terminal** — Microsoft's modern terminal with built-in image support and zero setup friction.
+> - **Rio** — Ultra-fast modern terminal with crisp artwork (closest Windows sibling to Ghostty/Kitty).
+> - **Windows Terminal** — Microsoft's modern terminal with zero setup friction.
 
-**Option A — Install with WezTerm:**
+**Install with WezTerm:**
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Phaenna/main/install.ps1))) -Terminal wezterm
 ```
 
-**Option B — Install with Rio:**
+**Install with Rio:**
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Phaenna/main/install.ps1))) -Terminal rio
 ```
 
-**Option C — Install with Windows Terminal:**
+**Install with Windows Terminal:**
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Phaenna/main/install.ps1))) -Terminal wt
 ```
 
-#### Update Phaenna *(Already Have a Terminal)*
-Updates Phaenna and its media tools without touching your terminal:
+**Already have a modern terminal?**
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/abdullah-binmadhi/Phaenna/main/install.ps1))) -NoTerminal
 ```
+
+---
+
+### Option 2 — Package Managers *(For Users Who Prefer System Updaters)*
+
+**Who is this for?** Choose this option if you **already have a terminal** (like Konsole, Kitty, Ghostty, WezTerm, or Windows Terminal) and want your computer's app manager to handle installing, updating, and uninstalling Phaenna alongside all your other apps.
+
+> **Important:** A package manager only updates apps that *it* installed.
+> - **Already installed Phaenna using Option 1 above?** You do **not** need a package manager—Phaenna already updates itself automatically!
+> - **Want to switch from Option 1 to a package manager?** Delete the old standalone file first (`rm ~/.local/bin/phaenna` on macOS/Linux) so you don't have two copies on your computer, then run your package manager command below. **Your login, playlists, watch history, and settings are stored separately and stay 100% safe.**
+
+#### Arch Linux / CachyOS / EndeavourOS / Manjaro (AUR)
+*For Arch-based Linux users using `yay` or `paru` (automatically installs `mpv`, `yt-dlp`, `deno`, and `ffmpeg` too):*
+```bash
+# Install once:
+yay -S phaenna-bin
+# (or: paru -S phaenna-bin)
+
+# Updates automatically whenever you run:
+yay
+```
+
+#### macOS & Linux (Homebrew)
+*For Mac or Linux users who manage apps with Homebrew (automatically installs `mpv`, `yt-dlp`, `deno`, and `ffmpeg` too):*
+```bash
+# Install once:
+brew install abdullah-binmadhi/phaenna/phaenna
+
+# Update anytime with:
+brew upgrade phaenna
+```
+
+#### Debian / Ubuntu / Linux Mint / Pop!_OS (APT)
+*For Debian & Ubuntu users who want Phaenna updated by `sudo apt upgrade`:*
+```bash
+# Add Phaenna's repository once:
+curl -fsSL https://abdullah-binmadhi.github.io/Phaenna/apt/phaenna.gpg | sudo tee /usr/share/keyrings/phaenna.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/phaenna.gpg] https://abdullah-binmadhi.github.io/Phaenna/apt stable main" | sudo tee /etc/apt/sources.list.d/phaenna.list >/dev/null
+
+# Install once:
+sudo apt update && sudo apt install phaenna
+
+# Updates automatically whenever you run:
+sudo apt update && sudo apt upgrade
+```
+*(Standalone `.deb` and Fedora/openSUSE `.rpm` installers are also attached to every versioned GitHub Release.)*
+
+#### Windows (Scoop)
+*For Windows users who manage terminal apps with Scoop:*
+```powershell
+# Install once:
+scoop bucket add phaenna https://github.com/abdullah-binmadhi/Phaenna
+scoop install phaenna
+
+# Update anytime with:
+scoop update phaenna
+```
+
+#### Rust / Cargo (`crates.io` & `cargo-binstall`)
+*For Rust users who prefer installing tools through Cargo:*
+```bash
+# Fast install (downloads ready-made app in ~2 seconds):
+cargo binstall phaenna
+
+# Or build from source:
+cargo install phaenna
+```
+
+---
+
+### How Updates Work
+
+- **Installed with Option 1 (All-In-One Installer):** You don't have to do anything! Whenever a new version comes out, Phaenna automatically downloads it, verifies it, and **restarts itself into the new version** inside your same terminal window. If you are watching a video, listening to Music, or downloading, Phaenna waits politely until you finish before restarting.
+  - Press **`[U]`** anytime inside Phaenna to check update status and read what's new.
+  - Open **Settings (`s`) → Auto-Update Mode** to switch between **Auto-Install** *(default)*, **Notify Me**, or **Disabled**.
+  - You can also run **`phaenna update`** from any terminal to check or install updates manually.
+- **Installed with Option 2 (Package Manager):** Just update your computer normally (`yay`, `brew upgrade`, `sudo apt upgrade`, `scoop update`, or `cargo install`). Phaenna automatically detects your package manager and shows the matching update command inside the app instead of trying to overwrite system files.
+- **Not sure which install method you're using?** Run **`phaenna doctor`** in your terminal to see your active install method and check that all media tools are ready.
 
 ---
 

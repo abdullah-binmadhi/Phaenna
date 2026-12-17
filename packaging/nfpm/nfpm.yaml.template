@@ -1,0 +1,43 @@
+name: phaenna
+arch: __ARCH__
+platform: linux
+version: __VERSION__
+section: video
+priority: optional
+maintainer: Abdullah Binmadhi <abdullah-binmadhi@users.noreply.github.com>
+description: |
+  Phaenna — High-definition terminal YouTube & YouTube Music client
+  Fast, lightweight terminal YouTube & YouTube Music theatre powered by mpv,
+  with crisp thumbnails, SponsorBlock auto-skip, Karaoke mode, and proxy support.
+vendor: Abdullah Binmadhi
+homepage: https://github.com/abdullah-binmadhi/Phaenna
+license: MIT
+
+overrides:
+  deb:
+    depends:
+      - mpv
+      - ffmpeg
+      - ca-certificates
+    recommends:
+      - yt-dlp
+      - curl
+  rpm:
+    depends:
+      - mpv
+      - ffmpeg
+      - yt-dlp
+
+contents:
+  - src: __BINARY_PATH__
+    dst: /usr/bin/phaenna
+    file_info:
+      mode: 0755
+  - src: __LICENSE_PATH__
+    dst: /usr/share/doc/phaenna/copyright
+    file_info:
+      mode: 0644
+  - src: __README_PATH__
+    dst: /usr/share/doc/phaenna/README.md
+    file_info:
+      mode: 0644

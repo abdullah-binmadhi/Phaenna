@@ -991,7 +991,7 @@ impl Default for CastConfig {
 pub struct UpdateConfig {
     #[serde(default = "default_true")]
     pub check_on_startup: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_install: bool,
     #[serde(default)]
     pub check_interval: u64,
@@ -1001,7 +1001,7 @@ impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
             check_on_startup: true,
-            auto_install: false,
+            auto_install: true,
             check_interval: 0,
         }
     }

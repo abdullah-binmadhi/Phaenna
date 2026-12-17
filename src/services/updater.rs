@@ -63,16 +63,98 @@ pub struct GitHubRelease {
     pub assets: Vec<ReleaseAsset>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum InstallChannel {
+    #[default]
+    Standalone,
+    Cargo,
+    Homebrew,
+    Pacman,
+    Apt,
+    Dnf,
+    Scoop,
+    Nix,
+    SystemReadOnly,
+}
+
+impl InstallChannel {
+    /// Returns true when the binary is managed by an external package manager or non-writable system path
+    /// and should not be overwritten in-place by Phaenna's self-updater.
+    pub fn is_externally_managed(self) -> bool {
+        !matches!(self, Self::Standalone | Self::Cargo)
+    }
+
+    /// Standalone GitHub Releases installs receive both SemVer tags and rolling `main@sha` updates.
+    /// Package-manager and Cargo installs only publish clean SemVer releases, so rolling commits are ignored.
+    pub fn allows_rolling_updates(self) -> bool {
+        matches!(self, Self::Standalone)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standalone => "Standalone",
+            Self::Cargo => "Cargo (crates.io)",
+            Self::Homebrew => "Homebrew",
+            Self::Pacman => "Arch / AUR",
+            Self::Apt => "Debian / APT",
+            Self::Dnf => "Fedora / RPM",
+            Self::Scoop => "Windows Scoop",
+            Self::Nix => "Nix",
+            Self::SystemReadOnly => "System Package",
+        }
+    }
+
+    pub fn upgrade_command(self) -> Option<&'static str> {
+        match self {
+            Self::Homebrew => Some("brew upgrade phaenna"),
+            Self::Pacman => Some("yay -Syu phaenna-bin  (or: paru -Syu phaenna-bin)"),
+            Self::Apt => Some("sudo apt update && sudo apt upgrade"),
+            Self::Dnf => Some("sudo dnf upgrade phaenna"),
+            Self::Scoop => Some("scoop update phaenna"),
+            Self::Nix => Some("nix profile upgrade phaenna"),
+            Self::SystemReadOnly => Some("Update via your system package manager or install script"),
+            Self::Standalone | Self::Cargo => None,
+        }
+    }
+
+    pub fn upgrade_banner(self) -> Option<String> {
+        let cmd = self.upgrade_command()?;
+        Some(format!("Managed by {} — run: {cmd}", self.label()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: String,
     pub download_url: String,
     pub asset_name: String,
+    #[serde(default)]
+    pub sha256sums_url: Option<String>,
     pub release_notes: Option<String>,
     #[serde(default)]
     pub simple_notes: Vec<String>,
     pub is_homebrew: bool,
+    #[serde(default)]
+    pub install_channel: InstallChannel,
+}
+
+impl UpdateInfo {
+    pub fn effective_channel(&self) -> InstallChannel {
+        if self.is_homebrew && self.install_channel == InstallChannel::Standalone {
+            InstallChannel::Homebrew
+        } else {
+            self.install_channel
+        }
+    }
+
+    pub fn is_externally_managed(&self) -> bool {
+        self.effective_channel().is_externally_managed()
+    }
+
+    pub fn external_upgrade_hint(&self) -> Option<String> {
+        self.effective_channel().upgrade_banner()
+    }
 }
 
 /// Persisted state tracking the last seen build SHA/version and any pending Post-Update "What's New" popup.
@@ -87,6 +169,10 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] v2.8.0 — Automatic Updates & Instant Relaunch: Phaenna now downloads, verifies, installs, and automatically restarts itself inside your same terminal window whenever a new version is ready—no commands to re-type! If you are watching a video, playing Music, or downloading, Phaenna finishes quietly in the background and waits until you are done before restarting. How to use: Works automatically by default! Press [U] anytime to check status, or open Settings [s] -> Auto-Update Mode to switch between Auto-Install, Notify Me, or Disabled.",
+    "[NEW] v2.8.0 — Official Package Manager Support (AUR, Homebrew, APT, Cargo & Scoop): Prefer updating all your apps together with one system command? Phaenna is now built to publish automatically to Arch AUR, Homebrew, Debian/Ubuntu APT, Fedora/openSUSE RPM, Cargo, and Windows Scoop—and automatically detects how you installed it so it shows your matching update command. How to use: Check the Installation & Updates guide on our GitHub README to install via your system's package manager, or run phaenna doctor in your terminal to see your active install method.",
+    "[IMPROVED] v2.8.0 — Which Update Method Should I Pick?: Installed Phaenna using the normal installer? You are all set—Phaenna already updates and restarts itself automatically with zero extra steps. Prefer managing all your apps through your computer's own updater (yay, brew, apt, cargo, or scoop)? Install Phaenna through that package manager instead so it updates alongside your system. How to use: Keeping the normal installer requires no action—just enjoy automatic updates. To switch to a package manager later, delete the old standalone file first (rm ~/.local/bin/phaenna on Mac/Linux), then install once from your package manager; all your settings, login, playlists, and watch history stay completely safe.",
+    "[FIXED] v2.8.0 — Reliable Startup Updates & Verified Downloads: Fixed a startup issue where the Sprout / Savage mode screen could hide update alerts, added a new phaenna update terminal command, and added automatic SHA256 checksum verification to every in-app update before installing.",
     "[NEW] v2.7.2 — Native KDE Konsole Integration & Terminal Graphics Selector: Phaenna now automatically detects KDE Konsole (and Yakuake) and renders crisp, cell-locked HD thumbnails without garbled placeholder characters, HiDPI scaling drift, or ghost images when scrolling or opening menus — plus clean in-terminal video playback. How to use: Just launch Phaenna in Konsole (works automatically!), or open Settings [s] -> Terminal Graphics to switch live between Auto, Kitty, Konsole / iTerm2, Sixel, or Half-Block anytime.",
     "[NEW] v2.7.2 — One-Key Home & Shorts Feed Cleanup ([x], [X] & [u] Undo): Instantly dismiss unwanted recommendations or silence a channel right from your Home Feed or Shorts without opening a menu, synced with YouTube and saved locally. How to use: Select any video in Home or Shorts and press [x] for Not Interested (hides that video), [X] (Shift+x) to remove the video and stop recommending its channel, or [u] to instantly undo your last hide.",
     "[NEW] v2.7.1 — Automatic Sharpness & 4K Upscaling Setup: Removed the old broken 4K pack and replaced it with a faster, lighter picture-enhancement pack that installs itself quietly in the background after you update. 1080p videos look crisper on big screens, and 4K videos look sharper on laptop screens — with zero manual setup needed.",
@@ -106,8 +192,8 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str, &str)] = &[
     (
         "@DrozdMensch",
-        "v2.6 & v2.7.2",
-        "Suggested the built-in SOCKS5/HTTP Proxy & Tunnel for Phaenna + mpv (v2.6) and came back to request native KDE Konsole integration — inspiring v2.7.2's cell-locked Konsole HD graphics renderer, ghost-free redraws, and live Terminal Graphics selector!",
+        "v2.6, v2.7.2 & v2.8.0",
+        "Three-time contributor! Suggested the built-in SOCKS5/HTTP Proxy & Tunnel (v2.6), inspired native KDE Konsole HD graphics (v2.7.2), and pushed for official system package repositories (Issue #12) — bringing automated AUR, Homebrew, crates.io, APT & Scoop distribution plus hardened package-aware auto-updates to v2.8.0!",
     ),
     (
         "@Liferenko",
@@ -657,15 +743,120 @@ fn resolved_current_exe() -> Option<PathBuf> {
     Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
+pub fn current_executable_display_path() -> String {
+    resolved_current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 pub fn is_homebrew_binary_path(path: &Path) -> bool {
     let norm = path.to_string_lossy().replace('\\', "/");
     norm.contains("/Cellar/") || norm.contains("/Caskroom/")
 }
 
-pub fn is_homebrew_install() -> bool {
-    resolved_current_exe()
-        .map(|p| is_homebrew_binary_path(&p))
-        .unwrap_or(false)
+/// Pure, side-effect-free path classification for well-known package manager install roots.
+pub fn classify_install_channel_by_path(path: &Path) -> Option<InstallChannel> {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if is_homebrew_binary_path(path) {
+        return Some(InstallChannel::Homebrew);
+    }
+    if norm.starts_with("/nix/store/") || norm.contains("/.nix-profile/") {
+        return Some(InstallChannel::Nix);
+    }
+    if lower.contains("/scoop/apps/phaenna/") || lower.contains("/scoop/shims/") {
+        return Some(InstallChannel::Scoop);
+    }
+    if lower.contains("/.cargo/bin/") {
+        return Some(InstallChannel::Cargo);
+    }
+    None
+}
+
+pub fn is_system_binary_prefix(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let norm = path.to_string_lossy();
+        norm.starts_with("/usr/bin/")
+            || norm.starts_with("/usr/local/bin/")
+            || norm.starts_with("/bin/")
+            || norm.starts_with("/opt/")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn probe_unix_package_owner(path: &Path) -> Option<InstallChannel> {
+    use std::process::{Command, Stdio};
+    let probes: &[(&str, &[&str], InstallChannel)] = &[
+        ("/usr/bin/pacman", &["-Qo"], InstallChannel::Pacman),
+        ("/usr/bin/dpkg", &["-S"], InstallChannel::Apt),
+        ("/usr/bin/rpm", &["-qf"], InstallChannel::Dnf),
+    ];
+    for (bin, args, channel) in probes {
+        if !Path::new(bin).is_file() {
+            continue;
+        }
+        let ok = Command::new(bin)
+            .args(*args)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(*channel);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".phaenna-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Detect how the currently running `phaenna` executable was installed (cached for process lifetime).
+/// Uses pure path checks first; only probes OS package databases when running from a system prefix.
+pub fn detect_install_channel() -> InstallChannel {
+    static CACHED: std::sync::OnceLock<InstallChannel> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Some(exe) = resolved_current_exe() else {
+            return InstallChannel::Standalone;
+        };
+        if let Some(ch) = classify_install_channel_by_path(&exe) {
+            return ch;
+        }
+        #[cfg(unix)]
+        if is_system_binary_prefix(&exe) {
+            if let Some(ch) = probe_unix_package_owner(&exe) {
+                return ch;
+            }
+            if let Some(parent) = exe.parent() {
+                if !is_dir_writable(parent) {
+                    return InstallChannel::SystemReadOnly;
+                }
+            }
+        }
+        InstallChannel::Standalone
+    })
 }
 
 /// Git SHA baked in at compile time (`build.rs`), or `"unknown"`.
@@ -732,13 +923,33 @@ pub fn evaluate_release_update(
     local_sha: &str,
     local_ts: i64,
 ) -> Option<UpdateInfo> {
+    evaluate_release_update_for_channel(
+        release,
+        current_version,
+        local_sha,
+        local_ts,
+        detect_install_channel(),
+    )
+}
+
+/// Channel-aware update evaluator.
+/// Package-manager and Cargo installs only trigger on newer SemVer tags so users never get
+/// false-positive alerts for same-SemVer `-rolling` commits not yet published to external repos.
+pub fn evaluate_release_update_for_channel(
+    release: GitHubRelease,
+    current_version: &str,
+    local_sha: &str,
+    local_ts: i64,
+    channel: InstallChannel,
+) -> Option<UpdateInfo> {
     let semver_newer = is_newer_version(current_version, &release.tag_name);
     let is_rolling = release.tag_name.ends_with("-rolling") || release.tag_name == "latest";
     let remote_sha = extract_release_sha(release.body.as_deref());
     let remote_ts = extract_release_timestamp(release.body.as_deref()).unwrap_or(0);
 
     let semver_not_older = !is_newer_version(&release.tag_name, current_version);
-    let rolling_sha_newer = is_rolling
+    let rolling_sha_newer = channel.allows_rolling_updates()
+        && is_rolling
         && semver_not_older
         && local_sha != "unknown"
         && matches!(
@@ -771,6 +982,11 @@ pub fn evaluate_release_update(
         .assets
         .iter()
         .find(|a| a.name == target && a.size >= MIN_BINARY_BYTES)?;
+    let sha256sums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
 
     let cleaned_notes = clean_release_notes(release.body);
     let simple_notes = cleaned_notes
@@ -783,10 +999,59 @@ pub fn evaluate_release_update(
         latest_version: display_latest,
         download_url: asset.browser_download_url.clone(),
         asset_name: asset.name.clone(),
+        sha256sums_url,
         release_notes: cleaned_notes,
         simple_notes,
-        is_homebrew: is_homebrew_install(),
+        is_homebrew: channel == InstallChannel::Homebrew,
+        install_channel: channel,
     })
+}
+
+/// Parse a `SHA256SUMS.txt` body (`<hex>  <filename>` or `<hex> *<filename>`) for a specific asset.
+pub fn parse_sha256sum_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts
+            .next()?
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        if file == asset_name
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Compute lowercase hex SHA256 digest of a file on disk using streaming reads.
+pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 pub async fn check_for_updates(client: &reqwest::Client) -> Result<Option<UpdateInfo>> {
@@ -1046,10 +1311,11 @@ async fn download_and_install_inner(
     info: &UpdateInfo,
     tx: &Sender<AppMessage>,
 ) -> Result<()> {
-    if info.is_homebrew {
-        return Err(AppError::Player(
-            "Homebrew install detected: run `brew upgrade phaenna`.".to_string(),
-        ));
+    if info.is_externally_managed() {
+        let hint = info
+            .external_upgrade_hint()
+            .unwrap_or_else(|| "Update via your system package manager.".to_string());
+        return Err(AppError::Player(hint));
     }
 
     let exe_path = resolved_current_exe()
@@ -1083,6 +1349,41 @@ async fn download_and_install_inner(
                 "Downloaded asset `{}` is not a valid native executable; aborting update",
                 info.asset_name
             )));
+        }
+    }
+
+    if let Some(ref sums_url) = info.sha256sums_url {
+        let _ = tx
+            .send(AppMessage::UpdateProgress(
+                95.5,
+                "Verifying SHA256 checksum...".to_string(),
+            ))
+            .await;
+        if let Ok(resp) = dl_client
+            .get(sums_url)
+            .header("User-Agent", USER_AGENT)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(sums_text) = resp.text().await {
+                    if let Some(expected) =
+                        parse_sha256sum_for_asset(&sums_text, &info.asset_name)
+                    {
+                        let actual = sha256_file_hex(&tmp_path).map_err(AppError::Io)?;
+                        if actual != expected {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            return Err(AppError::Http(format!(
+                                "SHA256 checksum mismatch for `{}` (expected {}…, got {}…); aborting update",
+                                info.asset_name,
+                                &expected[..12],
+                                &actual[..12]
+                            )));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1137,6 +1438,15 @@ async fn download_and_install_inner(
     Ok(())
 }
 
+pub async fn download_and_install_update(
+    client: &reqwest::Client,
+    info: &UpdateInfo,
+    tx: &Sender<AppMessage>,
+) -> Result<()> {
+    record_pending_post_update_welcome(info);
+    download_and_install_inner(client, info, tx).await
+}
+
 pub fn spawn_self_update(client: reqwest::Client, info: UpdateInfo, tx: Sender<AppMessage>) {
     record_pending_post_update_welcome(&info);
     tokio::spawn(async move {
@@ -1150,6 +1460,63 @@ pub fn spawn_self_update(client: reqwest::Client, info: UpdateInfo, tx: Sender<A
             }
         }
     });
+}
+
+/// Environment guard set when Phaenna auto-relaunches itself after applying an update,
+/// preventing any chance of an infinite restart loop on the freshly launched process.
+pub const AUTO_RELAUNCH_GUARD_ENV: &str = "PHAENNA_AUTO_RELAUNCHED";
+
+pub fn was_just_auto_relaunched() -> bool {
+    std::env::var(AUTO_RELAUNCH_GUARD_ENV).as_deref() == Ok("1")
+}
+
+/// Cleanly relaunch the updated `phaenna` executable inside the same terminal window,
+/// preserving the user's original CLI flags without requiring them to re-type `phaenna`.
+pub fn relaunch_current_binary() -> ! {
+    let exe = resolved_current_exe().or_else(|| std::env::current_exe().ok());
+    let Some(exe_path) = exe else {
+        eprintln!("Phaenna updated successfully! Please run `phaenna` to launch the new version.");
+        std::process::exit(0);
+    };
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut cmd = std::process::Command::new(&exe_path);
+    cmd.args(&args).env(AUTO_RELAUNCH_GUARD_ENV, "1");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        eprintln!(
+            "Phaenna updated, but automatic relaunch failed ({err}). Run `phaenna` to launch the new version."
+        );
+        std::process::exit(0);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        match cmd
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+        {
+            Ok(status) => std::process::exit(status.code().unwrap_or(0)),
+            Err(err) => {
+                eprintln!(
+                    "Phaenna updated, but automatic relaunch failed ({err}). Run `phaenna` to launch the new version."
+                );
+                std::process::exit(0);
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cmd.status();
+        std::process::exit(0);
+    }
 }
 
 /// Clean up leftover temporary update files or `.exe.old` backups from previous updates.
@@ -1274,9 +1641,11 @@ mod tests {
             latest_version: "main@2222222".to_string(),
             download_url: "https://example.com/phaenna".to_string(),
             asset_name: "phaenna-linux-x86_64".to_string(),
+            sha256sums_url: None,
             release_notes: Some(raw.to_string()),
             simple_notes: notes.clone(),
             is_homebrew: false,
+            install_channel: InstallChannel::Standalone,
         };
         record_pending_post_update_welcome_at(&tmp, &info).unwrap();
         let welcome = check_or_take_post_update_welcome_at(&tmp, "1.0.0", "2222222").unwrap();
@@ -1317,18 +1686,137 @@ Automated build for commit `abcdef1`: chore: release";
             ]
         );
 
-        // Verify v2.7.2 notes prepend on top of existing v2.7.1 + v2.6.0 notes and repeat shoutouts exist.
+        // Verify v2.8.0 notes prepend on top of existing v2.7.2 + v2.7.1 + v2.6.0 notes and repeat shoutouts exist.
         let current_notes = default_current_release_notes();
-        assert!(current_notes.len() >= 12);
-        assert!(current_notes[0].contains("v2.7.2") && current_notes[0].contains("Konsole"));
-        assert!(current_notes[1].contains("v2.7.2") && current_notes[1].contains("[x]"));
+        assert!(current_notes.len() >= 16);
+        assert!(current_notes[0].contains("v2.8.0") && current_notes[0].contains("Instant Relaunch"));
+        assert!(current_notes[1].contains("v2.8.0") && current_notes[1].contains("AUR"));
+        assert!(current_notes[2].contains("v2.8.0") && current_notes[2].contains("Which Update Method Should I Pick?"));
+        assert!(!current_notes[2].contains('`'));
+        assert!(current_notes[3].contains("v2.8.0") && current_notes[3].contains("SHA256"));
+        assert!(current_notes.iter().any(|n| n.contains("v2.7.2") && n.contains("Konsole")));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.1")));
         assert!(current_notes.iter().any(|n| n.contains("Built-In Proxy & Tunnel")));
         assert!(COMMUNITY_SHOUTOUTS
             .iter()
-            .any(|(name, ver, _)| *name == "@DrozdMensch" && ver.contains("v2.7.2")));
+            .any(|(name, ver, _)| *name == "@DrozdMensch" && ver.contains("v2.8.0")));
         assert!(COMMUNITY_SHOUTOUTS
             .iter()
             .any(|(name, ver, _)| *name == "@Liferenko" && ver.contains("v2.7.2")));
+    }
+
+    #[test]
+    fn test_install_channel_classification_and_rolling_suppression() {
+        assert_eq!(
+            classify_install_channel_by_path(Path::new("/opt/homebrew/Cellar/phaenna/2.8.0/bin/phaenna")),
+            Some(InstallChannel::Homebrew)
+        );
+        assert_eq!(
+            classify_install_channel_by_path(Path::new("/nix/store/abc123-phaenna-2.8.0/bin/phaenna")),
+            Some(InstallChannel::Nix)
+        );
+        assert_eq!(
+            classify_install_channel_by_path(Path::new(
+                r"C:\Users\alice\scoop\apps\phaenna\current\phaenna.exe"
+            )),
+            Some(InstallChannel::Scoop)
+        );
+        assert_eq!(
+            classify_install_channel_by_path(Path::new("/home/alice/.cargo/bin/phaenna")),
+            Some(InstallChannel::Cargo)
+        );
+        assert_eq!(
+            classify_install_channel_by_path(Path::new("/home/alice/.local/bin/phaenna")),
+            None
+        );
+
+        assert!(!InstallChannel::Standalone.is_externally_managed());
+        assert!(!InstallChannel::Cargo.is_externally_managed());
+        assert!(InstallChannel::Pacman.is_externally_managed());
+        assert!(InstallChannel::Apt.is_externally_managed());
+        assert!(InstallChannel::Homebrew.is_externally_managed());
+        assert!(InstallChannel::Scoop.is_externally_managed());
+        assert!(InstallChannel::Pacman
+            .upgrade_banner()
+            .unwrap()
+            .contains("yay -Syu phaenna-bin"));
+        assert!(InstallChannel::Scoop
+            .upgrade_banner()
+            .unwrap()
+            .contains("scoop update phaenna"));
+
+        // Package-manager installs ignore same-SemVer rolling commits, but still receive real SemVer upgrades.
+        let rolling_body = "<!-- phaenna-sha:abcdef1234567890abcdef1234567890abcdef12 -->\n<!-- phaenna-ts:2000 -->\nAutomated build";
+        let mk_rel = |tag: &str| GitHubRelease {
+            tag_name: tag.to_string(),
+            name: Some(tag.to_string()),
+            body: Some(rolling_body.to_string()),
+            html_url: "https://github.com/abdullah-binmadhi/Phaenna/releases".to_string(),
+            assets: vec![
+                ReleaseAsset {
+                    name: target_asset_name().to_string(),
+                    browser_download_url: "https://example.com/phaenna".to_string(),
+                    size: 16_000_000,
+                },
+                ReleaseAsset {
+                    name: "SHA256SUMS.txt".to_string(),
+                    browser_download_url: "https://example.com/SHA256SUMS.txt".to_string(),
+                    size: 400,
+                },
+            ],
+        };
+
+        assert!(evaluate_release_update_for_channel(
+            mk_rel("v2.8.0-rolling"),
+            "2.8.0",
+            "1111111222222233333334444444555555566666",
+            1500,
+            InstallChannel::Pacman,
+        )
+        .is_none());
+        assert!(evaluate_release_update_for_channel(
+            mk_rel("v2.8.0-rolling"),
+            "2.8.0",
+            "1111111222222233333334444444555555566666",
+            1500,
+            InstallChannel::Cargo,
+        )
+        .is_none());
+        let semver_up = evaluate_release_update_for_channel(
+            mk_rel("v2.9.0"),
+            "2.8.0",
+            "1111111222222233333334444444555555566666",
+            1500,
+            InstallChannel::Pacman,
+        )
+        .unwrap();
+        assert_eq!(semver_up.install_channel, InstallChannel::Pacman);
+        assert_eq!(
+            semver_up.sha256sums_url.as_deref(),
+            Some("https://example.com/SHA256SUMS.txt")
+        );
+    }
+
+    #[test]
+    fn test_sha256sum_parsing_and_file_hashing() {
+        let sample = "\
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  phaenna-linux-x86_64
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *./phaenna-windows-x86_64.exe
+";
+        assert_eq!(
+            parse_sha256sum_for_asset(sample, "phaenna-linux-x86_64").as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(
+            parse_sha256sum_for_asset(sample, "phaenna-windows-x86_64.exe").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(parse_sha256sum_for_asset(sample, "missing"), None);
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(
+            sha256_file_hex(tmp.path()).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 }

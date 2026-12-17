@@ -89,6 +89,10 @@ jobs:
     name: create-release
     needs: build
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_semver_tag: ${{ steps.meta.outputs.is_semver_tag }}
     steps:
       - name: checkout
         uses: actions/checkout@v4
@@ -109,8 +113,17 @@ jobs:
           short_sha="${GITHUB_SHA::7}"
           pkg_ver=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           commit_msg=$(git log -1 --pretty=%s "${{ github.sha }}" || echo "Latest main build")
+          is_semver_tag="false"
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+            release_name="Phaenna ${release_tag}"
+            is_semver_tag="true"
+            if [[ "${release_tag}" != "v${pkg_ver}" ]]; then
+              echo "::error::Tag ${release_tag} does not match Cargo.toml version ${pkg_ver}"
+              exit 1
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             release_tag="${GITHUB_REF_NAME}"
             release_name="Phaenna ${release_tag}"
           else
@@ -125,15 +138,58 @@ jobs:
           {
             echo "tag=$release_tag"
             echo "name=$release_name"
+            echo "version=$pkg_ver"
+            echo "is_semver_tag=$is_semver_tag"
             echo "commit_ts=$commit_ts"
             echo "short_sha=$short_sha"
             echo "commit_msg=$commit_msg"
           } >> "$GITHUB_OUTPUT"
 
-      - name: generate sha256 checksums
+      - name: generate binary sha256 checksums
         shell: bash
         run: |
           (cd artifacts && sha256sum phaenna-* > SHA256SUMS.txt)
+
+      - name: render packaging manifests and validate
+        shell: bash
+        run: |
+          python3 scripts/packaging/render_manifests.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --checksums artifacts/SHA256SUMS.txt \
+            --repo-root . \
+            --artifacts-dir artifacts \
+            --out-dir dist-packaging
+          bash -n dist-packaging/aur/PKGBUILD
+
+      - name: build deb and rpm packages with nfpm
+        if: steps.meta.outputs.is_semver_tag == 'true'
+        shell: bash
+        run: |
+          NFPM_VER="2.41.1"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          ver="${{ steps.meta.outputs.version }}"
+          /tmp/nfpm package --config dist-packaging/nfpm/nfpm-amd64.yaml --packager deb --target "artifacts/phaenna_${ver}_amd64.deb"
+          /tmp/nfpm package --config dist-packaging/nfpm/nfpm-arm64.yaml --packager deb --target "artifacts/phaenna_${ver}_arm64.deb"
+          /tmp/nfpm package --config dist-packaging/nfpm/nfpm-amd64.yaml --packager rpm --target "artifacts/phaenna_${ver}_x86_64.rpm"
+          /tmp/nfpm package --config dist-packaging/nfpm/nfpm-arm64.yaml --packager rpm --target "artifacts/phaenna_${ver}_aarch64.rpm"
+          (cd artifacts && sha256sum phaenna-* phaenna_*.deb phaenna_*.rpm > SHA256SUMS.txt)
+
+      - name: upload packaging manifests artifact
+        if: steps.meta.outputs.is_semver_tag == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaging-manifests
+          path: dist-packaging
+          retention-days: 7
+
+      - name: upload deb packages artifact
+        if: steps.meta.outputs.is_semver_tag == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-packages
+          path: artifacts/*.deb
+          retention-days: 7
 
       - name: generate release body
         shell: bash
@@ -178,3 +234,224 @@ jobs:
           draft: false
           make_latest: true
           generate_release_notes: true
+
+  publish-crates:
+    name: publish-crates-io
+    needs: release
+    if: needs.release.outputs.is_semver_tag == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN not configured; skipping crates.io publish (see docs/PACKAGING_SETUP.md)."
+            exit 0
+          fi
+          cargo publish --locked
+
+  publish-aur:
+    name: publish-aur
+    needs: release
+    if: needs.release.outputs.is_semver_tag == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: download packaging manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: packaging-manifests
+          path: dist-packaging
+
+      - name: push PKGBUILD and .SRCINFO to AUR (phaenna-bin)
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ vars.AUR_USERNAME || 'abdullah-binmadhi' }}
+          AUR_EMAIL: ${{ vars.AUR_EMAIL || 'abdullah-binmadhi@users.noreply.github.com' }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY not configured; skipping AUR publish (see docs/PACKAGING_SETUP.md)."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_aur -o IdentitiesOnly=yes"
+
+          git clone ssh://aur@aur.archlinux.org/phaenna-bin.git aur-repo
+          cd aur-repo
+          git checkout -B master
+          cp ../dist-packaging/aur/PKGBUILD PKGBUILD
+          cp ../dist-packaging/aur/.SRCINFO .SRCINFO
+          git config user.name "$AUR_USERNAME"
+          git config user.email "$AUR_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package already up to date."
+            exit 0
+          fi
+          git commit -m "Update phaenna-bin to v${VERSION}"
+          git push -u origin master
+
+  publish-homebrew:
+    name: publish-homebrew-tap
+    needs: release
+    if: needs.release.outputs.is_semver_tag == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: download packaging manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: packaging-manifests
+          path: dist-packaging
+
+      - name: push Formula/phaenna.rb to Homebrew tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'abdullah-binmadhi/homebrew-phaenna' }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap publish (see docs/PACKAGING_SETUP.md)."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp dist-packaging/homebrew/Formula/phaenna.rb tap-repo/Formula/phaenna.rb
+          cd tap-repo
+          if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+            git checkout -B main
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/phaenna.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date."
+            exit 0
+          fi
+          git commit -m "phaenna ${VERSION}"
+          git push -u origin HEAD
+
+  publish-apt:
+    name: publish-apt-repo
+    needs: release
+    if: needs.release.outputs.is_semver_tag == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: download deb packages
+        uses: actions/download-artifact@v4
+        with:
+          name: deb-packages
+          path: deb-packages
+
+      - name: publish signed APT repo to gh-pages
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "::notice::APT_GPG_PRIVATE_KEY not configured; skipping signed APT repo publish (see docs/PACKAGING_SETUP.md)."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils gnupg
+
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "sec" { print $5; exit }')
+
+          git init apt-pages
+          cd apt-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages
+            git checkout -B gh-pages origin/gh-pages
+          else
+            git checkout --orphan gh-pages
+          fi
+
+          mkdir -p apt/pool/main apt/dists/stable/main/binary-amd64 apt/dists/stable/main/binary-arm64
+          cp ../deb-packages/*.deb apt/pool/main/
+          gpg --armor --export "$KEY_ID" > apt/phaenna.gpg.asc
+          gpg --export "$KEY_ID" > apt/phaenna.gpg
+
+          (
+            cd apt
+            dpkg-scanpackages --multiversion --arch amd64 pool/main > dists/stable/main/binary-amd64/Packages
+            gzip -k -f dists/stable/main/binary-amd64/Packages
+            dpkg-scanpackages --multiversion --arch arm64 pool/main > dists/stable/main/binary-arm64/Packages
+            gzip -k -f dists/stable/main/binary-arm64/Packages
+
+            apt-ftparchive \
+              -o APT::FTPArchive::Release::Origin="Phaenna" \
+              -o APT::FTPArchive::Release::Label="Phaenna" \
+              -o APT::FTPArchive::Release::Suite="stable" \
+              -o APT::FTPArchive::Release::Codename="stable" \
+              -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+              -o APT::FTPArchive::Release::Components="main" \
+              release dists/stable > dists/stable/Release
+
+            GPG_ARGS=(--batch --yes --pinentry-mode loopback --local-user "$KEY_ID")
+            if [ -n "$APT_GPG_PASSPHRASE" ]; then
+              GPG_ARGS+=(--passphrase "$APT_GPG_PASSPHRASE")
+            fi
+            gpg "${GPG_ARGS[@]}" --detach-sign --armor -o dists/stable/Release.gpg dists/stable/Release
+            gpg "${GPG_ARGS[@]}" --clearsign -o dists/stable/InRelease dists/stable/Release
+          )
+
+          touch .nojekyll
+          git add -A
+          if git diff --cached --quiet; then
+            echo "APT repo already up to date."
+            exit 0
+          fi
+          git commit -m "chore(apt): publish phaenna v${VERSION}"
+          git push origin gh-pages
+
+  publish-scoop:
+    name: publish-scoop-bucket
+    needs: release
+    if: needs.release.outputs.is_semver_tag == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: download packaging manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: packaging-manifests
+          path: dist-packaging
+
+      - name: update bucket/phaenna.json
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          mkdir -p bucket
+          cp dist-packaging/scoop/phaenna.json bucket/phaenna.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/phaenna.json
+          if git diff --cached --quiet; then
+            echo "Scoop manifest already up to date."
+            exit 0
+          fi
+          git commit -m "chore(scoop): update phaenna to v${VERSION} [skip ci]"
+          git push origin main

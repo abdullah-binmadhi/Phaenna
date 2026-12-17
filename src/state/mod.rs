@@ -2345,9 +2345,13 @@ pub struct AppState {
     pub top_whats_new_hitbox: Option<Rect>,
     pub yielded_fullscreen_window: Option<(String, i32)>,
     pub should_quit: bool,
+    pub should_relaunch: bool,
+    pub auto_relaunch_at: Option<Instant>,
+    pub deferred_auto_relaunch: bool,
     pub quit_confirm_yes: bool,
     pub mode_picker_lite: bool,
     pub mode_picker_pending: bool,
+    pub update_modal_pending: bool,
     pub mode_picker_hitboxes: [Option<Rect>; 2],
 
     // Toast & focused-card stock-ticker marquee
@@ -2646,9 +2650,13 @@ impl AppState {
             top_whats_new_hitbox: None,
             yielded_fullscreen_window: None,
             should_quit: false,
+            should_relaunch: false,
+            auto_relaunch_at: None,
+            deferred_auto_relaunch: false,
             quit_confirm_yes: false,
             mode_picker_lite: true,
             mode_picker_pending: false,
+            update_modal_pending: false,
             mode_picker_hitboxes: [None, None],
 
             toast: None,
@@ -2861,6 +2869,8 @@ impl AppState {
 
     pub fn close_update_modal(&mut self) {
         self.update_modal_phase = None;
+        self.auto_relaunch_at = None;
+        self.deferred_auto_relaunch = false;
         if self.overlay == ActiveOverlay::Update {
             if self.mode_picker_pending {
                 self.mode_picker_pending = false;
@@ -2870,6 +2880,31 @@ impl AppState {
                 self.overlay = ActiveOverlay::None;
             }
             self.kitty_flush_needed = true;
+        }
+    }
+
+    /// Returns true if media playback, in-terminal video, or an offline download is active
+    /// so hands-free auto-relaunch waits politely instead of interrupting the user.
+    pub fn is_busy_for_auto_relaunch(&self) -> bool {
+        self.active_playback_video_id.is_some()
+            || self.has_live_ipc()
+            || self.terminal_video.active
+            || self.active_download.is_some()
+            || !self.download_queue.is_empty()
+    }
+
+    pub fn dismiss_mode_picker(&mut self, toast: Option<String>) {
+        self.overlay = ActiveOverlay::None;
+        self.kitty_flush_needed = true;
+        if self.update_modal_pending {
+            self.update_modal_pending = false;
+            if let Some(info) = self.available_update.clone() {
+                self.open_update_modal(info);
+                return;
+            }
+        }
+        if let Some(msg) = toast {
+            self.show_toast(msg);
         }
     }
 

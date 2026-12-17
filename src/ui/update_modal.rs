@@ -515,7 +515,15 @@ pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
             ref new_version,
             ref simple_notes,
         }) => {
-            render_restart_required(frame, inner, new_version, simple_notes, border_color, scroll);
+            render_restart_required(
+                frame,
+                inner,
+                new_version,
+                simple_notes,
+                border_color,
+                scroll,
+                state.auto_relaunch_at.is_some(),
+            );
         }
         Some(UpdateModalPhase::PostUpdateWelcome {
             ref version_label,
@@ -605,10 +613,13 @@ fn render_available(
         chunks[2],
     );
 
-    let action_line = if info.is_homebrew {
+    let action_line = if info.is_externally_managed() {
+        let hint = info
+            .external_upgrade_hint()
+            .unwrap_or_else(|| "Update via your system package manager.".to_string());
         Line::from(Span::styled(
-            "Run 'brew upgrade phaenna' in your terminal to update.",
-            Style::default().fg(Color::Rgb(200, 200, 220)),
+            hint,
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
         ))
     } else {
         Line::from(vec![
@@ -734,6 +745,7 @@ fn render_restart_required(
     simple_notes: &[String],
     accent: Color,
     scroll: u16,
+    auto_relaunching: bool,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -744,9 +756,14 @@ fn render_restart_required(
         ])
         .split(area);
 
+    let header = if auto_relaunching {
+        format!("◈ Phaenna updated to {new_version} — relaunching automatically...")
+    } else {
+        format!("◈ Phaenna has been updated to {new_version} and is ready!")
+    };
     frame.render_widget(
         Paragraph::new(vec![Line::from(Span::styled(
-            format!("◈ Phaenna has been updated to {new_version} and is ready!"),
+            header,
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         ))])
         .alignment(Alignment::Center),
@@ -771,19 +788,21 @@ fn render_restart_required(
         chunks[1],
     );
 
+    let (primary_lbl, secondary_lbl) = if auto_relaunching {
+        (" [Enter] Relaunch Now ", " [Esc] Cancel & Continue Session ")
+    } else {
+        (" [Enter] Relaunch Phaenna ", " [Esc] Continue Session ")
+    };
     frame.render_widget(
         Paragraph::new(vec![Line::from(vec![
             Span::styled(
-                " [ Exit to Relaunch ] ",
+                primary_lbl,
                 Style::default()
                     .fg(EMERALD)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("    "),
-            Span::styled(
-                " [ Continue Session ] ",
-                Style::default().fg(Color::Rgb(160, 160, 180)),
-            ),
+            Span::styled(secondary_lbl, Style::default().fg(Color::Rgb(160, 160, 180))),
         ])])
         .alignment(Alignment::Center),
         chunks[2],
@@ -926,17 +945,20 @@ fn render_idle_status(
 
     render_tab_bar(frame, chunks[0], active_tab, &mut state.update_modal_tab_hitboxes);
 
+    let channel_label = crate::services::updater::detect_install_channel().label();
     let status_text = if state.is_checking_update {
         format!(
-            "Checking GitHub Releases... Running v{} ({})",
+            "Checking GitHub Releases... Running v{} ({}) · {}",
             env!("CARGO_PKG_VERSION"),
-            short_sha(env!("PHAENNA_GIT_SHA"))
+            short_sha(env!("PHAENNA_GIT_SHA")),
+            channel_label
         )
     } else {
         format!(
-            "You are running Phaenna v{} ({}). Here is what changed recently:",
+            "You are running Phaenna v{} ({}) · {}. Here is what changed recently:",
             env!("CARGO_PKG_VERSION"),
-            short_sha(env!("PHAENNA_GIT_SHA"))
+            short_sha(env!("PHAENNA_GIT_SHA")),
+            channel_label
         )
     };
     frame.render_widget(
@@ -982,12 +1004,14 @@ mod tests {
             latest_version: "main@abcdef1".to_string(),
             download_url: "https://example.com/phaenna".to_string(),
             asset_name: "phaenna-linux-x86_64".to_string(),
+            sha256sums_url: None,
             release_notes: Some("Automated build for commit `abcdef1`: feat: add eq presets".to_string()),
             simple_notes: vec![
                 "[NEW] Added 18 audiophile equalizer profiles. How to use: Press 'e' in Music.".to_string(),
                 "[FIXED] Videos now open cleanly in front of fullscreen terminals.".to_string(),
             ],
             is_homebrew: false,
+            install_channel: crate::services::updater::InstallChannel::Standalone,
         };
 
         st.open_update_modal(info.clone());
@@ -1056,6 +1080,43 @@ mod tests {
             .collect();
         assert!(mac_text.contains("Preview 1/4"));
         assert!(mac_text.contains("Terminal Graphics"));
+
+        // Verify externally managed channels show their native package-manager command and ModePicker dismissal opens queued update modal.
+        let mut aur_info = info.clone();
+        aur_info.install_channel = crate::services::updater::InstallChannel::Pacman;
+        st.overlay = ActiveOverlay::ModePicker;
+        st.available_update = Some(aur_info.clone());
+        st.update_modal_pending = true;
+        st.dismiss_mode_picker(Some("Sprout Mode enabled!".to_string()));
+        assert_eq!(st.overlay, ActiveOverlay::Update);
+        assert!(!st.update_modal_pending);
+        term.draw(|f| render_update_modal(f, &mut st)).unwrap();
+        let aur_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(aur_text.contains("yay -Syu phaenna-bin"));
+        assert!(!aur_text.contains("[ Update Now ]"));
+
+        // Verify hands-free auto-update default, busy-playback deferral check, and auto-relaunch modal UI.
+        assert!(Config::default().update.auto_install);
+        assert!(!st.is_busy_for_auto_relaunch());
+        st.active_playback_video_id = Some("dQw4w9WgXcQ".to_string());
+        assert!(st.is_busy_for_auto_relaunch());
+        st.active_playback_video_id = None;
+
+        st.auto_relaunch_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        st.update_modal_phase = Some(UpdateModalPhase::RestartRequired {
+            new_version: "v2.8.0".to_string(),
+            simple_notes: default_current_release_notes(),
+        });
+        st.overlay = ActiveOverlay::Update;
+        term.draw(|f| render_update_modal(f, &mut st)).unwrap();
+        let relaunch_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(relaunch_text.contains("relaunching automatically"));
+        assert!(relaunch_text.contains("Relaunch Now"));
+
+        // Dismissing cancels armed auto-relaunch cleanly.
+        st.close_update_modal();
+        assert!(st.auto_relaunch_at.is_none());
+        assert!(!st.deferred_auto_relaunch);
     }
 
     #[test]

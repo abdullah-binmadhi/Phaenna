@@ -1,6 +1,6 @@
 [package]
 name = "phaenna"
-version = "2.7.2"
+version = "2.8.0"
 edition = "2021"
 description = "Phaenna — High-definition terminal YouTube theatre, discovery crucible, SponsorBlock companion, and analytics engine"
 authors = ["Abdullah Binmadhi"]
@@ -9,6 +9,17 @@ readme = "README.md"
 repository = "https://github.com/abdullah-binmadhi/Phaenna"
 keywords = ["youtube", "tui", "terminal", "cli", "phaenna"]
 categories = ["command-line-utilities"]
+exclude = [
+    "*_PLAN.md",
+    "GOOGLE_LOGIN_PLAN.md",
+    ".github/",
+    "docs/",
+    "scripts/",
+    "packaging/",
+    "bucket/",
+    "install.sh",
+    "install.ps1",
+]
 
 [[bin]]
 name = "phaenna"
@@ -49,3 +60,22 @@ tempfile          = "3"
 strip             = "symbols"
 lto               = "thin"
 codegen-units     = 1
+
+[package.metadata.binstall]
+pkg-fmt = "bin"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/phaenna-linux-x86_64"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/phaenna-linux-aarch64"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/phaenna-macos-aarch64"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/phaenna-macos-x86_64"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/phaenna-windows-x86_64.exe"
