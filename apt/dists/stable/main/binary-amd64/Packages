@@ -6,10 +6,10 @@ Installed-Size: 18179
 Depends: mpv, ffmpeg, ca-certificates
 Recommends: yt-dlp, curl
 Filename: pool/main/phaenna_2.8.1_amd64.deb
-Size: 8764986
-MD5sum: 035c7ae58ba6943163ae8e577327d836
-SHA1: 9b55171cdf22cf67b5884b4bf7c6519a36ff8376
-SHA256: 069d6d9443bfaef4f0c6538a776d86590aa6bb9dc625aec9917c34811639f518
+Size: 8764974
+MD5sum: 24d985747aa0bad7587397010993733d
+SHA1: 7889c852d4e21641bafe2b0e69d4c382c266d3ff
+SHA256: 484da66fbc2e4c0d9998b9349e9b7a91d6ffdbb181686c7d29da9d3c072c7263
 Section: video
 Priority: optional
 Homepage: https://github.com/abdullah-binmadhi/Phaenna
