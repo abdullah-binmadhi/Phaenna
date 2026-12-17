@@ -318,15 +318,24 @@ jobs:
 
       - name: push Formula/phaenna.rb to Homebrew tap
         env:
+          HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'abdullah-binmadhi/homebrew-phaenna' }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap publish (see docs/PACKAGING_SETUP.md)."
+          if [ -n "$HOMEBREW_TAP_SSH_KEY" ]; then
+            mkdir -p ~/.ssh
+            printf '%s\n' "$HOMEBREW_TAP_SSH_KEY" > ~/.ssh/id_homebrew_tap
+            chmod 600 ~/.ssh/id_homebrew_tap
+            ssh-keyscan -t ed25519,rsa github.com >> ~/.ssh/known_hosts 2>/dev/null
+            export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_homebrew_tap -o IdentitiesOnly=yes"
+            git clone "git@github.com:${HOMEBREW_TAP_REPO}.git" tap-repo
+          elif [ -n "$HOMEBREW_TAP_TOKEN" ]; then
+            git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" tap-repo
+          else
+            echo "::notice::Neither HOMEBREW_TAP_SSH_KEY nor HOMEBREW_TAP_TOKEN is configured; skipping Homebrew tap publish (see docs/PACKAGING_SETUP.md)."
             exit 0
           fi
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" tap-repo
           mkdir -p tap-repo/Formula
           cp dist-packaging/homebrew/Formula/phaenna.rb tap-repo/Formula/phaenna.rb
           cd tap-repo

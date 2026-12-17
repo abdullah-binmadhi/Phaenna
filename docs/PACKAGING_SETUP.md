@@ -65,10 +65,11 @@ Add secrets under **GitHub Repo → Settings → Secrets and variables → Actio
 6. On the next `vX.Y.Z` tag, `publish-aur` automatically creates/updates `phaenna-bin` on AUR.
 
 ### 4. Homebrew Tap (`abdullah-binmadhi/homebrew-phaenna`)
-1. Create a public empty GitHub repository named **`abdullah-binmadhi/homebrew-phaenna`**.
-2. Create a GitHub **Fine-grained Personal Access Token** scoped **only** to `abdullah-binmadhi/homebrew-phaenna` with **Contents: Read and write**.
-3. Add GitHub Actions secret:
-   - `HOMEBREW_TAP_TOKEN` = `<your PAT>`
+1. Create a public GitHub repository named **`abdullah-binmadhi/homebrew-phaenna`**.
+2. **Option A (Recommended — SSH Deploy Key, never expires):**
+   - Generate an Ed25519 keypair, add the public key as a write-enabled Deploy Key on `abdullah-binmadhi/homebrew-phaenna`, and store the private key in secret `HOMEBREW_TAP_SSH_KEY`.
+3. **Option B (Fine-grained PAT):**
+   - Create a Fine-grained PAT scoped **only** to `abdullah-binmadhi/homebrew-phaenna` with **Contents: Read and write**, and store it in secret `HOMEBREW_TAP_TOKEN`.
 4. *(Optional)* To switch tap repo names later (e.g., to an org tap), set Actions variable `HOMEBREW_TAP_REPO`.
 5. *(Tip)* Once `Phaenna` crosses 75 GitHub stars, you can also submit the rendered `Formula/phaenna.rb` to official `homebrew-core` so users can run `brew install phaenna` directly!
 
