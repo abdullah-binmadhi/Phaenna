@@ -489,7 +489,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         }
     }
 
-    // 0. Clean up leftover update files from previous self-updates
+    // 0. Capture launch executable path (before any in-place self-update) and clean leftover update files
+    let _ = services::updater::capture_launch_exe_path();
     cleanup_legacy_update_files();
 
     // 1. Initialize SQLite WAL Pool (<15ms cold boot)

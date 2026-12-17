@@ -3435,8 +3435,12 @@ impl ProxyConfig {
     }
 }
 
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub config_version: u32,
     #[serde(default)]
     pub quality: Quality,
     #[serde(default)]
@@ -3548,6 +3552,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             quality: Quality::default(),
             player: Player::default(),
             subtitles_enabled: false,
@@ -3693,7 +3698,24 @@ impl Config {
             return Ok(cfg);
         }
         let raw = std::fs::read_to_string(path)?;
-        toml::from_str::<Self>(&raw).map_err(|e| AppError::Parse(format!("Invalid config.toml: {e}")))
+        let mut cfg = toml::from_str::<Self>(&raw)
+            .map_err(|e| AppError::Parse(format!("Invalid config.toml: {e}")))?;
+        if cfg.migrate_legacy_defaults() {
+            let _ = cfg.save_to_path(path);
+        }
+        Ok(cfg)
+    }
+
+    /// Upgrade legacy pre-v2.8.0 defaults once cleanly while preserving future explicit user choices.
+    pub fn migrate_legacy_defaults(&mut self) -> bool {
+        if self.config_version >= CURRENT_CONFIG_VERSION {
+            return false;
+        }
+        if self.config_version == 0 && self.update.check_on_startup && !self.update.auto_install {
+            self.update.auto_install = true;
+        }
+        self.config_version = CURRENT_CONFIG_VERSION;
+        true
     }
 
     pub fn save(&self) -> Result<()> {
@@ -3738,6 +3760,23 @@ mod tests {
         assert_eq!(loaded.sponsorblock_mode, SponsorBlockMode::SponsorOnly);
         assert_eq!(loaded.shader_mode, VideoShaderMode::Reference4K);
         assert_eq!(loaded.theme_index, 4);
+        assert_eq!(loaded.config_version, CURRENT_CONFIG_VERSION);
+
+        // Legacy pre-v2.8.0 config (missing config_version, auto_install = false) migrates once to auto_install = true.
+        let legacy_path = dir.path().join("legacy_config.toml");
+        std::fs::write(
+            &legacy_path,
+            "[update]\ncheck_on_startup = true\nauto_install = false\ncheck_interval = 0\n",
+        )
+        .unwrap();
+        let mut migrated = Config::load_from_path(&legacy_path).unwrap();
+        assert!(migrated.update.auto_install);
+        assert_eq!(migrated.config_version, CURRENT_CONFIG_VERSION);
+        // Subsequent explicit opt-out is preserved across future reloads.
+        migrated.update.auto_install = false;
+        migrated.save_to_path(&legacy_path).unwrap();
+        let reloaded = Config::load_from_path(&legacy_path).unwrap();
+        assert!(!reloaded.update.auto_install);
 
         // Legacy TOML alias compatibility (`"ultra"` -> `Reference4K`, old player names -> `Mpv`)
         for legacy_player in ["auto", "mpvnet", "mpv.net", "celluloid", "iina", "vlc", "browser"] {

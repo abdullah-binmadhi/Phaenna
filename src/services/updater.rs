@@ -1462,6 +1462,25 @@ pub fn spawn_self_update(client: reqwest::Client, info: UpdateInfo, tx: Sender<A
     });
 }
 
+static LAUNCH_EXE_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Strip the Linux `/proc/self/exe` `" (deleted)"` suffix produced after an atomic in-place binary swap.
+pub fn clean_relaunch_exe_path(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(clean) = s.strip_suffix(" (deleted)") {
+        PathBuf::from(clean)
+    } else {
+        path
+    }
+}
+
+/// Capture and cache the running executable path early at startup (before any self-update replaces it).
+pub fn capture_launch_exe_path() -> Option<PathBuf> {
+    LAUNCH_EXE_PATH
+        .get_or_init(|| resolved_current_exe().map(clean_relaunch_exe_path))
+        .clone()
+}
+
 /// Environment guard set when Phaenna auto-relaunches itself after applying an update,
 /// preventing any chance of an infinite restart loop on the freshly launched process.
 pub const AUTO_RELAUNCH_GUARD_ENV: &str = "PHAENNA_AUTO_RELAUNCHED";
@@ -1473,7 +1492,10 @@ pub fn was_just_auto_relaunched() -> bool {
 /// Cleanly relaunch the updated `phaenna` executable inside the same terminal window,
 /// preserving the user's original CLI flags without requiring them to re-type `phaenna`.
 pub fn relaunch_current_binary() -> ! {
-    let exe = resolved_current_exe().or_else(|| std::env::current_exe().ok());
+    let exe = capture_launch_exe_path()
+        .or_else(resolved_current_exe)
+        .or_else(|| std::env::current_exe().ok())
+        .map(clean_relaunch_exe_path);
     let Some(exe_path) = exe else {
         eprintln!("Phaenna updated successfully! Please run `phaenna` to launch the new version.");
         std::process::exit(0);
@@ -1817,6 +1839,14 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  phaenna-linux-
         assert_eq!(
             sha256_file_hex(tmp.path()).unwrap(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            clean_relaunch_exe_path(PathBuf::from("/home/alice/.local/bin/phaenna (deleted)")),
+            PathBuf::from("/home/alice/.local/bin/phaenna")
+        );
+        assert_eq!(
+            clean_relaunch_exe_path(PathBuf::from("/home/alice/.local/bin/phaenna")),
+            PathBuf::from("/home/alice/.local/bin/phaenna")
         );
     }
 }
