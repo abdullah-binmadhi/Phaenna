@@ -1095,12 +1095,38 @@ mod tests {
         assert!(aur_text.contains("yay -Syu phaenna-bin"));
         assert!(!aur_text.contains("[ Update Now ]"));
 
-        // Verify hands-free auto-update default, busy-playback deferral check, and auto-relaunch modal UI.
+        // Verify hands-free auto-update default, busy-playback/form deferral checks, and auto-relaunch modal UI.
         assert!(Config::default().update.auto_install);
+        st.overlay = ActiveOverlay::None;
         assert!(!st.is_busy_for_auto_relaunch());
         st.active_playback_video_id = Some("dQw4w9WgXcQ".to_string());
         assert!(st.is_busy_for_auto_relaunch());
         st.active_playback_video_id = None;
+        st.overlay = ActiveOverlay::Login;
+        assert!(st.is_busy_for_auto_relaunch());
+        st.overlay = ActiveOverlay::Proxy;
+        assert!(st.is_busy_for_auto_relaunch());
+        st.overlay = ActiveOverlay::None;
+        st.detail_comment_input = "Great video!".to_string();
+        assert!(st.is_busy_for_auto_relaunch());
+        st.detail_comment_input.clear();
+
+        // Closing PostUpdateWelcome preserves a deferred auto-relaunch (unlike cancelling RestartRequired).
+        st.open_post_update_welcome("v2.8.0".to_string(), default_current_release_notes());
+        assert!(st.is_busy_for_auto_relaunch());
+        st.deferred_auto_relaunch = true;
+        st.close_update_modal();
+        assert!(st.deferred_auto_relaunch);
+        assert_eq!(st.overlay, ActiveOverlay::None);
+
+        // Closing PostUpdateWelcome opens queued update_modal_pending when no ModePicker is waiting.
+        st.deferred_auto_relaunch = false;
+        st.open_post_update_welcome("v2.8.0".to_string(), default_current_release_notes());
+        st.available_update = Some(info.clone());
+        st.update_modal_pending = true;
+        st.close_update_modal();
+        assert_eq!(st.overlay, ActiveOverlay::Update);
+        assert!(matches!(st.update_modal_phase, Some(UpdateModalPhase::Available { .. })));
 
         st.auto_relaunch_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
         st.update_modal_phase = Some(UpdateModalPhase::RestartRequired {
@@ -1113,7 +1139,7 @@ mod tests {
         assert!(relaunch_text.contains("relaunching automatically"));
         assert!(relaunch_text.contains("Relaunch Now"));
 
-        // Dismissing cancels armed auto-relaunch cleanly.
+        // Dismissing RestartRequired cancels armed auto-relaunch cleanly.
         st.close_update_modal();
         assert!(st.auto_relaunch_at.is_none());
         assert!(!st.deferred_auto_relaunch);

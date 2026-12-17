@@ -9,8 +9,33 @@ use crate::error::{AppError, Result};
 use crate::messages::AppMessage;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
+
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static UPDATE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn is_update_in_progress() -> bool {
+    UPDATE_IN_PROGRESS.load(Ordering::Acquire)
+}
+
+struct UpdateInProgressGuard;
+
+impl UpdateInProgressGuard {
+    fn try_acquire() -> Option<Self> {
+        UPDATE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for UpdateInProgressGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
 
 const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/abdullah-binmadhi/Phaenna/releases/latest";
@@ -1130,9 +1155,10 @@ async fn download_binary_with_resume(
     info: &UpdateInfo,
     tmp_path: &Path,
     tx: &Sender<AppMessage>,
-) -> Result<u64> {
+) -> Result<(u64, Option<String>)> {
     const MAX_ATTEMPTS: usize = 4;
     let mut current_url = info.download_url.clone();
+    let mut current_sums_url = info.sha256sums_url.clone();
     let mut downloaded = 0u64;
     let mut expected_total = 0u64;
     let mut last_emit = Instant::now();
@@ -1179,6 +1205,7 @@ async fn download_binary_with_resume(
         {
             if let Ok(Some(fresh)) = check_for_updates(meta_client).await {
                 current_url = fresh.download_url;
+                current_sums_url = fresh.sha256sums_url;
             }
             if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
                 || status == reqwest::StatusCode::NOT_FOUND
@@ -1299,7 +1326,7 @@ async fn download_binary_with_resume(
             break;
         }
 
-        return Ok(downloaded);
+        return Ok((downloaded, current_sums_url));
     }
 
     let _ = std::fs::remove_file(tmp_path);
@@ -1311,6 +1338,12 @@ async fn download_and_install_inner(
     info: &UpdateInfo,
     tx: &Sender<AppMessage>,
 ) -> Result<()> {
+    let Some(_guard) = UpdateInProgressGuard::try_acquire() else {
+        return Err(AppError::Player(
+            "An update download is already in progress.".to_string(),
+        ));
+    };
+
     if info.is_externally_managed() {
         let hint = info
             .external_upgrade_hint()
@@ -1318,15 +1351,21 @@ async fn download_and_install_inner(
         return Err(AppError::Player(hint));
     }
 
-    let exe_path = resolved_current_exe()
+    let exe_path = capture_launch_exe_path()
+        .or_else(resolved_current_exe)
+        .map(clean_relaunch_exe_path)
         .ok_or_else(|| AppError::Player("Unable to resolve executable path".to_string()))?;
     let parent_dir = exe_path
         .parent()
         .ok_or_else(|| AppError::Player("Unable to resolve binary parent directory".to_string()))?;
 
-    let tmp_path = parent_dir.join(format!(".phaenna-update-{}.tmp", std::process::id()));
+    let seq = UPDATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!(
+        ".phaenna-update-{}-{seq}.tmp",
+        std::process::id()
+    ));
     let dl_client = build_download_client().unwrap_or_else(|_| client.clone());
-    let downloaded =
+    let (downloaded, active_sums_url) =
         download_binary_with_resume(&dl_client, client, info, &tmp_path, tx).await?;
 
     if downloaded < MIN_BINARY_BYTES {
@@ -1352,36 +1391,54 @@ async fn download_and_install_inner(
         }
     }
 
-    if let Some(ref sums_url) = info.sha256sums_url {
+    if let Some(ref sums_url) = active_sums_url {
         let _ = tx
             .send(AppMessage::UpdateProgress(
                 95.5,
                 "Verifying SHA256 checksum...".to_string(),
             ))
             .await;
-        if let Ok(resp) = dl_client
-            .get(sums_url)
-            .header("User-Agent", USER_AGENT)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(sums_text) = resp.text().await {
-                    if let Some(expected) =
-                        parse_sha256sum_for_asset(&sums_text, &info.asset_name)
-                    {
-                        let actual = sha256_file_hex(&tmp_path).map_err(AppError::Io)?;
-                        if actual != expected {
-                            let _ = std::fs::remove_file(&tmp_path);
-                            return Err(AppError::Http(format!(
-                                "SHA256 checksum mismatch for `{}` (expected {}…, got {}…); aborting update",
-                                info.asset_name,
-                                &expected[..12],
-                                &actual[..12]
-                            )));
-                        }
+        let mut sums_text_opt: Option<String> = None;
+        for attempt in 1..=2u64 {
+            if let Ok(resp) = dl_client
+                .get(sums_url)
+                .header("User-Agent", USER_AGENT)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        sums_text_opt = Some(text);
+                        break;
                     }
+                }
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+        if let Some(sums_text) = sums_text_opt {
+            if let Some(expected) = parse_sha256sum_for_asset(&sums_text, &info.asset_name) {
+                let hash_path = tmp_path.clone();
+                let actual = tokio::task::spawn_blocking(move || sha256_file_hex(&hash_path))
+                    .await
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        AppError::Player(format!("SHA256 verification task failed: {e}"))
+                    })?
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        AppError::Io(e)
+                    })?;
+                if actual != expected {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(AppError::Http(format!(
+                        "SHA256 checksum mismatch for `{}` (expected {}…, got {}…); aborting update",
+                        info.asset_name,
+                        &expected[..12],
+                        &actual[..12]
+                    )));
                 }
             }
         }
@@ -1443,16 +1500,20 @@ pub async fn download_and_install_update(
     info: &UpdateInfo,
     tx: &Sender<AppMessage>,
 ) -> Result<()> {
+    download_and_install_inner(client, info, tx).await?;
     record_pending_post_update_welcome(info);
-    download_and_install_inner(client, info, tx).await
+    Ok(())
 }
 
 pub fn spawn_self_update(client: reqwest::Client, info: UpdateInfo, tx: Sender<AppMessage>) {
-    record_pending_post_update_welcome(&info);
+    if is_update_in_progress() {
+        return;
+    }
     tokio::spawn(async move {
         let target_version = info.latest_version.clone();
         match download_and_install_inner(&client, &info, &tx).await {
             Ok(()) => {
+                record_pending_post_update_welcome(&info);
                 let _ = tx.send(AppMessage::UpdateSuccess(target_version)).await;
             }
             Err(e) => {
@@ -1848,5 +1909,14 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  phaenna-linux-
             clean_relaunch_exe_path(PathBuf::from("/home/alice/.local/bin/phaenna")),
             PathBuf::from("/home/alice/.local/bin/phaenna")
         );
+
+        // Concurrent update download guard blocks a second acquisition until dropped.
+        assert!(!is_update_in_progress());
+        {
+            let _g1 = UpdateInProgressGuard::try_acquire().expect("first acquire succeeds");
+            assert!(is_update_in_progress());
+            assert!(UpdateInProgressGuard::try_acquire().is_none());
+        }
+        assert!(!is_update_in_progress());
     }
 }

@@ -780,7 +780,24 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         {
             state.deferred_auto_relaunch = false;
             state.auto_relaunch_at = Some(Instant::now() + Duration::from_millis(1300));
-            if let Some(ref ver) = state.update_completed_version {
+            if let Some(ver) = state.update_completed_version.clone() {
+                let notes = state
+                    .available_update
+                    .as_ref()
+                    .map(|i| {
+                        if i.simple_notes.is_empty() {
+                            services::updater::default_current_release_notes()
+                        } else {
+                            i.simple_notes.clone()
+                        }
+                    })
+                    .unwrap_or_else(services::updater::default_current_release_notes);
+                state.update_modal_phase =
+                    Some(crate::state::UpdateModalPhase::RestartRequired {
+                        new_version: ver.clone(),
+                        simple_notes: notes,
+                    });
+                state.overlay = ActiveOverlay::Update;
                 state.update_status = Some(format!(
                     "Updated to {} — relaunching Phaenna automatically...",
                     ver
@@ -4136,6 +4153,11 @@ async fn handle_app_message(
             if let Some(info) = update_opt {
                 let new_ver = info.latest_version.clone();
                 let is_external = info.is_externally_managed();
+                let showing_welcome = state.overlay == ActiveOverlay::Update
+                    && matches!(
+                        state.update_modal_phase,
+                        Some(crate::state::UpdateModalPhase::PostUpdateWelcome { .. })
+                    );
                 if is_external {
                     let hint = info
                         .external_upgrade_hint()
@@ -4143,24 +4165,33 @@ async fn handle_app_message(
                     state.available_update = Some(info.clone());
                     if was_checking || state.overlay == ActiveOverlay::None {
                         state.open_update_modal(info);
-                    } else if state.overlay == ActiveOverlay::ModePicker {
+                    } else if state.overlay == ActiveOverlay::ModePicker || showing_welcome {
                         state.update_modal_pending = true;
                     }
                     state.show_toast(format!("Phaenna {new_ver} available — {hint}"));
-                } else if state.config.update.auto_install && !was_checking {
+                } else if (state.config.update.auto_install && !was_checking)
+                    || services::updater::is_update_in_progress()
+                    || state.is_updating
+                {
                     state.is_updating = true;
                     state.available_update = Some(info.clone());
-                    state.update_modal_phase = Some(crate::state::UpdateModalPhase::Downloading {
-                        info: Some(info),
-                        progress_pct: 0.0,
-                        speed: "Downloading update in background...".to_string(),
-                    });
+                    if !showing_welcome {
+                        state.update_modal_phase =
+                            Some(crate::state::UpdateModalPhase::Downloading {
+                                info: Some(info),
+                                progress_pct: state.update_progress,
+                                speed: state
+                                    .update_status
+                                    .clone()
+                                    .unwrap_or_else(|| "Downloading update in background...".to_string()),
+                            });
+                    }
                     state.show_toast(format!("Updating Phaenna to {new_ver} in background..."));
                 } else {
                     state.available_update = Some(info.clone());
                     if state.overlay == ActiveOverlay::None || was_checking {
                         state.open_update_modal(info);
-                    } else if state.overlay == ActiveOverlay::ModePicker {
+                    } else if state.overlay == ActiveOverlay::ModePicker || showing_welcome {
                         state.update_modal_pending = true;
                     }
                     state.show_toast(format!("Update {new_ver} available! Press [U]"));
@@ -4177,11 +4208,18 @@ async fn handle_app_message(
             state.is_updating = true;
             state.update_progress = pct;
             state.update_status = Some(msg.clone());
-            state.update_modal_phase = Some(crate::state::UpdateModalPhase::Downloading {
-                info: state.available_update.clone(),
-                progress_pct: pct,
-                speed: msg,
-            });
+            let showing_welcome = state.overlay == ActiveOverlay::Update
+                && matches!(
+                    state.update_modal_phase,
+                    Some(crate::state::UpdateModalPhase::PostUpdateWelcome { .. })
+                );
+            if !showing_welcome {
+                state.update_modal_phase = Some(crate::state::UpdateModalPhase::Downloading {
+                    info: state.available_update.clone(),
+                    progress_pct: pct,
+                    speed: msg,
+                });
+            }
         }
         AppMessage::UpdateSuccess(ver) => {
             state.is_updating = false;
@@ -4198,25 +4236,39 @@ async fn handle_app_message(
                     }
                 })
                 .unwrap_or_else(services::updater::default_current_release_notes);
-            state.update_modal_phase = Some(crate::state::UpdateModalPhase::RestartRequired {
-                new_version: ver.clone(),
-                simple_notes: notes,
-            });
+            let showing_welcome = state.overlay == ActiveOverlay::Update
+                && matches!(
+                    state.update_modal_phase,
+                    Some(crate::state::UpdateModalPhase::PostUpdateWelcome { .. })
+                );
+            let was_busy = state.is_busy_for_auto_relaunch();
             if state.config.update.auto_install {
-                if state.is_busy_for_auto_relaunch() {
+                if was_busy {
                     state.deferred_auto_relaunch = true;
                     state.auto_relaunch_at = None;
+                    if !showing_welcome {
+                        state.update_modal_phase =
+                            Some(crate::state::UpdateModalPhase::RestartRequired {
+                                new_version: ver.clone(),
+                                simple_notes: notes,
+                            });
+                    }
                     state.update_status = Some(format!(
-                        "Updated to {} — will relaunch automatically when playback ends!",
+                        "Updated to {} — will relaunch automatically when you finish!",
                         ver
                     ));
                     state.show_toast(format!(
-                        "◈ Phaenna updated to {}! Will relaunch automatically when playback ends (or press [U]).",
+                        "◈ Phaenna updated to {}! Will relaunch automatically when you finish (or press [U]).",
                         ver
                     ));
                 } else {
                     state.deferred_auto_relaunch = false;
                     state.auto_relaunch_at = Some(Instant::now() + Duration::from_millis(1300));
+                    state.update_modal_phase =
+                        Some(crate::state::UpdateModalPhase::RestartRequired {
+                            new_version: ver.clone(),
+                            simple_notes: notes,
+                        });
                     state.update_status = Some(format!(
                         "Updated to {} — relaunching Phaenna automatically...",
                         ver
@@ -4228,6 +4280,10 @@ async fn handle_app_message(
                     ));
                 }
             } else {
+                state.update_modal_phase = Some(crate::state::UpdateModalPhase::RestartRequired {
+                    new_version: ver.clone(),
+                    simple_notes: notes,
+                });
                 state.update_status = Some(format!(
                     "Updated to {} — press [Enter] to relaunch!",
                     ver
@@ -4938,6 +4994,7 @@ async fn run_cli_update(cfg: &Config, check_only: bool) -> anyhow::Result<()> {
     println!("  Install Channel : {}", channel.label());
     println!("  Executable      : {}", exe_path);
 
+    services::proxy::set_active_runtime_proxies(&cfg.proxy);
     let (client, _, proxy_warn) = services::proxy::build_http_clients(&cfg.proxy);
     if let Some(warn) = proxy_warn {
         eprintln!("  Proxy warning   : {warn}");
@@ -10678,12 +10735,15 @@ async fn execute_hub_action(
             open_analytics(state, pool).await;
         }
         HubActionId::CheckUpdates => {
-            if let Some(info) = state.available_update.clone() {
+            if state.is_updating || state.update_completed_version.is_some() {
+                state.overlay = ActiveOverlay::Update;
+                state.kitty_flush_needed = true;
+            } else if let Some(info) = state.available_update.clone() {
                 state.open_update_modal(info);
             } else {
                 state.overlay = ActiveOverlay::Update;
             }
-            if !state.is_checking_update {
+            if !state.is_checking_update && !state.is_updating && state.update_completed_version.is_none() {
                 state.is_checking_update = true;
                 spawn_update_check(pool, tx, client, false, 0, false);
             }

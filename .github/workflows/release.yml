@@ -369,8 +369,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y dpkg-dev apt-utils gnupg
 
-          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          GPG_IMPORT_ARGS=(--batch --pinentry-mode loopback)
+          if [ -n "$APT_GPG_PASSPHRASE" ]; then
+            GPG_IMPORT_ARGS+=(--passphrase "$APT_GPG_PASSPHRASE")
+          fi
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg "${GPG_IMPORT_ARGS[@]}" --import
           KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "sec" { print $5; exit }')
+          if [ -z "$KEY_ID" ]; then
+            echo "::error::Failed to import APT_GPG_PRIVATE_KEY (no secret key found)"
+            exit 1
+          fi
 
           git init apt-pages
           cd apt-pages
@@ -454,4 +462,5 @@ jobs:
             exit 0
           fi
           git commit -m "chore(scoop): update phaenna to v${VERSION} [skip ci]"
+          git pull --rebase origin main
           git push origin main

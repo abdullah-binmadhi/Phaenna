@@ -2868,14 +2868,27 @@ impl AppState {
     }
 
     pub fn close_update_modal(&mut self) {
+        let was_restart_prompt = matches!(
+            self.update_modal_phase,
+            Some(UpdateModalPhase::RestartRequired { .. })
+        );
         self.update_modal_phase = None;
-        self.auto_relaunch_at = None;
-        self.deferred_auto_relaunch = false;
+        if was_restart_prompt {
+            self.auto_relaunch_at = None;
+            self.deferred_auto_relaunch = false;
+        }
         if self.overlay == ActiveOverlay::Update {
             if self.mode_picker_pending {
                 self.mode_picker_pending = false;
                 self.mode_picker_lite = self.config.ui_mode.is_lite() || !self.config.ui_mode_chosen;
                 self.overlay = ActiveOverlay::ModePicker;
+            } else if self.update_modal_pending {
+                self.update_modal_pending = false;
+                if let Some(info) = self.available_update.clone() {
+                    self.open_update_modal(info);
+                    return;
+                }
+                self.overlay = ActiveOverlay::None;
             } else {
                 self.overlay = ActiveOverlay::None;
             }
@@ -2883,14 +2896,32 @@ impl AppState {
         }
     }
 
-    /// Returns true if media playback, in-terminal video, or an offline download is active
-    /// so hands-free auto-relaunch waits politely instead of interrupting the user.
+    /// Returns true if media playback, in-terminal video, offline downloads, interactive forms,
+    /// or the Post-Update Welcome screen are active so hands-free auto-relaunch waits politely
+    /// instead of interrupting the user.
     pub fn is_busy_for_auto_relaunch(&self) -> bool {
         self.active_playback_video_id.is_some()
             || self.has_live_ipc()
             || self.terminal_video.active
             || self.active_download.is_some()
             || !self.download_queue.is_empty()
+            || !self.detail_comment_input.is_empty()
+            || matches!(
+                self.overlay,
+                ActiveOverlay::Login
+                    | ActiveOverlay::Proxy
+                    | ActiveOverlay::Search
+                    | ActiveOverlay::PlaylistPicker
+                    | ActiveOverlay::Settings
+                    | ActiveOverlay::Download
+                    | ActiveOverlay::Cast
+                    | ActiveOverlay::Remote
+            )
+            || (self.overlay == ActiveOverlay::Update
+                && matches!(
+                    self.update_modal_phase,
+                    Some(UpdateModalPhase::PostUpdateWelcome { .. })
+                ))
     }
 
     pub fn dismiss_mode_picker(&mut self, toast: Option<String>) {
