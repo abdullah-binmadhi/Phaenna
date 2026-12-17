@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/abdullah-binmadhi/Phaenna/releases/download/v2.8.1/phaenna-windows-x86_64.exe#/phaenna.exe",
-            "hash": "7e2ac837a255d355058d7958c328855f55a1a257d9c051cc573a59e8ce0f43c1"
+            "hash": "0f3bdc0192536996ed458eec83a2c52f091f9b1bb2ab834d658024c6c6f7a7de"
         }
     },
     "bin": "phaenna.exe",
