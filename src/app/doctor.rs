@@ -2,24 +2,93 @@
 //! Probes external media tools with trimmed versions, side-effect-free terminal graphics
 //! detection (zero escape sequences written to stdout), and active Config/DB paths.
 
-use crate::api::player::detect_dependencies;
+use crate::api::player::{find_binary, find_mpv_binary};
 use crate::config::Config;
 #[cfg(unix)]
 use ratatui_image::picker::Picker;
+use std::path::Path;
+use std::process::Stdio;
 
-fn probe_cmd_version(bin: &str, arg: &str) -> Option<String> {
-    std::process::Command::new(bin)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolProbe {
+    Missing,
+    Ready(String),
+    Broken { code: Option<i32>, detail: String },
+}
+
+fn clip_detail(raw: &str, max_chars: usize) -> String {
+    let mut clipped: String = raw.chars().take(max_chars).collect();
+    if raw.chars().count() > max_chars {
+        clipped.push_str("...");
+    }
+    clipped
+}
+
+fn probe_tool(bin_path: Option<&Path>, arg: &str) -> ToolProbe {
+    let Some(path) = bin_path else {
+        return ToolProbe::Missing;
+    };
+    let output = match std::process::Command::new(path)
         .arg(arg)
+        .stdin(Stdio::null())
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .map(|l| l.trim().to_string())
-        })
-        .filter(|s| !s.is_empty())
+    {
+        Ok(out) => out,
+        Err(e) => {
+            return ToolProbe::Broken {
+                code: None,
+                detail: clip_detail(&e.to_string(), 120),
+            };
+        }
+    };
+    if output.status.success() {
+        let ver = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        return ToolProbe::Ready(ver);
+    }
+    let stderr_line = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|s| s.to_string());
+    let stdout_line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|s| s.to_string());
+    let detail = stderr_line
+        .or(stdout_line)
+        .map(|s| clip_detail(&s, 120))
+        .unwrap_or_else(|| "failed to start".to_string());
+    ToolProbe::Broken {
+        code: output.status.code(),
+        detail,
+    }
+}
+
+pub fn format_tool_probe(probe: &ToolProbe, missing_msg: &str) -> String {
+    match probe {
+        ToolProbe::Ready(v) if !v.is_empty() => format!("READY ({})", trim_version_line(v)),
+        ToolProbe::Ready(_) => "READY".to_string(),
+        ToolProbe::Broken { code, detail } => {
+            let mut out = match code {
+                Some(c) => format!("BROKEN (exit {c}: {detail})"),
+                None => format!("BROKEN ({detail})"),
+            };
+            if detail.contains("error while loading shared libraries")
+                || detail.contains("cannot open shared object file")
+                || detail.contains("Library not loaded")
+            {
+                out.push_str(" — update/reinstall system package");
+            }
+            out
+        }
+        ToolProbe::Missing => missing_msg.to_string(),
+    }
 }
 
 /// Strip noisy copyright / build-target suffixes from tool `--version` first lines.
@@ -71,32 +140,29 @@ pub fn classify_graphics_protocol(
 
 /// Execute `phaenna doctor` and print a clean, pipe-safe diagnostic summary.
 pub fn run_doctor() {
-    let d = detect_dependencies();
+    let mpv_bin = find_mpv_binary();
+    let ytdlp_bin = find_binary("yt-dlp");
+    let deno_bin = find_binary("deno");
+    let ffmpeg_bin = find_binary("ffmpeg");
+    let popup_browser = crate::services::auth::detect_popup_browser().map(|(label, _)| label);
 
-    let format_tool = |present: bool, bin: &str, arg: &str, missing_msg: &str| -> String {
-        if present {
-            probe_cmd_version(bin, arg)
-                .map(|v| format!("READY ({})", trim_version_line(&v)))
-                .unwrap_or_else(|| "READY".to_string())
-        } else {
-            missing_msg.to_string()
-        }
-    };
+    let mpv_probe = probe_tool(mpv_bin.as_deref(), "--version");
+    let ytdlp_probe = probe_tool(ytdlp_bin.as_deref(), "--version");
+    let deno_probe = probe_tool(deno_bin.as_deref(), "--version");
+    let ffmpeg_probe = probe_tool(ffmpeg_bin.as_deref(), "-version");
 
-    let mpv_ver = format_tool(d.has_mpv, "mpv", "--version", "MISSING (install mpv)");
-    let ytdlp_ver = format_tool(d.has_ytdlp, "yt-dlp", "--version", "MISSING (install yt-dlp)");
-    let deno_ver = format_tool(
-        d.has_deno,
-        "deno",
-        "--version",
+    let mpv_ver = format_tool_probe(&mpv_probe, "MISSING (install mpv)");
+    let ytdlp_ver = format_tool_probe(&ytdlp_probe, "MISSING (install yt-dlp)");
+    let deno_ver = format_tool_probe(
+        &deno_probe,
         "MISSING (recommended for yt-dlp YouTube JS challenges)",
     );
-    let ffmpeg_ver = format_tool(
-        d.has_ffmpeg,
-        "ffmpeg",
-        "-version",
-        "MISSING (install ffmpeg)",
-    );
+    let ffmpeg_ver = format_tool_probe(&ffmpeg_probe, "MISSING (install ffmpeg)");
+
+    let any_broken = matches!(mpv_probe, ToolProbe::Broken { .. })
+        || matches!(ytdlp_probe, ToolProbe::Broken { .. })
+        || matches!(deno_probe, ToolProbe::Broken { .. })
+        || matches!(ffmpeg_probe, ToolProbe::Broken { .. });
 
     let term_env = std::env::var("TERM").unwrap_or_else(|_| "unknown".to_string());
     let term_prog = std::env::var("TERM_PROGRAM").ok();
@@ -151,10 +217,23 @@ pub fn run_doctor() {
     println!("  yt-dlp   : {ytdlp_ver}");
     println!("  deno     : {deno_ver}");
     println!("  ffmpeg   : {ffmpeg_ver}");
+    if any_broken {
+        #[cfg(target_os = "macos")]
+        let lib_env_var = "DYLD_LIBRARY_PATH";
+        #[cfg(not(target_os = "macos"))]
+        let lib_env_var = "LD_LIBRARY_PATH";
+        if let Ok(val) = std::env::var(lib_env_var) {
+            if !val.trim().is_empty() {
+                println!(
+                    "  Warning  : {lib_env_var}={val} is set and may shadow system libraries"
+                );
+            }
+        }
+    }
     println!("  Graphics : {term_gfx}");
     println!(
         "  Sign-In  : {}",
-        match d.popup_browser {
+        match popup_browser {
             Some(b) => format!("READY ({b} Popup + Cookie Import + OAuth PKCE)"),
             None => {
                 "READY (Cookie Import + OAuth PKCE; install Firefox or Chromium for Popup)"
@@ -212,6 +291,45 @@ mod tests {
         assert_eq!(
             classify_graphics_protocol("xterm-kitty", Some("kitty"), true, false, None, None, true, false),
             "Halfblocks (multiplexer)"
+        );
+    }
+
+    #[test]
+    fn test_format_tool_probe_states() {
+        assert_eq!(
+            format_tool_probe(
+                &ToolProbe::Ready("mpv v0.42.0 Copyright © 2000-2026 mpv/MPlayer projects".to_string()),
+                "MISSING (install mpv)"
+            ),
+            "READY (mpv v0.42.0)"
+        );
+        assert_eq!(
+            format_tool_probe(&ToolProbe::Ready(String::new()), "MISSING (install mpv)"),
+            "READY"
+        );
+        assert_eq!(
+            format_tool_probe(&ToolProbe::Missing, "MISSING (install mpv)"),
+            "MISSING (install mpv)"
+        );
+        assert_eq!(
+            format_tool_probe(
+                &ToolProbe::Broken {
+                    code: Some(127),
+                    detail: "/usr/bin/mpv: error while loading shared libraries: libx265.so.224: cannot open shared object file: No such file or directory".to_string(),
+                },
+                "MISSING (install mpv)"
+            ),
+            "BROKEN (exit 127: /usr/bin/mpv: error while loading shared libraries: libx265.so.224: cannot open shared object file: No such file or directory) — update/reinstall system package"
+        );
+        assert_eq!(
+            format_tool_probe(
+                &ToolProbe::Broken {
+                    code: None,
+                    detail: "permission denied".to_string(),
+                },
+                "MISSING (install mpv)"
+            ),
+            "BROKEN (permission denied)"
         );
     }
 }

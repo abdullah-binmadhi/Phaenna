@@ -148,9 +148,33 @@ install_arch() {
     pkgs+=(kitty)
   fi
   has_chromium_browser || pkgs+=(chromium)
-  run_privileged pacman -S --needed --noconfirm "${pkgs[@]}"
-  # Optional tiny VA-API probe utility so Phaenna detects hardware decode profiles accurately.
-  run_privileged pacman -S --needed --noconfirm libva-utils >/dev/null 2>&1 || true
+  local missing_pkgs=()
+  local p
+  for p in "${pkgs[@]}"; do
+    # Use -T so AUR/virtual providers (e.g. mpv-git, ffmpeg-full) satisfy the check without conflict.
+    if ! pacman -T "$p" >/dev/null 2>&1; then
+      missing_pkgs+=("$p")
+    fi
+  done
+
+  local mpv_healthy=0
+  if command -v mpv >/dev/null 2>&1 && mpv --version >/dev/null 2>&1; then
+    mpv_healthy=1
+  fi
+
+  if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+    # Always use -Syu on Arch to avoid partial-upgrade SONAME mismatches (e.g. libx265.so.*).
+    run_privileged pacman -Syu --needed --noconfirm "${missing_pkgs[@]}"
+    # Optional tiny VA-API probe utility so Phaenna detects hardware decode profiles accurately.
+    if ! pacman -T libva-utils >/dev/null 2>&1; then
+      run_privileged pacman -S --needed --noconfirm libva-utils >/dev/null 2>&1 || true
+    fi
+  elif [ "$mpv_healthy" -eq 0 ]; then
+    # Full upgrade without forcing repo mpv/ffmpeg over user-chosen AUR providers.
+    run_privileged pacman -Syu --noconfirm
+  else
+    log "Arch media packages are already installed and healthy."
+  fi
 }
 
 install_debian_ubuntu() {
@@ -441,6 +465,15 @@ main() {
 
   log "Verifying installation with phaenna doctor..."
   "$BIN_DIR/phaenna" doctor || true
+
+  if command -v mpv >/dev/null 2>&1; then
+    local mpv_err=""
+    if ! mpv_err="$(mpv --version 2>&1 >/dev/null)"; then
+      local mpv_first="${mpv_err%%$'\n'*}"
+      warn "System mpv failed to start${mpv_first:+: $mpv_first}"
+      warn "This is usually a broken/mismatched system library (e.g. libx265.so.*). On Arch run 'sudo pacman -Syu' (and rebuild AUR mpv/ffmpeg if used); on other distros update or reinstall mpv and ffmpeg."
+    fi
+  fi
 
   cat <<EOF
 

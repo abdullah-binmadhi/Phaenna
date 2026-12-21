@@ -5,7 +5,7 @@
 //! gates modern `mpv`/`libplacebo` options by actual binary support, and exposes live
 //! power/thermal telemetry for Studio UI and the Dynamic Governor.
 
-use crate::api::player::find_binary;
+use crate::api::player::find_mpv_binary;
 use crate::config::CodecPriority;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -948,7 +948,7 @@ fn linux_has_vulkan_icd() -> bool {
 }
 
 fn probe_player_capabilities_uncached() -> PlayerCapabilities {
-    let bin_path = find_binary("mpv");
+    let bin_path = find_mpv_binary();
     let Some(path) = bin_path else {
         return PlayerCapabilities::conservative_fallback();
     };

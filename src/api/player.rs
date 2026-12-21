@@ -122,12 +122,9 @@ pub fn terminate_owned_player_processes() {
 
 #[derive(Debug, Clone, Default)]
 pub struct DependencyStatus {
-    pub has_ytdlp: bool,
     pub has_mpv: bool,
     pub has_mpv_vo_kitty: bool,
     pub has_mpv_vo_tct: bool,
-    pub has_deno: bool,
-    pub has_ffmpeg: bool,
     pub popup_browser: Option<&'static str>,
 }
 
@@ -149,23 +146,31 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Cross-platform executable discovery (`PATH` + standard Homebrew / App bundle / WinGet paths).
-pub fn find_binary(name: &str) -> Option<PathBuf> {
+/// Cross-platform executable candidate discovery (`PATH` + standard Homebrew / App bundle / WinGet paths).
+/// Preserves precedence order while deduplicating identical canonical paths (e.g. `/usr/bin/mpv` vs `/bin/mpv`).
+pub fn find_binary_candidates(name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen_canonical = Vec::new();
+    let mut push_if_exec = |cand: PathBuf| {
+        if !is_executable(&cand) {
+            return;
+        }
+        let canon = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if !seen_canonical.contains(&canon) {
+            seen_canonical.push(canon);
+            out.push(cand);
+        }
+    };
+
     if let Some(path_os) = env::var_os("PATH") {
         for dir in env::split_paths(&path_os) {
             #[cfg(windows)]
             for ext in ["exe", "cmd", "bat"] {
-                let cand = dir.join(format!("{}.{}", name, ext));
-                if is_executable(&cand) {
-                    return Some(cand);
-                }
+                push_if_exec(dir.join(format!("{}.{}", name, ext)));
             }
             #[cfg(not(windows))]
             {
-                let cand = dir.join(name);
-                if is_executable(&cand) {
-                    return Some(cand);
-                }
+                push_if_exec(dir.join(name));
             }
         }
     }
@@ -202,7 +207,45 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
         }
     }
 
-    extras.into_iter().find(|p| is_executable(p))
+    for extra in extras {
+        push_if_exec(extra);
+    }
+    out
+}
+
+/// Cross-platform executable discovery (`PATH` + standard Homebrew / App bundle / WinGet paths).
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    find_binary_candidates(name).into_iter().next()
+}
+
+static MPV_BIN_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Resolve the preferred healthy `mpv` executable (cached process-wide).
+/// When multiple `mpv` binaries exist in `PATH` or standard fallback locations,
+/// probes them with `--version` and picks the first runnable one; if all fail,
+/// falls back to the first candidate so the real linker/runtime error still surfaces.
+pub fn find_mpv_binary() -> Option<PathBuf> {
+    MPV_BIN_CACHE
+        .get_or_init(|| {
+            let candidates = find_binary_candidates("mpv");
+            if candidates.len() <= 1 {
+                return candidates.into_iter().next();
+            }
+            for cand in &candidates {
+                let ok = std::process::Command::new(cand)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    return Some(cand.clone());
+                }
+            }
+            candidates.into_iter().next()
+        })
+        .clone()
 }
 
 fn probe_mpv_terminal_vos(mpv_bin: &Path) -> (bool, bool) {
@@ -229,24 +272,18 @@ fn probe_mpv_terminal_vos(mpv_bin: &Path) -> (bool, bool) {
 }
 
 pub fn detect_dependencies() -> DependencyStatus {
-    let has_ytdlp = find_binary("yt-dlp").is_some();
-    let mpv_bin = find_binary("mpv");
+    let mpv_bin = find_mpv_binary();
     let has_mpv = mpv_bin.is_some();
     let (has_mpv_vo_kitty, has_mpv_vo_tct) = mpv_bin
         .as_deref()
         .map(probe_mpv_terminal_vos)
         .unwrap_or((false, false));
-    let has_deno = find_binary("deno").is_some();
-    let has_ffmpeg = find_binary("ffmpeg").is_some();
     let popup_browser = crate::services::auth::detect_popup_browser().map(|(label, _)| label);
 
     DependencyStatus {
-        has_ytdlp,
         has_mpv,
         has_mpv_vo_kitty,
         has_mpv_vo_tct,
-        has_deno,
-        has_ffmpeg,
         popup_browser,
     }
 }
@@ -4428,7 +4465,7 @@ pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
 
 /// Launch `mpv` asynchronously in the background without blocking the TUI event loop.
 pub fn spawn_player(opts: &PlayOptions) -> Result<Option<Child>> {
-    let bin = find_binary("mpv").ok_or_else(|| {
+    let bin = find_mpv_binary().ok_or_else(|| {
         AppError::Player(
             "mpv not found in PATH. Install mpv (e.g. brew/winget/pacman/apt) to launch streams."
                 .to_string(),
@@ -4467,6 +4504,30 @@ pub fn spawn_player(opts: &PlayOptions) -> Result<Option<Child>> {
     Ok(Some(child))
 }
 
+/// Extract a missing shared library name from Linux `ld.so` or macOS `dyld` errors.
+fn extract_missing_shared_lib(stderr_text: &str) -> Option<String> {
+    if let Some(idx) = stderr_text.find("error while loading shared libraries:") {
+        let rest = &stderr_text[idx + "error while loading shared libraries:".len()..];
+        let lib = rest.lines().next()?.split(':').next()?.trim();
+        if !lib.is_empty() {
+            return Some(lib.to_string());
+        }
+    }
+    if let Some(idx) = stderr_text.find("Library not loaded:") {
+        let rest = &stderr_text[idx + "Library not loaded:".len()..];
+        let raw = rest.lines().next()?.trim();
+        let lib = if raw.starts_with('/') || raw.starts_with('@') {
+            raw.rsplit('/').next().unwrap_or(raw).trim()
+        } else {
+            raw
+        };
+        if !lib.is_empty() {
+            return Some(lib.to_string());
+        }
+    }
+    None
+}
+
 /// Inspect `mpv`/`ytdl_hook` `stdout` + `stderr` and exit code to surface actionable toast errors on crash.
 pub fn classify_player_crash_stderr(stderr_text: &str, exit_code: Option<i32>) -> Option<String> {
     if stderr_text.contains("addOnDisposeCallback")
@@ -4493,6 +4554,20 @@ pub fn classify_player_crash_stderr(stderr_text: &str, exit_code: Option<i32>) -
     {
         return Some(
             "Playback failed: YouTube bot check — sign in via Google Account Hub [s]"
+                .to_string(),
+        );
+    }
+    if let Some(lib) = extract_missing_shared_lib(stderr_text) {
+        return Some(format!(
+            "System mpv is broken (missing {lib}) — update/reinstall mpv & ffmpeg (e.g. `sudo pacman -Syu`) and run `phaenna doctor`"
+        ));
+    }
+    if stderr_text.contains("error while loading shared libraries")
+        || stderr_text.contains("cannot open shared object file")
+        || stderr_text.contains("Library not loaded:")
+    {
+        return Some(
+            "System mpv is broken (missing shared library) — update/reinstall mpv & ffmpeg and run `phaenna doctor`"
                 .to_string(),
         );
     }
@@ -5035,6 +5110,27 @@ mod tests {
         assert!(stdout_opt.contains("code 1"));
         assert!(stdout_opt.contains("Error parsing option focus-on-open"));
         assert!(!stdout_opt.contains("Exiting..."));
+
+        let missing_so = classify_player_crash_stderr(
+            "/usr/bin/mpv: error while loading shared libraries: libx265.so.224: cannot open shared object file: No such file or directory",
+            Some(127),
+        )
+        .unwrap();
+        assert!(missing_so.contains("System mpv is broken (missing libx265.so.224)"));
+        assert!(missing_so.contains("sudo pacman -Syu"));
+        assert!(missing_so.contains("phaenna doctor"));
+
+        let missing_dylib = classify_player_crash_stderr(
+            "dyld: Library not loaded: /opt/homebrew/opt/x265/lib/libx265.224.dylib\n  Referenced from: /opt/homebrew/bin/mpv",
+            Some(134),
+        )
+        .unwrap();
+        assert!(missing_dylib.contains("System mpv is broken (missing libx265.224.dylib)"));
+
+        let non_linker_127 = classify_player_crash_stderr("mpv: command not found", Some(127))
+            .unwrap();
+        assert!(non_linker_127.contains("Playback exited (code 127): mpv: command not found"));
+        assert!(!non_linker_127.contains("System mpv is broken"));
 
         let host_caps = crate::services::platform::detect_player_capabilities();
         let mut vid_opts = PlayOptions {
