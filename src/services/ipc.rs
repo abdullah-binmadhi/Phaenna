@@ -1189,11 +1189,14 @@ pub fn check_skip_interval_with_duration<'a>(
     segments: &'a [SponsorSegment],
     skipped_uuids: &HashSet<String>,
 ) -> Option<&'a SponsorSegment> {
+    if duration <= 0.0 {
+        return None;
+    }
     for seg in segments {
         if skipped_uuids.contains(&seg.uuid) {
             continue;
         }
-        if duration > 0.0 && seg.end_time >= (duration - 2.0).max(0.0) {
+        if seg.end_time >= (duration - 2.0).max(0.0) {
             continue;
         }
         if pos >= seg.start_time - 0.35 && pos < seg.end_time - 0.8 {
@@ -1227,6 +1230,20 @@ fn is_file_loaded_event(line: &str) -> bool {
                 .map(|e| e == "file-loaded")
         })
         .unwrap_or(false)
+}
+
+fn parse_seekable_property(line: &str) -> Option<bool> {
+    if !line.contains("\"seekable\"") {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(line).ok()?;
+    if parsed.get("event").and_then(|v| v.as_str()) != Some("property-change") {
+        return None;
+    }
+    if parsed.get("name").and_then(|v| v.as_str()) != Some("seekable") {
+        return None;
+    }
+    parsed.get("data").and_then(|v| v.as_bool())
 }
 
 fn parse_end_file_reason(line: &str) -> Option<String> {
@@ -1316,6 +1333,7 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
             (45, "audio-pitch-correction"),
             (46, "ab-loop-a"),
             (47, "ab-loop-b"),
+            (48, "seekable"),
         ];
         for (id, prop) in observe_props {
             let msg = format!("{{\"command\":[\"observe_property\",{id},\"{prop}\"]}}\n");
@@ -1396,6 +1414,8 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
         let mut skip_segments = config.skip_segments.clone();
         let mut pending_reset_start = false;
         let mut pending_unpause = false;
+        let mut file_loaded = false;
+        let mut is_seekable = false;
         let mut sb_rx: Option<oneshot::Receiver<(Vec<SponsorSegment>, Option<f64>)>> = None;
 
         // Persistent YouTube playback + watchtime tracking session (one cpn/plid for entire watch)
@@ -1521,6 +1541,9 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                         Some(cmd) => {
                             if matches!(cmd, PlayerCommand::HotSwitchStream { .. }) {
                                 pending_reset_start = true;
+                                file_loaded = false;
+                                is_seekable = false;
+                                last_dur = 0.0;
                             } else if let PlayerCommand::SwitchAudioTrack { ref video_id, .. } = cmd
                             {
                                 last_pos = 0.0;
@@ -1529,6 +1552,8 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                 marked_watched = false;
                                 pending_reset_start = true;
                                 pending_unpause = true;
+                                file_loaded = false;
+                                is_seekable = false;
                                 tracker.is_paused = false;
                                 let _ = video_id;
                             }
@@ -1547,16 +1572,22 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                         break;
                     };
 
-                    if parse_end_file_reason(&line).as_deref() == Some("eof") {
-                        let _ = config
-                            .tx
-                            .send(AppMessage::MusicTrackEof {
-                                session_id: config.session_id,
-                            })
-                            .await;
+                    if let Some(reason) = parse_end_file_reason(&line) {
+                        file_loaded = false;
+                        is_seekable = false;
+                        last_dur = 0.0;
+                        if reason == "eof" {
+                            let _ = config
+                                .tx
+                                .send(AppMessage::MusicTrackEof {
+                                    session_id: config.session_id,
+                                })
+                                .await;
+                        }
                     }
 
-                    if (pending_reset_start || pending_unpause) && is_file_loaded_event(&line) {
+                    if is_file_loaded_event(&line) {
+                        file_loaded = true;
                         if pending_reset_start {
                             pending_reset_start = false;
                             let _ = writer
@@ -1570,6 +1601,10 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                 .write_all(b"{\"command\":[\"set_property\",\"pause\",false]}\n")
                                 .await;
                         }
+                    }
+
+                    if let Some(seekable) = parse_seekable_property(&line) {
+                        is_seekable = seekable;
                     }
 
                     if let Some((cmd_name, args)) = parse_client_message(&line) {
@@ -1720,43 +1755,45 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                 prev_pos = val;
                                 last_pos = val;
 
-                                if let Some(seg) = check_skip_interval_with_duration(
-                                    val,
-                                    last_dur,
-                                    &skip_segments,
-                                    &skipped_uuids,
-                                ) {
-                                    skipped_uuids.insert(seg.uuid.clone());
-                                    let target_end = if last_dur > 2.5 {
-                                        seg.end_time.min(last_dur - 2.0)
-                                    } else {
-                                        seg.end_time
-                                    };
-                                    let seek_cmd = format!(
-                                        "{{\"command\":[\"set_property\",\"time-pos\",{:.2}]}}\n",
-                                        target_end
-                                    );
-                                    if writer.write_all(seek_cmd.as_bytes()).await.is_ok() {
-                                        let saved = (target_end - seg.start_time).max(0.0);
-                                        let cat_lbl = category_label(&seg.category).to_string();
-                                        last_skipped = Some((seg.uuid.clone(), seg.start_time, cat_lbl.clone()));
-                                        if sponsor_osd_toast {
-                                            let msg = format!("SponsorBlock: Skipped {cat_lbl} (+{saved:.0}s)");
-                                            let osd = json!({"command": ["show-text", msg, 2200]}).to_string();
-                                            let _ = writer.write_all(format!("{osd}\n").as_bytes()).await;
+                                if is_seekable && last_dur > 0.0 && (file_loaded || val > 0.1) {
+                                    if let Some(seg) = check_skip_interval_with_duration(
+                                        val,
+                                        last_dur,
+                                        &skip_segments,
+                                        &skipped_uuids,
+                                    ) {
+                                        skipped_uuids.insert(seg.uuid.clone());
+                                        let target_end = if last_dur > 2.5 {
+                                            seg.end_time.min(last_dur - 2.0)
+                                        } else {
+                                            seg.end_time
+                                        };
+                                        let seek_cmd = format!(
+                                            "{{\"command\":[\"set_property\",\"time-pos\",{:.2}]}}\n",
+                                            target_end
+                                        );
+                                        if writer.write_all(seek_cmd.as_bytes()).await.is_ok() {
+                                            let saved = (target_end - seg.start_time).max(0.0);
+                                            let cat_lbl = category_label(&seg.category).to_string();
+                                            last_skipped = Some((seg.uuid.clone(), seg.start_time, cat_lbl.clone()));
+                                            if sponsor_osd_toast {
+                                                let msg = format!("SponsorBlock: Skipped {cat_lbl} (+{saved:.0}s)");
+                                                let osd = json!({"command": ["show-text", msg, 2200]}).to_string();
+                                                let _ = writer.write_all(format!("{osd}\n").as_bytes()).await;
+                                            }
+                                            tracker.sb_skipped_session += saved;
+                                            *tracker.sb_cats.entry(seg.category.clone()).or_insert(0.0) +=
+                                                saved;
+                                            let _ = db::user::add_sponsorblock_saved_secs(&config.pool, saved).await;
+                                            let _ = config
+                                                .tx
+                                                .send(AppMessage::SponsorSkipped {
+                                                    video_id: config.video_id.clone(),
+                                                    category: cat_lbl,
+                                                    saved_secs: saved,
+                                                })
+                                                .await;
                                         }
-                                        tracker.sb_skipped_session += saved;
-                                        *tracker.sb_cats.entry(seg.category.clone()).or_insert(0.0) +=
-                                            saved;
-                                        let _ = db::user::add_sponsorblock_saved_secs(&config.pool, saved).await;
-                                        let _ = config
-                                            .tx
-                                            .send(AppMessage::SponsorSkipped {
-                                                video_id: config.video_id.clone(),
-                                                category: cat_lbl,
-                                                saved_secs: saved,
-                                            })
-                                            .await;
                                     }
                                 }
 
@@ -1933,6 +1970,35 @@ mod tests {
             video_duration: 600.0,
         }];
         assert!(check_skip_interval_with_duration(586.0, 600.0, &ending_segs, &HashSet::new()).is_none());
+
+        // 0s intro segment must NOT trigger before duration is known (prevents seeking past EOF on uninitialized stream)
+        let intro_segs = vec![SponsorSegment {
+            uuid: "seg-intro".to_string(),
+            category: "intro".to_string(),
+            action_type: "skip".to_string(),
+            start_time: 0.0,
+            end_time: 24.0,
+            video_duration: 982.0,
+        }];
+        assert!(check_skip_interval_with_duration(0.0, 0.0, &intro_segs, &HashSet::new()).is_none());
+        assert_eq!(
+            check_skip_interval_with_duration(0.2, 982.0, &intro_segs, &HashSet::new())
+                .map(|s| s.uuid.as_str()),
+            Some("seg-intro")
+        );
+
+        assert_eq!(
+            parse_seekable_property(r#"{"event":"property-change","id":48,"name":"seekable","data":true}"#),
+            Some(true)
+        );
+        assert_eq!(
+            parse_seekable_property(r#"{"event":"property-change","id":48,"name":"seekable","data":false}"#),
+            Some(false)
+        );
+        assert_eq!(
+            parse_seekable_property(r#"{"event":"property-change","id":1,"name":"time-pos","data":1.0}"#),
+            None
+        );
 
         let track_json = serde_json::json!([
             {"id": 1, "type": "video", "selected": true},
