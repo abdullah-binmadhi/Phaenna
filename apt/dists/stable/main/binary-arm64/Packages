@@ -58,3 +58,23 @@ Description: Phaenna — High-definition terminal YouTube & YouTube Music client
  with crisp thumbnails, SponsorBlock auto-skip, Karaoke mode, and proxy support.
 License: MIT
 
+Package: phaenna
+Version: 2.8.4
+Architecture: arm64
+Maintainer: Abdullah Binmadhi <abdullah-binmadhi@users.noreply.github.com>
+Installed-Size: 16298
+Depends: mpv, ffmpeg, ca-certificates
+Recommends: yt-dlp, curl
+Filename: pool/main/phaenna_2.8.4_arm64.deb
+Size: 8515742
+MD5sum: cf168bfd4dc76c816c353319ac509ae7
+SHA1: 4e7529e1bd4ce083e8e28dd087e7c684bce71ab2
+SHA256: 54bf3d31da7c796859b2763f1b79bc1dfb2fddfee69c20a48662235e2b2d7005
+Section: video
+Priority: optional
+Homepage: https://github.com/abdullah-binmadhi/Phaenna
+Description: Phaenna — High-definition terminal YouTube & YouTube Music client
+ Fast, lightweight terminal YouTube & YouTube Music theatre powered by mpv,
+ with crisp thumbnails, SponsorBlock auto-skip, Karaoke mode, and proxy support.
+License: MIT
+
