@@ -1035,8 +1035,9 @@ fn default_theme_index() -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PerformanceMode {
-    Efficient,
     #[default]
+    Swift,
+    Efficient,
     Balanced,
     Quality,
     Manual,
@@ -1044,19 +1045,31 @@ pub enum PerformanceMode {
 
 #[allow(dead_code)]
 impl PerformanceMode {
-    pub const ALL: [Self; 4] = [Self::Efficient, Self::Balanced, Self::Quality, Self::Manual];
+    pub const ALL: [Self; 5] = [
+        Self::Swift,
+        Self::Efficient,
+        Self::Balanced,
+        Self::Quality,
+        Self::Manual,
+    ];
 
     pub const fn next(self) -> Self {
         match self {
+            Self::Swift => Self::Efficient,
             Self::Efficient => Self::Balanced,
             Self::Balanced => Self::Quality,
             Self::Quality => Self::Manual,
-            Self::Manual => Self::Efficient,
+            Self::Manual => Self::Swift,
         }
+    }
+
+    pub const fn is_swift(self) -> bool {
+        matches!(self, Self::Swift)
     }
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Swift => "Swift",
             Self::Efficient => "Efficient",
             Self::Balanced => "Balanced",
             Self::Quality => "Quality",
@@ -1066,6 +1079,7 @@ impl PerformanceMode {
 
     pub const fn short_badge(self) -> &'static str {
         match self {
+            Self::Swift => "SWIFT",
             Self::Efficient => "ECO",
             Self::Balanced => "BAL",
             Self::Quality => "MAX",
@@ -1075,6 +1089,7 @@ impl PerformanceMode {
 
     pub const fn summary(self) -> &'static str {
         match self {
+            Self::Swift => "Instant start | 1440p HW VP9 | 0 shaders | Manual reduce",
             Self::Efficient => "~350MB RAM | 48M buf | Light Luma CAS",
             Self::Balanced => "~650MB RAM | Cool HW VP9 | 1x 4:4:4 + Deblock",
             Self::Quality => "~1.4GB RAM | 512M buf | Full 4K 2x Master",
@@ -1092,7 +1107,7 @@ impl PerformanceMode {
 
     pub const fn loads_multistreams(self, config_multi: bool) -> bool {
         match self {
-            Self::Efficient => false,
+            Self::Swift | Self::Efficient => false,
             Self::Balanced | Self::Quality | Self::Manual => config_multi,
         }
     }
@@ -1585,6 +1600,19 @@ impl Default for ManualMasteringConfig {
 impl ManualMasteringConfig {
     pub const fn from_preset(mode: PerformanceMode) -> Self {
         match mode {
+            PerformanceMode::Swift => Self {
+                super_res: SuperResMode::Off,
+                codec_priority: CodecPriority::Vp9HwFirst,
+                hwdec: HwdecMode::AutoZeroCopy,
+                hdr_compute_peak: false,
+                tone_map: ToneMapMode::Spline,
+                glsl_stage: GlslStageMode::Off,
+                deband: DebandTier::Off,
+                gpu_scaler: GpuScalerMode::Spline36,
+                demuxer_cache: DemuxerCachePreset::Small48M,
+                organic_grain: OrganicGrainTier::Off,
+                governor_mode: DynamicGovernorMode::CoolGuard,
+            },
             PerformanceMode::Efficient => Self {
                 super_res: SuperResMode::Off,
                 codec_priority: CodecPriority::AutoSilicon,
@@ -3924,6 +3952,12 @@ mod tests {
         assert!(!sb2.auto_skips_category("intro"));
         assert!(!SponsorBlockMode::Off.auto_skips_category("sponsor"));
 
+        assert_eq!(PerformanceMode::default(), PerformanceMode::Swift);
+        assert!(PerformanceMode::Swift.is_swift());
+        assert_eq!(PerformanceMode::Swift.short_badge(), "SWIFT");
+        assert!(!PerformanceMode::Swift.loads_multistreams(true));
+        assert_eq!(PerformanceMode::Swift.demuxer_limits(), ("48MiB", "16MiB"));
+        assert_eq!(PerformanceMode::Swift.next(), PerformanceMode::Efficient);
         assert_eq!(PerformanceMode::Balanced.short_badge(), "BAL");
         assert_eq!(PerformanceMode::Efficient.demuxer_limits(), ("48MiB", "16MiB"));
         assert!(!PerformanceMode::Efficient.loads_multistreams(true));
@@ -3971,8 +4005,21 @@ mod tests {
     #[test]
     fn test_manual_mastering_presets_and_cool_balanced() {
         assert_eq!(PerformanceMode::Quality.next(), PerformanceMode::Manual);
-        assert_eq!(PerformanceMode::Manual.next(), PerformanceMode::Efficient);
+        assert_eq!(PerformanceMode::Manual.next(), PerformanceMode::Swift);
         assert_eq!(PerformanceMode::Manual.short_badge(), "MAN");
+
+        // Swift preset: instant start, VP9 HW-first, zero shaders, 48M buffer, cool guard
+        let swift = ManualMasteringConfig::from_preset(PerformanceMode::Swift);
+        assert_eq!(swift.super_res, SuperResMode::Off);
+        assert_eq!(swift.codec_priority, CodecPriority::Vp9HwFirst);
+        assert_eq!(swift.hwdec, HwdecMode::AutoZeroCopy);
+        assert!(!swift.hdr_compute_peak);
+        assert_eq!(swift.glsl_stage, GlslStageMode::Off);
+        assert_eq!(swift.deband, DebandTier::Off);
+        assert_eq!(swift.gpu_scaler, GpuScalerMode::Spline36);
+        assert_eq!(swift.demuxer_cache, DemuxerCachePreset::Small48M);
+        assert_eq!(swift.organic_grain, OrganicGrainTier::Off);
+        assert_eq!(swift.governor_mode, DynamicGovernorMode::CoolGuard);
 
         // Balanced preset is tuned cool with AutoSilicon + Subtle Organic Grain ON by default
         let bal = ManualMasteringConfig::from_preset(PerformanceMode::Balanced);

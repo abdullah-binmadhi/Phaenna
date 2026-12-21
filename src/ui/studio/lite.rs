@@ -123,14 +123,21 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
         ))),
         preset_rows[0],
     );
+    let swift_col = Color::Rgb(34, 211, 238);
+    let is_swift = state.config.performance_mode.is_swift();
     let mode_pills = [
         (
-            "[1 Eco (Cool & Battery)]".to_string(),
+            "[0 Swift (Fastest)]".to_string(),
+            pill_style(is_swift, swift_col),
+            PlayOptionsHit::SetPerformanceMode(PerformanceMode::Swift),
+        ),
+        (
+            "[1 Eco (Cool)]".to_string(),
             pill_style(state.config.performance_mode == PerformanceMode::Efficient, emerald),
             PlayOptionsHit::SetPerformanceMode(PerformanceMode::Efficient),
         ),
         (
-            "[2 Balanced (Everyday)]".to_string(),
+            "[2 Balanced]".to_string(),
             pill_style(
                 matches!(
                     state.config.performance_mode,
@@ -141,7 +148,7 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
             PlayOptionsHit::SetPerformanceMode(PerformanceMode::Balanced),
         ),
         (
-            "[3 Quality (Sharpest)]".to_string(),
+            "[3 Quality]".to_string(),
             pill_style(state.config.performance_mode == PerformanceMode::Quality, amber),
             PlayOptionsHit::SetPerformanceMode(PerformanceMode::Quality),
         ),
@@ -230,13 +237,60 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
         .split(rows[2]);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "Video Resolution",
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
-        ))),
-        res_rows[0],
-    );
+    let active_h = if state.live_playback.current_stream_height > 0 {
+        state.live_playback.current_stream_height
+    } else {
+        state.live_playback.swift_target_height
+    };
+    let buffering_alert =
+        state.live_playback.paused_for_cache || state.live_playback.stall_count > 0;
+    let at_swift_floor = is_swift && active_h > 0 && active_h <= 720;
+    if is_swift || buffering_alert {
+        let hdr = if is_swift {
+            format!("Video Resolution (Swift: {active_h}p) ")
+        } else {
+            "Video Resolution ".to_string()
+        };
+        let btn_lbl = "[ Reduce Resolution ]";
+        let btn_style = if at_swift_floor {
+            Style::default().fg(theme.text_dim)
+        } else if buffering_alert {
+            Style::default().fg(amber).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(swift_col).add_modifier(Modifier::BOLD)
+        };
+        let prefix_len = hdr.chars().count() as u16;
+        let btn_len = btn_lbl.chars().count() as u16;
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    hdr,
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(btn_lbl, btn_style),
+            ])),
+            res_rows[0],
+        );
+        if prefix_len < res_rows[0].width {
+            hits.push((
+                Rect::new(
+                    res_rows[0].x + prefix_len,
+                    res_rows[0].y,
+                    btn_len.min(res_rows[0].width - prefix_len),
+                    1,
+                ),
+                PlayOptionsHit::ReduceResolution,
+            ));
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Video Resolution",
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ))),
+            res_rows[0],
+        );
+    }
     let q_pills: Vec<(String, Style, PlayOptionsHit)> = Quality::ALL
         .iter()
         .enumerate()
@@ -251,9 +305,14 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
                 Quality::P360 => "[360p]",
                 Quality::AudioOnly => "[Audio]",
             };
+            let active = if is_swift {
+                *q == Quality::Best
+            } else {
+                state.play_quality_idx == idx
+            };
             (
                 lbl.to_string(),
-                pill_style(state.play_quality_idx == idx, emerald),
+                pill_style(active, if is_swift { swift_col } else { emerald }),
                 PlayOptionsHit::SelectQuality(idx),
             )
         })

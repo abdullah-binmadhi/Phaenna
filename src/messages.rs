@@ -210,6 +210,19 @@ pub enum AppMessage {
     FullscreenToggleFromPlayer {
         enabled: bool,
     },
+    ReduceResolutionFromPlayer,
+    SelectQualityFromPlayer {
+        height: u16,
+        target_fps: u16,
+    },
+    StoryboardReady {
+        video_id: String,
+        file_path: String,
+        width: u32,
+        height: u32,
+        frame_count: u32,
+        interval_secs: f64,
+    },
     LinuxFullscreenYielded {
         address: String,
         mode: i32,

@@ -126,6 +126,7 @@ fn short_grain_badge(g: crate::config::OrganicGrainTier) -> &'static str {
 fn short_perf_badge(p: crate::config::PerformanceMode) -> &'static str {
     use crate::config::PerformanceMode;
     match p {
+        PerformanceMode::Swift => "Swift",
         PerformanceMode::Efficient => "Eco",
         PerformanceMode::Balanced => "Balanced",
         PerformanceMode::Quality => "Quality",
@@ -794,6 +795,11 @@ pub fn dropdown_options_for_action(
         HubActionId::PerformanceMode => {
             use crate::config::PerformanceMode;
             let modes = [
+                (
+                    PerformanceMode::Swift,
+                    "Swift",
+                    "Instant start, 1440p HW VP9, 0 shaders, manual reduce",
+                ),
                 (PerformanceMode::Efficient, "Eco", "Coolest & quietest battery mode"),
                 (PerformanceMode::Balanced, "Balanced", "Everyday smooth clarity & cool fans"),
                 (PerformanceMode::Quality, "Quality", "Sharpest picture, optimized thermals"),

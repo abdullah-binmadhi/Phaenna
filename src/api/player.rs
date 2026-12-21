@@ -496,7 +496,9 @@ pub fn build_hud_preset_labels(
     } else {
         audio_eq_preset.label().to_string()
     };
-    let shader_preset = if is_sprout {
+    let shader_preset = if eff_perf_mode == PerformanceMode::Swift {
+        "Swift (Off)".to_string()
+    } else if is_sprout {
         if eff_perf_mode == PerformanceMode::Efficient
             || shader_mode == VideoShaderMode::Off
             || eff_master.glsl_stage == GlslStageMode::Off
@@ -522,6 +524,7 @@ pub fn build_hud_preset_labels(
         .to_string()
     };
     let mode_lbl = match eff_perf_mode {
+        PerformanceMode::Swift => "Swift",
         PerformanceMode::Efficient => "Eco",
         PerformanceMode::Balanced => "Balanced",
         PerformanceMode::Quality => "Quality",
@@ -1705,6 +1708,7 @@ mp.register_script_message("phaenna-set-motion", function(mode)
         sync_motion_cadence()
     end
 end)
+local reduce_btn_refresh = nil
 mp.register_script_message("phaenna-set-perf", function(p)
     if p and p ~= "" then
         perf_mode = p
@@ -1712,6 +1716,7 @@ mp.register_script_message("phaenna-set-perf", function(p)
         prev_deband = nil
         governor_tick()
         sync_motion_cadence()
+        if reduce_btn_refresh then reduce_btn_refresh() end
     end
 end)
 mp.register_script_message("phaenna-shaders-reset", function()
@@ -3284,6 +3289,7 @@ local function toggle_chat_overlay()
         chat_ov:remove()
         clear_chat_media_slots()
     end
+    if reduce_btn_refresh then reduce_btn_refresh() end
 end
 
 local function cycle_chat_style()
@@ -3424,7 +3430,682 @@ local function point_in_rect(x, y, r)
     return r and x >= r.x0 and x <= r.x1 and y >= r.y0 and y <= r.y1
 end
 
+local reduce_ov = mp.create_osd_overlay("ass-events")
+local rr_state = {
+    rect = nil,
+    panel_rect = nil,
+    hitboxes = {},
+    visible = false,
+    menu_open = false,
+    selected_h = 1080,
+    hover_key = nil,
+    buffering = false,
+    busy = false,
+    fps_live = 0,
+    tiers = nil,
+    last_click = 0,
+    hide_timer = nil,
+    busy_timer = nil,
+}
+;(function()
+    local FIXED_RES = { 2160, 1440, 1080, 720, 480 }
+
+    local function res_label(h)
+        if h >= 2000 then return "4K" end
+        return tostring(h) .. "p"
+    end
+
+    local function rounded_path(w, h, r)
+        return string.format(
+            "m %d 0 l %d 0 b %d 0 %d 0 %d %d l %d %d b %d %d %d %d %d %d l %d %d b %d %d 0 %d 0 %d l 0 %d b 0 0 0 0 %d 0",
+            r,
+            w - r,
+            w, w, w, r,
+            w, h - r,
+            w, h, w, h, w - r, h,
+            r, h,
+            0, h, h, h - r,
+            r,
+            r
+        )
+    end
+
+    local function rect_box(x0, y0, x1, y1, bord, fill, fill_a, border, border_a, rad)
+        local w = math.max(1, math.floor(x1 - x0 + 0.5))
+        local h = math.max(1, math.floor(y1 - y0 + 0.5))
+        return string.format(
+            "{\\an7\\pos(%d,%d)\\p1\\bord%.2f\\shad0\\1c%s\\1a%s\\3c%s\\3a%s}%s{\\p0}\n",
+            math.floor(x0 + 0.5), math.floor(y0 + 0.5), bord,
+            fill, fill_a, border, border_a,
+            rounded_path(w, h, rad)
+        )
+    end
+
+    local function text_at(align, x, y, fs, bold, color, txt)
+        return string.format(
+            "{\\an%d\\pos(%.1f,%.1f)\\fnsans-serif\\fs%d\\b%d\\bord0\\shad1\\1c%s\\1a&H00&}%s\n",
+            align, x, y, fs, bold and 1 or 0, color, txt
+        )
+    end
+
+    local function compute_sc()
+        local osd_w, osd_h = mp.get_osd_size()
+        if not osd_w or osd_w <= 0 or not osd_h or osd_h <= 0 then
+            return nil
+        end
+        return osd_w, osd_h, math.max(0.75, math.min(osd_w / 1280.0, osd_h / 720.0))
+    end
+
+    local function compute_rect()
+        local osd_w, osd_h, sc = compute_sc()
+        if not osd_w then return nil end
+        local w = math.floor(168 * sc + 0.5)
+        local h = math.floor(34 * sc + 0.5)
+        local x1 = osd_w - math.floor(22 * sc + 0.5)
+        local y1 = osd_h - math.floor(76 * sc + 0.5)
+        return {
+            x0 = x1 - w,
+            y0 = y1 - h,
+            x1 = x1,
+            y1 = y1,
+            osd_w = osd_w,
+            osd_h = osd_h,
+            sc = sc,
+        }
+    end
+
+    local function can_show()
+        if chat_visible or chat_compose then
+            return false
+        end
+        if not mp.get_property_bool("demuxer-via-network", false) then
+            return false
+        end
+        local dur = mp.get_property_number("duration", 0) or 0
+        if dur <= 0 then
+            return false
+        end
+        return true
+    end
+
+    local function current_video_info()
+        local cur_h = math.floor((mp.get_property_number("video-params/h", 0) or 0) + 0.5)
+        local fps = rr_state.fps_live
+        if not fps or fps <= 0 then
+            fps = mp.get_property_number("container-fps", 0) or 0
+        end
+        if fps <= 0 then
+            fps = mp.get_property_number("estimated-vf-fps", 0) or 0
+        end
+        local fps_int = (fps > 40) and 60 or ((fps > 0) and 30 or 0)
+        return cur_h, fps, fps_int
+    end
+
+    local function tier_info(h)
+        if type(rr_state.tiers) == "table" and #rr_state.tiers > 0 then
+            for _, t in ipairs(rr_state.tiers) do
+                if t.h == h then
+                    return { avail = true, f60 = t.f60 == true, f30 = t.f30 == true }
+                end
+            end
+            return { avail = false, f60 = false, f30 = false }
+        end
+        return { avail = true, f60 = (h >= 720), f30 = true }
+    end
+
+    local function pick_initial_res(cur_h)
+        for _, h in ipairs(FIXED_RES) do
+            if cur_h > 0 and math.abs(cur_h - h) <= 30 then
+                return h
+            end
+        end
+        local best = nil
+        for _, h in ipairs(FIXED_RES) do
+            local info = tier_info(h)
+            if info.avail then
+                if not best then best = h end
+                if cur_h > 0 and h <= cur_h then
+                    return h
+                end
+            end
+        end
+        return best or 1080
+    end
+
+    local function hide_all()
+        rr_state.visible = false
+        rr_state.menu_open = false
+        rr_state.panel_rect = nil
+        rr_state.hitboxes = {}
+        rr_state.hover_key = nil
+        reduce_ov.data = ""
+        reduce_ov:update()
+    end
+
+    local function render()
+        if (not rr_state.visible and not rr_state.menu_open) or not can_show() then
+            hide_all()
+            return
+        end
+        local r = compute_rect()
+        if not r then
+            rr_state.rect = nil
+            rr_state.panel_rect = nil
+            rr_state.hitboxes = {}
+            reduce_ov.data = ""
+            reduce_ov:update()
+            return
+        end
+        rr_state.rect = r
+        reduce_ov.res_x = r.osd_w
+        reduce_ov.res_y = r.osd_h
+
+        local sc = r.sc
+        local cur_h, cur_fps, cur_fps_int = current_video_info()
+        local hitboxes = {}
+        local parts = {}
+
+        -- Trigger pill (bottom-right)
+        local trig_hover = (rr_state.hover_key == "trigger")
+        local trig_fill = (trig_hover or rr_state.menu_open) and "&H2F261F&" or "&H201B18&"
+        local trig_border = (rr_state.buffering or rr_state.menu_open or trig_hover) and "&H24BFFB&" or "&HEED322&"
+        local trig_rad = math.max(4, math.floor(8 * sc + 0.5))
+        local trig_fs = math.max(14, math.floor(19 * sc + 0.5))
+        table.insert(parts, rect_box(r.x0, r.y0, r.x1, r.y1, 1.5 * sc, trig_fill, "&H24&", trig_border, "&H14&", trig_rad))
+
+        local arrow = rr_state.menu_open and "▾" or "▴"
+        local trig_txt
+        if rr_state.busy then
+            trig_txt = "↓ Switching..."
+        elseif cur_h > 0 and cur_fps_int > 0 then
+            local short_res = (cur_h >= 2000) and "4K" or (tostring(cur_h) .. "p")
+            trig_txt = string.format("%s %s · %d", arrow, short_res, cur_fps_int)
+        elseif cur_h > 0 then
+            local short_res = (cur_h >= 2000) and "4K" or (tostring(cur_h) .. "p")
+            trig_txt = string.format("%s %s", arrow, short_res)
+        else
+            trig_txt = string.format("%s Quality", arrow)
+        end
+        table.insert(parts, text_at(5, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, trig_fs, true, "&HFFFFFF&", trig_txt))
+        table.insert(hitboxes, { x0 = r.x0, y0 = r.y0, x1 = r.x1, y1 = r.y1, key = "trigger", action = "toggle_menu" })
+
+        -- Partitioned 2-column drop-up card
+        rr_state.panel_rect = nil
+        if rr_state.menu_open then
+            local left_w = math.floor(144 * sc + 0.5)
+            local right_w = math.floor(136 * sc + 0.5)
+            local pw = left_w + right_w + 1
+            local hdr_h = math.floor(30 * sc + 0.5)
+            local row_h = math.floor(34 * sc + 0.5)
+            local pad = math.floor(6 * sc + 0.5)
+            local gap = math.floor(8 * sc + 0.5)
+            local ph = hdr_h + 1 + pad + row_h * #FIXED_RES + pad
+
+            local px1 = r.x1
+            local px0 = math.max(math.floor(10 * sc + 0.5), px1 - pw)
+            local py1 = r.y0 - gap
+            local py0 = math.max(math.floor(10 * sc + 0.5), py1 - ph)
+            local div_x = px0 + left_w
+            local hdr_y = py0 + hdr_h
+            rr_state.panel_rect = { x0 = px0, y0 = py0, x1 = px1, y1 = py1 }
+
+            local rad_p = math.max(5, math.floor(10 * sc + 0.5))
+            local rad_row = math.max(3, math.floor(6 * sc + 0.5))
+            local fs_hdr = math.max(11, math.floor(13 * sc + 0.5))
+            local fs_row = math.max(14, math.floor(18 * sc + 0.5))
+            local border_c = rr_state.buffering and "&H24BFFB&" or "&HEED322&"
+
+            -- Outer glass card
+            table.insert(parts, rect_box(px0, py0, px1, py1, 1.4 * sc, "&H1B1714&", "&H16&", border_c, "&H24&", rad_p))
+
+            -- Crisp horizontal & vertical partition dividers
+            table.insert(parts, rect_box(px0 + 1, hdr_y, px1 - 1, hdr_y + 1, 0, "&H524A44&", "&H38&", "&H524A44&", "&HFF&", 0))
+            table.insert(parts, rect_box(div_x, py0 + 1, div_x + 1, py1 - 1, 0, "&H524A44&", "&H38&", "&H524A44&", "&HFF&", 0))
+
+            -- Headers
+            table.insert(parts, text_at(5, px0 + left_w / 2, py0 + hdr_h / 2, fs_hdr, true, "&HEED322&", "RESOLUTION"))
+            table.insert(parts, text_at(5, div_x + 1 + right_w / 2, py0 + hdr_h / 2, fs_hdr, true, "&HEED322&", "FRAME RATE"))
+
+            -- Left partition: fixed 1440p, 1080p, 720p, 480p
+            local sel_h = rr_state.selected_h
+            for i, h in ipairs(FIXED_RES) do
+                local ry0 = hdr_y + 1 + pad + (i - 1) * row_h
+                local ry1 = ry0 + row_h
+                local info = tier_info(h)
+                local key = "q_" .. tostring(h)
+                local hov = info.avail and (rr_state.hover_key == key)
+                local is_sel = (h == sel_h)
+                if hov then
+                    table.insert(parts, rect_box(px0 + pad, ry0, div_x - pad, ry1, 0, "&H332A22&", "&H10&", "&H332A22&", "&HFF&", rad_row))
+                end
+                local dot = is_sel and "● " or "  "
+                local txt_col
+                if not info.avail then
+                    txt_col = "&H66605A&"
+                elseif is_sel then
+                    txt_col = "&HEED322&"
+                else
+                    txt_col = "&HFFFFFF&"
+                end
+                table.insert(parts, text_at(4, px0 + pad + 18 * sc, (ry0 + ry1) / 2, fs_row, is_sel or hov, txt_col, dot .. res_label(h)))
+                if info.avail then
+                    table.insert(hitboxes, {
+                        x0 = px0 + pad, y0 = ry0, x1 = div_x - pad, y1 = ry1,
+                        key = key, action = "select_res", payload = h,
+                    })
+                end
+            end
+
+            -- Right partition: 60 fps & 30 fps for selected resolution
+            local sel_info = tier_info(sel_h)
+            local f60_avail = sel_info.avail and sel_info.f60
+            local f30_avail = sel_info.avail and (sel_info.f30 or not sel_info.f60)
+            local cur_matches_sel = (cur_h > 0 and math.abs(cur_h - sel_h) <= 30)
+            local fps_opts = {
+                { fps = 60, avail = f60_avail, active = (cur_matches_sel and cur_fps > 40) },
+                { fps = 30, avail = f30_avail, active = (cur_matches_sel and cur_fps > 0 and cur_fps <= 40) },
+            }
+            for i, o in ipairs(fps_opts) do
+                local ry0 = hdr_y + 1 + pad + (i - 1) * row_h
+                local ry1 = ry0 + row_h
+                local key = "fps_" .. tostring(o.fps)
+                local hov = o.avail and (rr_state.hover_key == key)
+                if hov then
+                    table.insert(parts, rect_box(div_x + 1 + pad, ry0, px1 - pad, ry1, 0, "&H332A22&", "&H10&", "&H332A22&", "&HFF&", rad_row))
+                end
+                local dot = o.active and "● " or "  "
+                local txt_col
+                if not o.avail then
+                    txt_col = "&H66605A&"
+                elseif o.active then
+                    txt_col = "&HEED322&"
+                elseif hov then
+                    txt_col = "&H24BFFB&"
+                else
+                    txt_col = "&HFFFFFF&"
+                end
+                table.insert(parts, text_at(4, div_x + 1 + pad + 14 * sc, (ry0 + ry1) / 2, fs_row, o.active or hov, txt_col, dot .. tostring(o.fps) .. " fps"))
+                if o.avail then
+                    table.insert(hitboxes, {
+                        x0 = div_x + 1 + pad, y0 = ry0, x1 = px1 - pad, y1 = ry1,
+                        key = key, action = "select_fps", payload = o.fps,
+                    })
+                end
+            end
+        end
+
+        rr_state.hitboxes = hitboxes
+        reduce_ov.data = table.concat(parts)
+        reduce_ov:update()
+    end
+
+    local function schedule_hide()
+        if rr_state.hide_timer then
+            rr_state.hide_timer:kill()
+            rr_state.hide_timer = nil
+        end
+        if rr_state.menu_open or rr_state.buffering or rr_state.hover_key ~= nil or rr_state.busy then
+            return
+        end
+        rr_state.hide_timer = mp.add_timeout(2.8, function()
+            rr_state.hide_timer = nil
+            if not rr_state.menu_open and not rr_state.buffering and rr_state.hover_key == nil and not rr_state.busy then
+                hide_all()
+            end
+        end)
+    end
+
+    local function bump_visibility(force_show)
+        if not can_show() then
+            hide_all()
+            return
+        end
+        if not (rr_state.menu_open or rr_state.buffering or rr_state.busy or force_show) then
+            return
+        end
+        rr_state.visible = true
+        render()
+        schedule_hide()
+    end
+
+    local function hit_at(mx, my)
+        if not mx or not my then return nil end
+        for _, hb in ipairs(rr_state.hitboxes) do
+            if point_in_rect(mx, my, hb) then
+                return hb
+            end
+        end
+        return nil
+    end
+
+    local function start_busy()
+        rr_state.busy = true
+        if rr_state.busy_timer then
+            rr_state.busy_timer:kill()
+        end
+        rr_state.busy_timer = mp.add_timeout(4.5, function()
+            rr_state.busy_timer = nil
+            rr_state.busy = false
+            render()
+            schedule_hide()
+        end)
+    end
+
+    local function handle_click()
+        if not rr_state.visible and not rr_state.menu_open then
+            return false
+        end
+        local mx, my = mp.get_mouse_pos()
+        local hb = hit_at(mx, my)
+        if not hb then
+            if rr_state.menu_open then
+                rr_state.menu_open = false
+                render()
+                schedule_hide()
+                return true
+            end
+            return false
+        end
+
+        local now = mp.get_time()
+        if hb.action == "toggle_menu" then
+            rr_state.menu_open = not rr_state.menu_open
+            if rr_state.menu_open then
+                local cur_h = current_video_info()
+                rr_state.selected_h = pick_initial_res(cur_h)
+            end
+            rr_state.visible = true
+            render()
+            schedule_hide()
+            return true
+        elseif hb.action == "select_res" and hb.payload then
+            rr_state.selected_h = hb.payload
+            render()
+            return true
+        elseif hb.action == "select_fps" and hb.payload then
+            if (now - rr_state.last_click) < 0.8 then return true end
+            rr_state.last_click = now
+            local h = rr_state.selected_h or 1080
+            local fps = hb.payload
+            rr_state.menu_open = false
+            start_busy()
+            render()
+            mp.commandv("script-message", "phaenna-ipc-select-quality", tostring(h), tostring(fps))
+            return true
+        end
+        return false
+    end
+
+    reduce_btn_refresh = render
+    rr_state.render = render
+    rr_state.schedule_hide = schedule_hide
+    rr_state.handle_click = handle_click
+
+    mp.register_script_message("phaenna-set-quality-menu", function(payload_str)
+        local parsed = utils.parse_json(payload_str or "")
+        if type(parsed) == "table" and #parsed > 0 then
+            local clean = {}
+            for _, t in ipairs(parsed) do
+                if type(t) == "table" and tonumber(t.h) then
+                    table.insert(clean, {
+                        h = math.floor(tonumber(t.h)),
+                        f60 = (t.f60 == true),
+                        f30 = (t.f30 == true),
+                    })
+                end
+            end
+            if #clean > 0 then
+                rr_state.tiers = clean
+                if rr_state.visible or rr_state.menu_open then
+                    render()
+                end
+            end
+        end
+    end)
+
+    mp.observe_property("paused-for-cache", "bool", function(_, val)
+        rr_state.buffering = (val == true)
+        if rr_state.buffering then
+            bump_visibility(true)
+        elseif rr_state.visible or rr_state.menu_open then
+            render()
+            schedule_hide()
+        end
+    end)
+
+    mp.observe_property("mouse-pos", "native", function(_, val)
+        if type(val) == "table" and val.hover == false then
+            if rr_state.hover_key ~= nil then
+                rr_state.hover_key = nil
+                if rr_state.visible or rr_state.menu_open then
+                    render()
+                    schedule_hide()
+                end
+            end
+            return
+        end
+        local mx, my
+        if type(val) == "table" and val.x ~= nil and val.y ~= nil then
+            mx, my = val.x, val.y
+        else
+            mx, my = mp.get_mouse_pos()
+        end
+        local hb = (rr_state.visible or rr_state.menu_open) and hit_at(mx, my) or nil
+        local next_key = hb and hb.key or nil
+        local hover_changed = (next_key ~= rr_state.hover_key)
+        rr_state.hover_key = next_key
+        if not rr_state.menu_open then
+            bump_visibility(true)
+        elseif hover_changed then
+            render()
+            schedule_hide()
+        end
+    end)
+
+    mp.observe_property("osd-dimensions", "native", function(_, _)
+        if rr_state.visible or rr_state.menu_open then
+            render()
+        end
+    end)
+
+    mp.observe_property("container-fps", "number", function(_, val)
+        if val and val > 0 then
+            rr_state.fps_live = val
+            if rr_state.busy_timer then
+                rr_state.busy_timer:kill()
+                rr_state.busy_timer = nil
+            end
+            rr_state.busy = false
+            if rr_state.visible or rr_state.menu_open then
+                render()
+                schedule_hide()
+            end
+        end
+    end)
+
+    mp.observe_property("video-params/h", "number", function(_, _)
+        if rr_state.busy_timer then
+            rr_state.busy_timer:kill()
+            rr_state.busy_timer = nil
+        end
+        rr_state.busy = false
+        if rr_state.visible or rr_state.menu_open then
+            render()
+            schedule_hide()
+        end
+    end)
+end)()
+
+;(function()
+    local SB_OVERLAY_ID = 55
+    local sb_ov = mp.create_osd_overlay("ass-events")
+    local sb = nil
+    local shown = false
+    local last_sig = nil
+
+    local function fmt_ts(secs)
+        local s = math.max(0, math.floor(secs + 0.5))
+        local h = math.floor(s / 3600)
+        local m = math.floor((s % 3600) / 60)
+        local rem = s % 60
+        if h > 0 then
+            return string.format("%d:%02d:%02d", h, m, rem)
+        end
+        return string.format("%d:%02d", m, rem)
+    end
+
+    local function rounded_path(w, h, r)
+        return string.format(
+            "m %d 0 l %d 0 b %d 0 %d 0 %d %d l %d %d b %d %d %d %d %d %d l %d %d b %d %d 0 %d 0 %d l 0 %d b 0 0 0 0 %d 0",
+            r,
+            w - r,
+            w, w, w, r,
+            w, h - r,
+            w, h, w, h, w - r, h,
+            r, h,
+            0, h, h, h - r,
+            r,
+            r
+        )
+    end
+
+    local function clear_sb()
+        if shown then
+            mp.command_native({ name = "overlay-remove", id = SB_OVERLAY_ID })
+            shown = false
+            last_sig = nil
+        end
+        if sb_ov.data ~= "" then
+            sb_ov.data = ""
+            sb_ov:update()
+        end
+    end
+
+    local function update_sb(mx, my)
+        if not sb or not sb.file or sb.count <= 0 or sb.w <= 0 or sb.h <= 0 or sb.interval <= 0 then
+            clear_sb()
+            return
+        end
+        if chat_visible or chat_compose or rr_state.menu_open then
+            clear_sb()
+            return
+        end
+        local dur = mp.get_property_number("duration", 0) or 0
+        if dur <= 0 then
+            clear_sb()
+            return
+        end
+        local osd_w, osd_h = mp.get_osd_size()
+        if not osd_w or osd_w <= 0 or not osd_h or osd_h <= 0 then
+            clear_sb()
+            return
+        end
+        local osc_sc = math.max(0.75, math.min(osd_w / 1280.0, osd_h / 720.0))
+        local bar_x0 = math.floor(236 * osc_sc)
+        local bar_x1 = osd_w - math.floor(405 * osc_sc)
+        local bar_y0 = osd_h - math.floor(46 * osc_sc)
+        local bar_y1 = osd_h - math.floor(2 * osc_sc)
+        if bar_x1 <= bar_x0 + 40 or mx < bar_x0 or mx > bar_x1 or my < bar_y0 or my > bar_y1 then
+            clear_sb()
+            return
+        end
+
+        local frac = (mx - bar_x0) / (bar_x1 - bar_x0)
+        if frac < 0 then frac = 0 elseif frac > 1 then frac = 1 end
+        local ts = frac * dur
+        local idx = math.floor(ts / sb.interval)
+        if idx < 0 then idx = 0 elseif idx >= sb.count then idx = sb.count - 1 end
+
+        local disp_w = math.floor(192 * osc_sc + 0.5)
+        local disp_h = math.max(36, math.floor(disp_w * sb.h / sb.w + 0.5))
+        local pad = math.max(2, math.floor(3 * osc_sc + 0.5))
+        local ts_h = math.floor(22 * osc_sc + 0.5)
+        local card_w = disp_w + pad * 2
+        local card_h = disp_h + pad * 2 + ts_h
+        local cx = mx - card_w / 2
+        if cx < 12 then cx = 12 elseif cx + card_w > osd_w - 12 then cx = osd_w - 12 - card_w end
+        local card_x = math.floor(cx + 0.5)
+        local card_y = math.floor(osd_h - 56 * osc_sc - card_h + 0.5)
+        local tx = card_x + pad
+        local ty = card_y + pad
+
+        local sig = string.format("%s|%d|%d|%d|%d|%d", sb.file, idx, tx, ty, disp_w, disp_h)
+        if not shown or last_sig ~= sig then
+            mp.command_native({
+                name = "overlay-add",
+                id = SB_OVERLAY_ID,
+                x = tx,
+                y = ty,
+                file = sb.file,
+                offset = idx * sb.w * sb.h * 4,
+                fmt = "bgra",
+                w = sb.w,
+                h = sb.h,
+                stride = sb.w * 4,
+                dw = disp_w,
+                dh = disp_h,
+            })
+            shown = true
+            last_sig = sig
+        end
+
+        sb_ov.res_x = osd_w
+        sb_ov.res_y = osd_h
+        local rad = math.max(4, math.floor(6 * osc_sc + 0.5))
+        local fs = math.max(12, math.floor(14 * osc_sc + 0.5))
+        sb_ov.data = string.format(
+            "{\\an7\\pos(%d,%d)\\p1\\bord1.4\\shad0\\1c&H181412&\\1a&H18&\\3c&HEED322&\\3a&H28&}%s{\\p0}\n{\\an5\\pos(%.1f,%.1f)\\fnsans-serif\\fs%d\\b1\\bord0\\shad1\\1c&HFFFFFF&\\1a&H00&}%s",
+            card_x, card_y, rounded_path(card_w, card_h, rad),
+            card_x + card_w / 2, ty + disp_h + ts_h / 2 + 1, fs, fmt_ts(ts)
+        )
+        sb_ov:update()
+    end
+
+    mp.register_script_message("phaenna-set-storyboard", function(payload_str)
+        local p = utils.parse_json(payload_str or "")
+        if type(p) == "table" and p.file and tonumber(p.w) and tonumber(p.h) and tonumber(p.count) and tonumber(p.interval) then
+            sb = {
+                file = tostring(p.file),
+                w = math.floor(tonumber(p.w)),
+                h = math.floor(tonumber(p.h)),
+                count = math.floor(tonumber(p.count)),
+                interval = tonumber(p.interval),
+            }
+            last_sig = nil
+        end
+    end)
+
+    mp.observe_property("mouse-pos", "native", function(_, val)
+        if type(val) == "table" and val.hover == false then
+            clear_sb()
+            return
+        end
+        local mx, my
+        if type(val) == "table" and val.x ~= nil and val.y ~= nil then
+            mx, my = val.x, val.y
+        else
+            mx, my = mp.get_mouse_pos()
+        end
+        if mx and my then
+            update_sb(mx, my)
+        else
+            clear_sb()
+        end
+    end)
+
+    mp.observe_property("osd-dimensions", "native", function(_, _)
+        clear_sb()
+    end)
+
+    mp.register_event("end-file", function()
+        clear_sb()
+    end)
+end)()
+
 local function handle_chat_left_click(is_dbl)
+    if rr_state.handle_click and rr_state.handle_click() then
+        return
+    end
     if chat_visible and chat_panel_rect then
         local vx, vy = mouse_to_virtual()
         if vx and vy and point_in_rect(vx, vy, chat_panel_rect) then
@@ -4141,6 +4822,25 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             script_opt_parts.push(format!("phaenna_live_target={tgt:.1}"));
             script_opt_parts.push(format!("phaenna_live_speed={spd:.2}"));
         }
+    } else if opts.performance_mode == PerformanceMode::Swift {
+        flags.push("video-sync=audio".to_string());
+        flags.push("interpolation=no".to_string());
+        if !opts.is_live {
+            flags.push("hr-seek=yes".to_string());
+        }
+        if opts.local_file.is_none() {
+            let readahead = if opts.network_mode.is_congested() {
+                opts.network_mode.vod_readahead_secs()
+            } else {
+                25
+            };
+            flags.push(format!("demuxer-readahead-secs={readahead}"));
+            flags.push("cache-pause-initial=no".to_string());
+            flags.push("cache-pause-wait=0.5".to_string());
+            if opts.network_mode.use_disk_cache() {
+                flags.push("cache-on-disk=yes".to_string());
+            }
+        }
     } else if opts.audio_headless
         || is_terminal_box
         || opts.performance_mode == PerformanceMode::Efficient
@@ -4213,6 +4913,7 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
 
     let allow_shaders = !opts.audio_headless
         && !is_terminal_box
+        && opts.performance_mode != PerformanceMode::Swift
         && (!use_live_pipeline || opts.live_mode == LiveStreamMode::SmoothDvr);
     let fused_sharp_active = allow_shaders
         && caps.has_shader_opts
@@ -4731,9 +5432,27 @@ mod tests {
         assert!(args.iter().any(|a| a == "--video-sync-max-video-change=5"));
         assert!(!args.iter().any(|a| a.starts_with("--override-display-fps=")));
         assert!(PHAENNA_LOADER_LUA.contains("phaenna-set-motion"));
+        assert!(PHAENNA_LOADER_LUA.contains("RESOLUTION"));
+        assert!(PHAENNA_LOADER_LUA.contains("FRAME RATE"));
+        assert!(PHAENNA_LOADER_LUA.contains("phaenna-ipc-select-quality"));
+        assert!(PHAENNA_LOADER_LUA.contains("phaenna-set-quality-menu"));
+        assert!(PHAENNA_LOADER_LUA.contains("phaenna-set-storyboard"));
         assert!(args.iter().any(|a| a.starts_with("--input-conf=")));
         assert!(args.iter().any(|a| a.starts_with("--script=")));
         assert!(args.last().unwrap().ends_with("v=dQw4w9WgXcQ"));
+
+        let mut swift_opts = opts.clone();
+        swift_opts.performance_mode = PerformanceMode::Swift;
+        swift_opts.motion_mode = MotionMode::Cadence;
+        let swift_args = build_mpv_args(&swift_opts);
+        assert!(swift_args.iter().any(|a| a == "--cache-pause-initial=no"));
+        assert!(swift_args.iter().any(|a| a == "--cache-pause-wait=0.5"));
+        assert!(swift_args.iter().any(|a| a == "--demuxer-readahead-secs=25"));
+        assert!(swift_args.iter().any(|a| a == "--video-sync=audio"));
+        assert!(swift_args.iter().any(|a| a == "--interpolation=no"));
+        assert!(swift_args.iter().any(|a| a == "--hr-seek=yes"));
+        assert!(!swift_args.iter().any(|a| a.starts_with("--glsl-shaders=")));
+        assert!(!swift_args.iter().any(|a| a.contains("audio-multistreams")));
 
         let mut eco_opts = opts.clone();
         eco_opts.performance_mode = PerformanceMode::Efficient;

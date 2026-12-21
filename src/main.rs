@@ -2852,6 +2852,22 @@ async fn handle_app_message(
                     state.log_studio_event("SUBS", format!("Attached {added} subtitle track(s)"));
                 }
             }
+            if state.live_playback.pending_reduce_resolution
+                && state.has_live_ipc()
+                && state.active_playback_video_id.as_deref() == Some(video_id.as_str())
+            {
+                state.live_playback.pending_reduce_resolution = false;
+                trigger_manual_reduce_resolution(state, tx);
+            }
+            if state.has_live_ipc()
+                && state.active_playback_video_id.as_deref() == Some(video_id.as_str())
+            {
+                sync_quality_menu_to_player(state);
+                spawn_storyboard_task_if_available(state, tx, client);
+                if let Some((h, fps)) = state.live_playback.pending_quality_switch.take() {
+                    trigger_manual_select_quality(state, h, fps, tx);
+                }
+            }
         }
         AppMessage::StreamLadderPrefetchDone { video_id } => {
             app::prefetch::finish_prefetch_flight(state, &video_id);
@@ -3421,6 +3437,8 @@ async fn handle_app_message(
                     karaoke_ops::apply_karaoke_dsp_chain(state);
                 }
                 if state.music.active_audio_session_id != Some(session_id) {
+                    sync_quality_menu_to_player(state);
+                    spawn_storyboard_task_if_available(state, tx, client);
                     if let Some(vid) = state.active_playback_video_id.clone() {
                         if state
                             .detail_video
@@ -4101,6 +4119,36 @@ async fn handle_app_message(
             } else {
                 "❖ Fullscreen: OFF"
             });
+        }
+        AppMessage::ReduceResolutionFromPlayer => {
+            trigger_manual_reduce_resolution(state, tx);
+        }
+        AppMessage::SelectQualityFromPlayer { height, target_fps } => {
+            trigger_manual_select_quality(state, height, target_fps, tx);
+        }
+        AppMessage::StoryboardReady {
+            video_id,
+            file_path,
+            width,
+            height,
+            frame_count,
+            interval_secs,
+        } => {
+            if state.has_live_ipc()
+                && !state.live_playback.is_live_stream
+                && !state.live_playback.is_local_file
+                && state.active_playback_video_id.as_deref() == Some(video_id.as_str())
+            {
+                let payload = serde_json::json!({
+                    "file": file_path,
+                    "w": width,
+                    "h": height,
+                    "count": frame_count,
+                    "interval": interval_secs,
+                })
+                .to_string();
+                state.send_player_cmd(PlayerCommand::SetStoryboardOverlay(payload));
+            }
         }
         AppMessage::LinuxFullscreenYielded { address, mode } => {
             state.yielded_fullscreen_window = Some((address, mode));
@@ -6147,12 +6195,35 @@ async fn start_nonblocking_playback_with_live_opts(
     client: &reqwest::Client,
 ) {
     let is_live = video.is_live_stream();
+    state.live_playback.pending_reduce_resolution = false;
+    state.live_playback.pending_quality_switch = None;
+    state.live_playback.last_swift_buffer_hint_at = None;
     let quality = Quality::ALL
         .get(state.play_quality_idx)
         .copied()
         .unwrap_or(state.config.quality);
     let eff_quality = if force_audio_radio || force_audio_headless {
         Quality::AudioOnly
+    } else if state.config.performance_mode.is_swift() {
+        let swift_q = match state.live_playback.swift_target_height {
+            0..=480 => Quality::P480,
+            481..=720 => Quality::P720,
+            721..=1080 => Quality::P1080,
+            _ => Quality::P1440,
+        };
+        if let Some(net_cap) = state.config.network_mode.max_height_cap() {
+            if net_cap <= 480 {
+                Quality::P480
+            } else if net_cap <= 720 {
+                Quality::P720
+            } else if net_cap <= 1080 && swift_q == Quality::P1440 {
+                Quality::P1080
+            } else {
+                swift_q
+            }
+        } else {
+            swift_q
+        }
     } else {
         quality
     };
@@ -6241,7 +6312,6 @@ async fn start_nonblocking_playback_with_live_opts(
         && !force_audio_headless
         && local_file.is_none()
         && direct_stream.is_none()
-        && state.config.auto_abr_downshift
     {
         let ck_res = cookies_path.clone();
         let vid_res = video.id.clone();
@@ -6425,7 +6495,11 @@ async fn start_nonblocking_playback_with_live_opts(
         sub_lang: Some(state.config.default_sub_lang.clone()),
         sub_url,
         sub_style: state.config.subtitle_style.clone(),
-        shader_mode: state.config.shader_mode,
+        shader_mode: if state.config.performance_mode.is_swift() {
+            VideoShaderMode::Off
+        } else {
+            state.config.shader_mode
+        },
         mastering_profile: VideoMasteringProfile::from_metadata(video.duration, &video.title),
         performance_mode: eff_perf_mode,
         manual_mastering: eff_master,
@@ -10324,6 +10398,7 @@ async fn apply_settings_dropdown_pick(
         }
         HubActionId::PerformanceMode => {
             let modes = [
+                PerformanceMode::Swift,
                 PerformanceMode::Efficient,
                 PerformanceMode::Balanced,
                 PerformanceMode::Quality,
@@ -10947,6 +11022,21 @@ fn maybe_trigger_auto_abr_downshift(state: &mut AppState) {
         return;
     }
 
+    if state.config.performance_mode.is_swift() {
+        let hint_ok = state
+            .live_playback
+            .last_swift_buffer_hint_at
+            .map(|t| t.elapsed() >= Duration::from_secs(20))
+            .unwrap_or(true);
+        let can_reduce = state.live_playback.current_stream_height == 0
+            || state.live_playback.current_stream_height > 720;
+        if hint_ok && can_reduce {
+            state.live_playback.last_swift_buffer_hint_at = Some(now);
+            state.show_toast("Buffering — click [Reduce Resolution] to step down");
+        }
+        return;
+    }
+
     let Some(ref vid) = state.active_playback_video_id else {
         return;
     };
@@ -11242,7 +11332,289 @@ fn apply_paired_picture_preset(state: &mut AppState, preset: PicturePreset) {
     state.live_playback.picture_bypass = false;
 }
 
+fn swift_lock_toast(state: &mut AppState) {
+    state.show_toast("Locked by Swift mode — switch Mode to customize");
+}
+
+fn sync_quality_menu_to_player(state: &AppState) {
+    if !state.has_live_ipc()
+        || state.live_playback.is_live_stream
+        || state.live_playback.is_local_file
+    {
+        return;
+    }
+    let Some(ref vid) = state.active_playback_video_id else {
+        return;
+    };
+    let clean_id = vid.trim_start_matches("RD");
+    let now_ts = now_unix();
+    let Some(ladder) = state
+        .stream_ladder_cache
+        .get(vid)
+        .or_else(|| state.stream_ladder_cache.get(clean_id))
+        .filter(|l| l.is_fresh(now_ts))
+    else {
+        return;
+    };
+    let (min_h, max_h) = if state.config.performance_mode.is_swift()
+        && !matches!(
+            state.config.network_mode,
+            crate::config::NetworkMode::UltraSaver
+        )
+    {
+        (480, 2160)
+    } else {
+        (360, 2160)
+    };
+    let tiers: Vec<serde_json::Value> = ladder
+        .available_quality_tiers(min_h, max_h)
+        .into_iter()
+        .map(|(h, f60, f30)| serde_json::json!({ "h": h, "f60": f60, "f30": f30 }))
+        .collect();
+    if let Ok(payload) = serde_json::to_string(&tiers) {
+        state.send_player_cmd(PlayerCommand::SetQualityMenuOptions(payload));
+    }
+}
+
+fn spawn_storyboard_task_if_available(
+    state: &AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    if !state.has_live_ipc()
+        || state.live_playback.is_live_stream
+        || state.live_playback.is_local_file
+    {
+        return;
+    }
+    let Some(vid) = state.active_playback_video_id.clone() else {
+        return;
+    };
+    let clean_id = vid.trim_start_matches("RD");
+    let now_ts = now_unix();
+    let Some(sb) = state
+        .stream_ladder_cache
+        .get(&vid)
+        .or_else(|| state.stream_ladder_cache.get(clean_id))
+        .filter(|l| l.is_fresh(now_ts))
+        .and_then(|l| l.storyboard.clone())
+    else {
+        return;
+    };
+    let tx_sb = tx.clone();
+    let client_sb = client.clone();
+    tokio::spawn(async move {
+        if let Some(prep) = crate::api::ytdlp::prepare_storyboard_bgra(&client_sb, &vid, &sb).await {
+            let _ = tx_sb
+                .send(AppMessage::StoryboardReady {
+                    video_id: vid,
+                    file_path: prep.file_path.to_string_lossy().into_owned(),
+                    width: prep.width,
+                    height: prep.height,
+                    frame_count: prep.frame_count,
+                    interval_secs: prep.interval_secs,
+                })
+                .await;
+        }
+    });
+}
+
+fn trigger_manual_select_quality(
+    state: &mut AppState,
+    height: u16,
+    target_fps: u16,
+    tx: &mpsc::Sender<AppMessage>,
+) {
+    if !state.has_live_ipc()
+        || state.live_playback.is_live_stream
+        || state.live_playback.is_local_file
+    {
+        state.show_toast("Quality switching is only available for streaming videos");
+        return;
+    }
+    let Some(vid) = state.active_playback_video_id.clone() else {
+        state.show_toast("No active video stream");
+        return;
+    };
+    let clean_id = vid.trim_start_matches("RD");
+    let now_ts = now_unix();
+    let Some(ladder) = state
+        .stream_ladder_cache
+        .get(&vid)
+        .or_else(|| state.stream_ladder_cache.get(clean_id))
+        .filter(|l| l.is_fresh(now_ts))
+        .cloned()
+    else {
+        state.live_playback.pending_quality_switch = Some((height, target_fps));
+        let ck_res = state.config.cookies_path().ok();
+        let ipv4 = state.config.force_ipv4;
+        let tx_res = tx.clone();
+        tokio::spawn(async move {
+            if let Some(lad) = resolve_stream_ladder(ck_res.as_deref(), &vid, ipv4).await {
+                let _ = tx_res
+                    .send(AppMessage::StreamLadderResolved {
+                        video_id: vid,
+                        ladder: lad,
+                    })
+                    .await;
+            }
+        });
+        state.show_toast(format!("Fetching {height}p stream..."));
+        return;
+    };
+
+    let eff_master = state.config.effective_mastering();
+    if let Some(pair) = ladder.select_exact_quality(
+        height,
+        target_fps,
+        eff_master.codec_priority,
+        state.config.dub_preference,
+        &state.config.dub_lang,
+    ) {
+        let h = pair.height;
+        let fps = pair.fps;
+        let tbr = pair.tbr_kbps;
+        state.live_playback.current_stream_height = h;
+        state.live_playback.current_stream_fps = fps;
+        state.live_playback.current_stream_tbr_kbps = tbr;
+        state.live_playback.swift_target_height = h;
+        state.live_playback.recent_stall_times.clear();
+        state.live_playback.pending_quality_switch = None;
+        state.log_studio_event("RES", format!("Switched quality to {h}p{fps:.0}"));
+        state.send_player_cmd(PlayerCommand::HotSwitchStream {
+            primary_url: pair.primary_url,
+            audio_url: pair.audio_url,
+            user_agent: pair.user_agent,
+            resume_pos: state.active_playback_pos,
+            osd_message: format!("Quality -> {h}p{fps:.0}"),
+        });
+        state.show_toast(format!("Switched quality to {h}p{fps:.0}"));
+    } else {
+        state.show_toast(format!("No {height}p stream available"));
+    }
+}
+
+fn trigger_manual_reduce_resolution(state: &mut AppState, tx: &mpsc::Sender<AppMessage>) {
+    let min_h: u16 = if state.config.performance_mode.is_swift()
+        && !matches!(
+            state.config.network_mode,
+            crate::config::NetworkMode::UltraSaver
+        )
+    {
+        720
+    } else {
+        360
+    };
+
+    if !state.has_live_ipc() {
+        let cur = state.live_playback.swift_target_height;
+        let next = if cur > 1080 {
+            1080
+        } else if cur > 720 {
+            720
+        } else {
+            cur
+        };
+        if next == cur || cur <= min_h {
+            state.show_toast("Already at 720p floor — switch Mode to go lower");
+        } else {
+            state.live_playback.swift_target_height = next;
+            state.show_toast(format!("Swift target reduced to {next}p"));
+        }
+        return;
+    }
+
+    if state.live_playback.is_live_stream || state.live_playback.is_local_file {
+        state.show_toast("Reduce Resolution is only available for streaming videos");
+        return;
+    }
+
+    let eff_q = Quality::ALL
+        .get(state.play_quality_idx)
+        .copied()
+        .unwrap_or(state.config.quality);
+    let cur_h = if state.live_playback.current_stream_height > 0 {
+        state.live_playback.current_stream_height
+    } else if state.config.performance_mode.is_swift() {
+        state.live_playback.swift_target_height
+    } else {
+        eff_q.max_height_or_default(state.config.network_mode.max_height_cap().unwrap_or(2160))
+    };
+
+    if cur_h <= min_h {
+        state.show_toast(format!(
+            "Already at {min_h}p floor — switch Mode to go lower"
+        ));
+        return;
+    }
+
+    let Some(vid) = state.active_playback_video_id.clone() else {
+        state.show_toast("No active video stream to reduce");
+        return;
+    };
+    let clean_id = vid.trim_start_matches("RD");
+    let now_ts = now_unix();
+    let Some(ladder) = state
+        .stream_ladder_cache
+        .get(&vid)
+        .or_else(|| state.stream_ladder_cache.get(clean_id))
+        .filter(|l| l.is_fresh(now_ts))
+        .cloned()
+    else {
+        state.live_playback.pending_reduce_resolution = true;
+        let ck_res = state.config.cookies_path().ok();
+        let ipv4 = state.config.force_ipv4;
+        let tx_res = tx.clone();
+        tokio::spawn(async move {
+            if let Some(lad) = resolve_stream_ladder(ck_res.as_deref(), &vid, ipv4).await {
+                let _ = tx_res
+                    .send(AppMessage::StreamLadderResolved {
+                        video_id: vid,
+                        ladder: lad,
+                    })
+                    .await;
+            }
+        });
+        state.show_toast("Fetching lower resolution tier...");
+        return;
+    };
+
+    let eff_master = state.config.effective_mastering();
+    if let Some(next_pair) = ladder.select_lower_resolution(
+        cur_h,
+        min_h,
+        eff_master.codec_priority,
+        state.config.dub_preference,
+        &state.config.dub_lang,
+    ) {
+        let h = next_pair.height;
+        let fps = next_pair.fps;
+        let tbr = next_pair.tbr_kbps;
+        state.live_playback.current_stream_height = h;
+        state.live_playback.current_stream_fps = fps;
+        state.live_playback.current_stream_tbr_kbps = tbr;
+        state.live_playback.swift_target_height = h;
+        state.live_playback.recent_stall_times.clear();
+        state.live_playback.pending_reduce_resolution = false;
+        state.log_studio_event("RES", format!("Reduced resolution to {h}p{fps:.0}"));
+        state.send_player_cmd(PlayerCommand::HotSwitchStream {
+            primary_url: next_pair.primary_url,
+            audio_url: next_pair.audio_url,
+            user_agent: next_pair.user_agent,
+            resume_pos: state.active_playback_pos,
+            osd_message: format!("Reduced -> {h}p{fps:.0}"),
+        });
+        state.show_toast(format!("Reduced resolution to {h}p{fps:.0}"));
+    } else {
+        state.show_toast(format!("No lower resolution available (at {cur_h}p)"));
+    }
+}
+
 fn apply_shader_mode(state: &mut AppState, mode: VideoShaderMode) {
+    if state.config.performance_mode.is_swift() {
+        swift_lock_toast(state);
+        return;
+    }
     state.config.shader_mode = mode;
     state.studio.active_profile = None;
     state.config.active_content_profile = None;
@@ -11281,9 +11653,20 @@ fn apply_shader_mode(state: &mut AppState, mode: VideoShaderMode) {
 }
 
 fn apply_performance_mode(state: &mut AppState, mode: PerformanceMode) {
+    let was_swift = state.config.performance_mode.is_swift();
     state.config.performance_mode = mode;
     state.studio.active_profile = None;
     state.config.active_content_profile = None;
+    if mode.is_swift() {
+        state.studio.profile_dropdown_open = false;
+        state.studio.hwdec_dropdown_open = false;
+        state.live_playback.swift_target_height = 1440;
+    } else if was_swift {
+        state.play_quality_idx = Quality::ALL
+            .iter()
+            .position(|&q| q == state.config.quality)
+            .unwrap_or(0);
+    }
     let _ = state.config.save();
     if state.has_live_ipc() {
         let prof = active_mastering_profile(state);
@@ -11293,15 +11676,34 @@ fn apply_performance_mode(state: &mut AppState, mode: PerformanceMode) {
                 state.config.shader_mode,
                 prof,
             ));
+        } else if mode.is_swift() {
+            state.send_player_cmd(PlayerCommand::SetPerformanceMode(
+                mode,
+                VideoShaderMode::Off,
+                prof,
+            ));
+            state.send_player_cmd(PlayerCommand::SetShaderMode(
+                VideoShaderMode::Off,
+                prof,
+                mode,
+            ));
         } else {
             state.send_player_cmd(PlayerCommand::SetPerformanceMode(
                 mode,
                 state.config.shader_mode,
                 prof,
             ));
+            if was_swift {
+                state.send_player_cmd(PlayerCommand::SetShaderMode(
+                    state.config.shader_mode,
+                    prof,
+                    mode,
+                ));
+            }
         }
         resync_picture_eq_for_pipeline_change(state);
         sync_live_hud_presets(state);
+        sync_quality_menu_to_player(state);
         state.show_toast(format!("Live Mode: {} ({})", mode.label(), mode.summary()));
     } else {
         state.show_toast(format!("Performance Mode: {} ({})", mode.label(), mode.summary()));
@@ -11310,6 +11712,10 @@ fn apply_performance_mode(state: &mut AppState, mode: PerformanceMode) {
 }
 
 fn seed_manual_from(state: &mut AppState, preset: PerformanceMode) {
+    if state.config.performance_mode.is_swift() {
+        swift_lock_toast(state);
+        return;
+    }
     let saved_hwdec = state.config.manual_mastering.hwdec;
     state.config.manual_mastering = ManualMasteringConfig::from_preset(preset);
     state.config.manual_mastering.hwdec = saved_hwdec;
@@ -11332,6 +11738,10 @@ fn seed_manual_from(state: &mut AppState, preset: PerformanceMode) {
 }
 
 fn apply_manual_toggle(state: &mut AppState, toggle: ManualToggle) {
+    if state.config.performance_mode.is_swift() {
+        swift_lock_toast(state);
+        return;
+    }
     if toggle == ManualToggle::Motion {
         let next = state.config.motion_mode.next();
         apply_motion_mode(state, next);
@@ -11827,6 +12237,10 @@ fn apply_network_mode_exact(state: &mut AppState, next: crate::config::NetworkMo
 }
 
 fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
+    if state.config.performance_mode.is_swift() {
+        swift_lock_toast(state);
+        return;
+    }
     use crate::config::{
         CodecPriority, DebandTier, DemuxerCachePreset, DynamicGovernorMode, GlslStageMode,
         GpuScalerMode, OrganicGrainTier, SuperResMode, ToneMapMode,
@@ -11978,6 +12392,10 @@ fn apply_content_profile(state: &mut AppState, profile: ContentProfile) {
 }
 
 fn apply_hwdec_recipe(state: &mut AppState, mode: crate::config::HwdecMode) {
+    if state.config.performance_mode.is_swift() {
+        swift_lock_toast(state);
+        return;
+    }
     state.studio.hwdec_dropdown_open = false;
     state.studio.hwdec_guide_open = false;
     state.config.manual_mastering.hwdec = mode;
@@ -12028,7 +12446,9 @@ async fn apply_play_options_hit(
             };
         }
         PlayOptionsHit::SelectQuality(i) => {
-            if let Some(q) = Quality::ALL.get(i).copied() {
+            if state.config.performance_mode.is_swift() {
+                swift_lock_toast(state);
+            } else if let Some(q) = Quality::ALL.get(i).copied() {
                 state.play_quality_idx = i;
                 state.config.quality = q;
                 let _ = state.config.save();
@@ -12039,6 +12459,10 @@ async fn apply_play_options_hit(
             let _ = state.config.save();
         }
         PlayOptionsHit::CycleCodecPriority => {
+            if state.config.performance_mode.is_swift() {
+                swift_lock_toast(state);
+                return;
+            }
             if state.config.performance_mode != PerformanceMode::Manual {
                 state.config.manual_mastering =
                     ManualMasteringConfig::from_preset(state.config.performance_mode);
@@ -12051,6 +12475,10 @@ async fn apply_play_options_hit(
             state.show_toast(format!("Codec Priority: {lbl}"));
         }
         PlayOptionsHit::SetCodecPriority(cp) => {
+            if state.config.performance_mode.is_swift() {
+                swift_lock_toast(state);
+                return;
+            }
             if state.config.performance_mode != PerformanceMode::Manual {
                 state.config.manual_mastering =
                     ManualMasteringConfig::from_preset(state.config.performance_mode);
@@ -12341,6 +12769,10 @@ async fn apply_play_options_hit(
             state.studio.eq_dropdown_open = false;
         }
         PlayOptionsHit::ToggleProfileDropdown => {
+            if state.config.performance_mode.is_swift() {
+                swift_lock_toast(state);
+                return;
+            }
             state.studio.profile_dropdown_open = !state.studio.profile_dropdown_open;
             if state.studio.profile_dropdown_open {
                 state.studio.hwdec_dropdown_open = false;
@@ -12356,6 +12788,10 @@ async fn apply_play_options_hit(
             state.studio.profile_dropdown_open = false;
         }
         PlayOptionsHit::ToggleHwdecDropdown => {
+            if state.config.performance_mode.is_swift() {
+                swift_lock_toast(state);
+                return;
+            }
             state.studio.hwdec_dropdown_open = !state.studio.hwdec_dropdown_open;
             if state.studio.hwdec_dropdown_open {
                 state.studio.profile_dropdown_open = false;
@@ -12735,6 +13171,9 @@ async fn apply_play_options_hit(
         }
         PlayOptionsHit::SetPerformanceMode(mode) => {
             apply_performance_mode(state, mode);
+        }
+        PlayOptionsHit::ReduceResolution => {
+            trigger_manual_reduce_resolution(state, tx);
         }
         PlayOptionsHit::ApplyContentProfile(profile) => {
             apply_content_profile(state, profile);
@@ -13291,6 +13730,9 @@ async fn apply_now_playing_hit(
         }
         NowPlayingHit::CycleNetworkMode => {
             cycle_network_mode(state);
+        }
+        NowPlayingHit::ReduceResolution => {
+            trigger_manual_reduce_resolution(state, tx);
         }
         NowPlayingHit::OpenStudio => {
             state.overlay = ActiveOverlay::PlayOptions;

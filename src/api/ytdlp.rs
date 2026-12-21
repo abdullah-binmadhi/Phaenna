@@ -336,6 +336,30 @@ pub struct SelectedStreamPair {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct StoryboardFragment {
+    pub url: String,
+    pub duration_secs: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedStoryboard {
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub fragments: Vec<StoryboardFragment>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedStoryboard {
+    pub file_path: std::path::PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u32,
+    pub interval_secs: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
 pub struct ResolvedStreamLadder {
     pub video_id: String,
@@ -344,6 +368,7 @@ pub struct ResolvedStreamLadder {
     pub audio_variants: Vec<ResolvedAudioVariant>,
     pub preferred_sub_url: Option<String>,
     pub subtitles: Vec<SubtitleTrack>,
+    pub storyboard: Option<ResolvedStoryboard>,
 }
 
 /// Extract the Unix `expire=` timestamp query parameter from a signed CDN stream URL.
@@ -706,6 +731,148 @@ impl ResolvedStreamLadder {
 
         Some(self.build_pair(best, picked_audio))
     }
+
+    pub fn select_lower_resolution(
+        &self,
+        current_height: u16,
+        min_height: u16,
+        codec: CodecPriority,
+        dub: DubPreference,
+        dub_lang: &str,
+    ) -> Option<SelectedStreamPair> {
+        if current_height <= min_height || self.video_variants.is_empty() {
+            return None;
+        }
+        let picked_audio = self.pick_audio(dub, dub_lang, Some(96));
+
+        let mut lower: Vec<&ResolvedVideoVariant> = self
+            .video_variants
+            .iter()
+            .filter(|v| v.height < current_height && v.height >= min_height)
+            .collect();
+        if lower.is_empty() {
+            return None;
+        }
+        if picked_audio.is_none() {
+            let muxed: Vec<&ResolvedVideoVariant> =
+                lower.iter().copied().filter(|v| v.has_audio).collect();
+            if !muxed.is_empty() {
+                lower = muxed;
+            }
+        }
+        let target_h = lower.iter().map(|v| v.height).max()?;
+        let mut tier: Vec<&ResolvedVideoVariant> =
+            lower.into_iter().filter(|v| v.height == target_h).collect();
+        let tier_30: Vec<&ResolvedVideoVariant> = tier
+            .iter()
+            .copied()
+            .filter(|v| v.fps <= 30.5)
+            .collect();
+        if !tier_30.is_empty() {
+            tier = tier_30;
+        }
+
+        let best = tier.into_iter().max_by(|a, b| {
+            let a_dash = u8::from(!a.has_audio && picked_audio.is_some());
+            let b_dash = u8::from(!b.has_audio && picked_audio.is_some());
+            a_dash
+                .cmp(&b_dash)
+                .then_with(|| vcodec_rank(&a.vcodec, codec, true).cmp(&vcodec_rank(&b.vcodec, codec, true)))
+                .then_with(|| compare_kbps_pref(a.tbr_kbps, b.tbr_kbps, true))
+        })?;
+
+        Some(self.build_pair(best, picked_audio))
+    }
+
+    pub fn available_quality_tiers(&self, min_height: u16, max_height: u16) -> Vec<(u16, bool, bool)> {
+        let mut heights: Vec<u16> = self
+            .video_variants
+            .iter()
+            .filter(|v| v.height >= min_height && v.height <= max_height)
+            .map(|v| v.height)
+            .collect();
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        heights.dedup();
+        heights
+            .into_iter()
+            .map(|h| {
+                let has_60 = self
+                    .video_variants
+                    .iter()
+                    .any(|v| v.height == h && v.fps > 40.0);
+                let has_30 = self
+                    .video_variants
+                    .iter()
+                    .any(|v| v.height == h && v.fps <= 40.0);
+                (h, has_60, has_30)
+            })
+            .collect()
+    }
+
+    pub fn select_exact_quality(
+        &self,
+        target_height: u16,
+        target_fps: u16,
+        codec: CodecPriority,
+        dub: DubPreference,
+        dub_lang: &str,
+    ) -> Option<SelectedStreamPair> {
+        if self.video_variants.is_empty() {
+            return None;
+        }
+        let picked_audio = self.pick_audio(dub, dub_lang, Some(96));
+        let mut pool: Vec<&ResolvedVideoVariant> = self
+            .video_variants
+            .iter()
+            .filter(|v| picked_audio.is_some() || v.has_audio)
+            .collect();
+        if pool.is_empty() {
+            pool = self.video_variants.iter().collect();
+        }
+
+        let exact: Vec<&ResolvedVideoVariant> = pool
+            .iter()
+            .copied()
+            .filter(|v| v.height == target_height)
+            .collect();
+        let mut tier = if !exact.is_empty() {
+            exact
+        } else {
+            let fallback_h = pool
+                .iter()
+                .filter(|v| v.height <= target_height)
+                .map(|v| v.height)
+                .max()
+                .or_else(|| pool.iter().map(|v| v.height).min())?;
+            pool.into_iter().filter(|v| v.height == fallback_h).collect()
+        };
+
+        let prefer_low_tbr = target_fps > 0 && target_fps <= 40;
+        if target_fps >= 50 {
+            let fps60: Vec<&ResolvedVideoVariant> =
+                tier.iter().copied().filter(|v| v.fps > 40.0).collect();
+            if !fps60.is_empty() {
+                tier = fps60;
+            }
+        } else if prefer_low_tbr {
+            let fps30: Vec<&ResolvedVideoVariant> =
+                tier.iter().copied().filter(|v| v.fps <= 40.0).collect();
+            if !fps30.is_empty() {
+                tier = fps30;
+            }
+        }
+
+        let best = tier.into_iter().max_by(|a, b| {
+            let a_dash = u8::from(!a.has_audio && picked_audio.is_some());
+            let b_dash = u8::from(!b.has_audio && picked_audio.is_some());
+            a_dash
+                .cmp(&b_dash)
+                .then_with(|| vcodec_rank(&a.vcodec, codec, true).cmp(&vcodec_rank(&b.vcodec, codec, true)))
+                .then_with(|| compare_kbps_pref(a.tbr_kbps, b.tbr_kbps, prefer_low_tbr))
+        })?;
+
+        Some(self.build_pair(best, picked_audio))
+    }
 }
 
 pub fn parse_stream_ladder_from_ytdlp_json(
@@ -722,9 +889,53 @@ pub fn parse_stream_ladder_from_ytdlp_json(
     let formats = val.get("formats").and_then(Value::as_array)?;
     let mut video_variants = Vec::new();
     let mut audio_variants = Vec::new();
+    let mut storyboard_candidates: Vec<ResolvedStoryboard> = Vec::new();
 
     for fmt in formats {
         if fmt.get("has_drm").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let note_check = fmt
+            .get("format_note")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let proto = fmt
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("https");
+        if proto == "mhtml" || note_check.contains("storyboard") {
+            let tw = fmt.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let th = fmt.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let cols = fmt.get("columns").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let rows = fmt.get("rows").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if tw > 0 && th > 0 && cols > 0 && rows > 0 {
+                let mut frags = Vec::new();
+                if let Some(arr) = fmt.get("fragments").and_then(Value::as_array) {
+                    for f in arr {
+                        let Some(furl) = f.get("url").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let dur = f.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+                        if (furl.starts_with("http://") || furl.starts_with("https://")) && dur > 0.0
+                        {
+                            frags.push(StoryboardFragment {
+                                url: furl.to_string(),
+                                duration_secs: dur,
+                            });
+                        }
+                    }
+                }
+                if !frags.is_empty() {
+                    storyboard_candidates.push(ResolvedStoryboard {
+                        tile_width: tw,
+                        tile_height: th,
+                        cols,
+                        rows,
+                        fragments: frags,
+                    });
+                }
+            }
             continue;
         }
         let Some(url) = fmt.get("url").and_then(Value::as_str) else {
@@ -733,10 +944,6 @@ pub fn parse_stream_ladder_from_ytdlp_json(
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             continue;
         }
-        let proto = fmt
-            .get("protocol")
-            .and_then(Value::as_str)
-            .unwrap_or("https");
         // Only use clean direct HTTP/HTTPS streams for `--ytdl=no` direct_stream launches.
         // HLS/m3u8 and SABR manifests often require cookies/headers or fail FFmpeg probing
         // with exit code 2 ("Failed to recognize file format."), so let mpv's ytdl_hook handle them.
@@ -746,15 +953,7 @@ pub fn parse_stream_ladder_from_ytdlp_json(
         if url.contains("/manifest/") {
             continue;
         }
-        let note_check = fmt
-            .get("format_note")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if note_check.contains("sabr")
-            || note_check.contains("storyboard")
-            || note_check.contains("mhtml")
-        {
+        if note_check.contains("sabr") || note_check.contains("mhtml") {
             continue;
         }
 
@@ -841,6 +1040,14 @@ pub fn parse_stream_ladder_from_ytdlp_json(
         return None;
     }
 
+    let storyboard = storyboard_candidates
+        .into_iter()
+        .min_by_key(|sb| {
+            let preferred_tier = u8::from(!(120..=320).contains(&sb.tile_width));
+            let dist = sb.tile_width.abs_diff(160);
+            (preferred_tier, dist)
+        });
+
     Some(ResolvedStreamLadder {
         video_id: video_id.to_string(),
         resolved_at_unix: now_unix,
@@ -848,6 +1055,165 @@ pub fn parse_stream_ladder_from_ytdlp_json(
         audio_variants,
         preferred_sub_url: subs.first().and_then(|s| s.url.clone()),
         subtitles: subs.to_vec(),
+        storyboard,
+    })
+}
+
+/// Download YouTube storyboard sprite sheets and pack them into a single BGRA strip file
+/// ready for zero-latency `mpv` `overlay-add` offset seeking on timeline hover.
+pub async fn prepare_storyboard_bgra(
+    client: &reqwest::Client,
+    video_id: &str,
+    sb: &ResolvedStoryboard,
+) -> Option<PreparedStoryboard> {
+    if sb.tile_width == 0 || sb.tile_height == 0 || sb.cols == 0 || sb.rows == 0 || sb.fragments.is_empty() {
+        return None;
+    }
+    let clean_id: String = video_id
+        .trim_start_matches("RD")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean_id.is_empty() {
+        return None;
+    }
+    let dir = crate::config::Config::cache_dir().ok()?.join("storyboards");
+    let _ = std::fs::create_dir_all(&dir);
+    let tw = sb.tile_width;
+    let th = sb.tile_height;
+    let frame_bytes = (tw as u64) * (th as u64) * 4;
+    let bgra_path = dir.join(format!("{clean_id}_{tw}x{th}.bgra"));
+    let meta_path = dir.join(format!("{clean_id}_{tw}x{th}.meta"));
+
+    if let Ok(meta) = std::fs::read_to_string(&meta_path) {
+        let mut lines = meta.lines();
+        if let (Some(cnt_s), Some(iv_s)) = (lines.next(), lines.next()) {
+            if let (Ok(cnt), Ok(iv)) = (cnt_s.trim().parse::<u32>(), iv_s.trim().parse::<f64>()) {
+                if cnt > 0 && iv > 0.0 {
+                    if let Ok(md) = std::fs::metadata(&bgra_path) {
+                        if md.len() == (cnt as u64) * frame_bytes {
+                            return Some(PreparedStoryboard {
+                                file_path: bgra_path,
+                                width: tw,
+                                height: th,
+                                frame_count: cnt,
+                                interval_secs: iv,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_duration: f64 = sb.fragments.iter().map(|f| f.duration_secs.max(0.0)).sum();
+    if total_duration <= 0.0 {
+        return None;
+    }
+
+    const MAX_SHEETS: usize = 12;
+    let selected: Vec<&StoryboardFragment> = if sb.fragments.len() <= MAX_SHEETS {
+        sb.fragments.iter().collect()
+    } else {
+        (0..MAX_SHEETS)
+            .map(|i| {
+                let idx = (i * (sb.fragments.len() - 1)) / (MAX_SHEETS - 1);
+                &sb.fragments[idx]
+            })
+            .collect()
+    };
+
+    let mut sheet_bytes: Vec<Vec<u8>> = Vec::with_capacity(selected.len());
+    for frag in selected {
+        let resp = match client
+            .get(&frag.url)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+        if let Ok(bytes) = resp.bytes().await {
+            if !bytes.is_empty() {
+                sheet_bytes.push(bytes.to_vec());
+            }
+        }
+    }
+    if sheet_bytes.is_empty() {
+        return None;
+    }
+
+    let cols = sb.cols;
+    let rows = sb.rows;
+    let tmp_path = dir.join(format!("{clean_id}_{tw}x{th}.bgra.tmp"));
+    let bgra_path_clone = bgra_path.clone();
+    let meta_path_clone = meta_path.clone();
+
+    let count = tokio::task::spawn_blocking(move || -> Option<u32> {
+        use std::io::Write;
+        let mut tiles: Vec<Vec<u8>> = Vec::new();
+        for raw in sheet_bytes {
+            let Ok(img) = image::load_from_memory(&raw) else {
+                continue;
+            };
+            let rgba = img.to_rgba8();
+            let (iw, ih) = rgba.dimensions();
+            for r in 0..rows {
+                let y0 = r * th;
+                if y0 + th > ih {
+                    break;
+                }
+                for c in 0..cols {
+                    let x0 = c * tw;
+                    if x0 + tw > iw {
+                        break;
+                    }
+                    let mut buf = Vec::with_capacity((tw * th * 4) as usize);
+                    for y in y0..y0 + th {
+                        for x in x0..x0 + tw {
+                            let p = rgba.get_pixel(x, y);
+                            buf.extend_from_slice(&[p[2], p[1], p[0], 255]);
+                        }
+                    }
+                    tiles.push(buf);
+                }
+            }
+        }
+        // Trim trailing pure-black padding tiles from the end of the final storyboard sheet.
+        while let Some(last) = tiles.last() {
+            let is_black = last.chunks_exact(4).all(|px| px[0] < 8 && px[1] < 8 && px[2] < 8);
+            if is_black && tiles.len() > 1 {
+                tiles.pop();
+            } else {
+                break;
+            }
+        }
+        if tiles.is_empty() {
+            return None;
+        }
+        let mut file = std::fs::File::create(&tmp_path).ok()?;
+        for t in &tiles {
+            file.write_all(t).ok()?;
+        }
+        file.flush().ok()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &bgra_path_clone).ok()?;
+        let cnt = tiles.len() as u32;
+        let iv = total_duration / (cnt as f64).max(1.0);
+        let _ = std::fs::write(&meta_path_clone, format!("{cnt}\n{iv:.6}\n"));
+        Some(cnt)
+    })
+    .await
+    .ok()??;
+
+    let interval_secs = total_duration / (count as f64).max(1.0);
+    Some(PreparedStoryboard {
+        file_path: bgra_path,
+        width: tw,
+        height: th,
+        frame_count: count,
+        interval_secs,
     })
 }
 
@@ -1380,5 +1746,152 @@ Check out the sections below:
             audio_only.primary_url,
             "https://cdn.example.com/a251_opus_2ch.webm?expire=2000000000"
         );
+    }
+
+    #[test]
+    fn test_select_lower_resolution_steps_down_to_floor() {
+        let ladder = ResolvedStreamLadder {
+            video_id: "swift123".to_string(),
+            resolved_at_unix: 100,
+            preferred_sub_url: None,
+            video_variants: vec![
+                ResolvedVideoVariant {
+                    format_id: "308".to_string(),
+                    url: "https://cdn.example.com/1440p60.webm".to_string(),
+                    user_agent: None,
+                    height: 1440,
+                    fps: 60.0,
+                    vcodec: "vp9".to_string(),
+                    tbr_kbps: 12000.0,
+                    has_audio: false,
+                },
+                ResolvedVideoVariant {
+                    format_id: "303".to_string(),
+                    url: "https://cdn.example.com/1080p60.webm".to_string(),
+                    user_agent: None,
+                    height: 1080,
+                    fps: 60.0,
+                    vcodec: "vp9".to_string(),
+                    tbr_kbps: 6000.0,
+                    has_audio: false,
+                },
+                ResolvedVideoVariant {
+                    format_id: "248".to_string(),
+                    url: "https://cdn.example.com/1080p30.webm".to_string(),
+                    user_agent: None,
+                    height: 1080,
+                    fps: 30.0,
+                    vcodec: "vp9".to_string(),
+                    tbr_kbps: 3500.0,
+                    has_audio: false,
+                },
+                ResolvedVideoVariant {
+                    format_id: "247".to_string(),
+                    url: "https://cdn.example.com/720p30.webm".to_string(),
+                    user_agent: None,
+                    height: 720,
+                    fps: 30.0,
+                    vcodec: "vp9".to_string(),
+                    tbr_kbps: 1800.0,
+                    has_audio: false,
+                },
+                ResolvedVideoVariant {
+                    format_id: "244".to_string(),
+                    url: "https://cdn.example.com/480p30.webm".to_string(),
+                    user_agent: None,
+                    height: 480,
+                    fps: 30.0,
+                    vcodec: "vp9".to_string(),
+                    tbr_kbps: 800.0,
+                    has_audio: false,
+                },
+            ],
+            audio_variants: vec![ResolvedAudioVariant {
+                format_id: "251".to_string(),
+                url: "https://cdn.example.com/a.webm".to_string(),
+                user_agent: None,
+                acodec: "opus".to_string(),
+                abr_kbps: 128.0,
+                audio_channels: Some(2),
+                lang: Some("en".to_string()),
+                language_preference: 0,
+                format_note: String::new(),
+                is_original: true,
+                is_dubbed: false,
+                is_drc: false,
+            }],
+            subtitles: Vec::new(),
+            storyboard: None,
+        };
+
+        let s1 = ladder
+            .select_lower_resolution(1440, 720, CodecPriority::Vp9HwFirst, DubPreference::OriginalOnly, "en")
+            .unwrap();
+        assert_eq!(s1.height, 1080);
+        assert!(s1.fps <= 30.5);
+
+        let s2 = ladder
+            .select_lower_resolution(1080, 720, CodecPriority::Vp9HwFirst, DubPreference::OriginalOnly, "en")
+            .unwrap();
+        assert_eq!(s2.height, 720);
+
+        let s3 = ladder.select_lower_resolution(
+            720,
+            720,
+            CodecPriority::Vp9HwFirst,
+            DubPreference::OriginalOnly,
+            "en",
+        );
+        assert!(s3.is_none());
+
+        assert_eq!(
+            ladder.available_quality_tiers(720, 1440),
+            vec![(1440, true, false), (1080, true, true), (720, false, true)]
+        );
+        let q1080_60 = ladder
+            .select_exact_quality(1080, 60, CodecPriority::Vp9HwFirst, DubPreference::OriginalOnly, "en")
+            .unwrap();
+        assert_eq!(q1080_60.height, 1080);
+        assert!(q1080_60.fps > 40.0);
+
+        let q1080_30 = ladder
+            .select_exact_quality(1080, 30, CodecPriority::Vp9HwFirst, DubPreference::OriginalOnly, "en")
+            .unwrap();
+        assert_eq!(q1080_30.height, 1080);
+        assert!(q1080_30.fps <= 40.0);
+
+        let sb_json = serde_json::json!({
+            "formats": [
+                {
+                    "format_id": "sb1",
+                    "protocol": "mhtml",
+                    "format_note": "storyboard",
+                    "width": 160,
+                    "height": 90,
+                    "columns": 10,
+                    "rows": 10,
+                    "fragments": [
+                        { "url": "https://i.ytimg.com/sb/test/M0.jpg", "duration": 100.0 }
+                    ]
+                },
+                {
+                    "format_id": "248",
+                    "url": "https://cdn.example.com/1080.webm",
+                    "protocol": "https",
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "height": 1080,
+                    "fps": 30,
+                    "tbr": 3000.0
+                }
+            ]
+        });
+        let sb_ladder = parse_stream_ladder_from_ytdlp_json(&sb_json, "sbvid", 100, &[]).unwrap();
+        let sb = sb_ladder.storyboard.expect("storyboard should be parsed");
+        assert_eq!(sb.tile_width, 160);
+        assert_eq!(sb.tile_height, 90);
+        assert_eq!(sb.cols, 10);
+        assert_eq!(sb.rows, 10);
+        assert_eq!(sb.fragments.len(), 1);
     }
 }

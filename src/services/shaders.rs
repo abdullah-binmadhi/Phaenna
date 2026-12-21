@@ -532,7 +532,9 @@ pub fn ssim_downscaler_active_for(
     perf: PerformanceMode,
     manual: Option<ManualMasteringConfig>,
 ) -> bool {
-    if !ssim_shader_installed() || mode == VideoShaderMode::Off || perf == PerformanceMode::Efficient
+    if !ssim_shader_installed()
+        || mode == VideoShaderMode::Off
+        || matches!(perf, PerformanceMode::Swift | PerformanceMode::Efficient)
     {
         return false;
     }
@@ -546,9 +548,13 @@ fn effective_master_config(
     match (perf, manual) {
         (PerformanceMode::Manual, Some(m)) => m,
         (_, Some(m))
-            if perf != PerformanceMode::Efficient
-                && perf != PerformanceMode::Balanced
-                && perf != PerformanceMode::Quality =>
+            if !matches!(
+                perf,
+                PerformanceMode::Swift
+                    | PerformanceMode::Efficient
+                    | PerformanceMode::Balanced
+                    | PerformanceMode::Quality
+            ) =>
         {
             m
         }
@@ -708,7 +714,7 @@ pub fn mpv_mastering_flags_with_manual(
     let cache_dir = mpv_shader_cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
 
-    if perf == PerformanceMode::Efficient && manual.is_none() {
+    if matches!(perf, PerformanceMode::Swift | PerformanceMode::Efficient) && manual.is_none() {
         let mut flags = vec![
             "--scale=spline36".to_string(),
             "--dscale=hermite".to_string(),

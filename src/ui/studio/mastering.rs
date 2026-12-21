@@ -29,9 +29,10 @@ pub struct StudioImpactEstimate {
 /// Deterministic GPU / Unified RAM / Thermal load estimator from active mastering config.
 pub fn estimate_mastering_impact(cfg: &Config) -> StudioImpactEstimate {
     let eff = cfg.effective_mastering();
-    let shader_active = cfg.shader_mode != VideoShaderMode::Off;
+    let is_swift = cfg.performance_mode.is_swift();
+    let shader_active = !is_swift && cfg.shader_mode != VideoShaderMode::Off;
 
-    let mut gpu: u16 = 12;
+    let mut gpu: u16 = if is_swift { 8 } else { 12 };
     if shader_active {
         gpu += match eff.glsl_stage {
             GlslStageMode::Off => 0,
@@ -73,12 +74,16 @@ pub fn estimate_mastering_impact(cfg: &Config) -> StudioImpactEstimate {
     };
     gpu += match cfg.motion_mode {
         MotionMode::Off => 0,
-        MotionMode::Cadence => 6,
-        MotionMode::Smooth120Hz => 16,
+        MotionMode::Cadence => {
+            if is_swift { 0 } else { 6 }
+        }
+        MotionMode::Smooth120Hz => {
+            if is_swift { 0 } else { 16 }
+        }
     };
     let gpu_pct = gpu.min(100) as u8;
 
-    let mut ram_mb: u32 = 220;
+    let mut ram_mb: u32 = if is_swift { 146 } else { 220 };
     ram_mb += match eff.demuxer_cache {
         DemuxerCachePreset::Small48M => 64,
         DemuxerCachePreset::Medium160M => 208,
@@ -90,7 +95,12 @@ pub fn estimate_mastering_impact(cfg: &Config) -> StudioImpactEstimate {
     {
         ram_mb += 280;
     }
-    if cfg.audio_multistreams && cfg.performance_mode != PerformanceMode::Efficient {
+    if cfg.audio_multistreams
+        && !matches!(
+            cfg.performance_mode,
+            PerformanceMode::Swift | PerformanceMode::Efficient
+        )
+    {
         ram_mb += 90;
     }
     if eff.hwdec == HwdecMode::CpuSmoothQueue {
@@ -197,24 +207,81 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
         .split(inner);
 
     let hits = &mut state.live_playback.play_hitboxes;
+    let is_swift = state.config.performance_mode.is_swift();
+    let swift_col = Color::Rgb(34, 211, 238);
+    let active_h = if state.live_playback.current_stream_height > 0 {
+        state.live_playback.current_stream_height
+    } else {
+        state.live_playback.swift_target_height
+    };
+    let buffering_alert =
+        state.live_playback.paused_for_cache || state.live_playback.stall_count > 0;
+    let at_swift_floor = is_swift && active_h > 0 && active_h <= 720;
 
     // 0: Target Resolution
     let res_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(rows[0]);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            " Target Resolution",
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
-        ))),
-        res_rows[0],
-    );
+    if is_swift || buffering_alert {
+        let cap_lbl = if is_swift {
+            format!(" Target Resolution (Swift: {active_h}p) ")
+        } else {
+            " Target Resolution ".to_string()
+        };
+        let btn_lbl = if res_rows[0].width >= 50 {
+            "[ Reduce Resolution ]"
+        } else {
+            "[ Reduce Res ]"
+        };
+        let btn_style = if at_swift_floor {
+            Style::default().fg(theme.text_dim)
+        } else if buffering_alert {
+            Style::default().fg(amber).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(swift_col).add_modifier(Modifier::BOLD)
+        };
+        let prefix_len = cap_lbl.chars().count() as u16;
+        let btn_len = btn_lbl.chars().count() as u16;
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    cap_lbl,
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(btn_lbl, btn_style),
+            ])),
+            res_rows[0],
+        );
+        if prefix_len < res_rows[0].width {
+            hits.push((
+                Rect::new(
+                    res_rows[0].x + prefix_len,
+                    res_rows[0].y,
+                    btn_len.min(res_rows[0].width - prefix_len),
+                    1,
+                ),
+                PlayOptionsHit::ReduceResolution,
+            ));
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Target Resolution",
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ))),
+            res_rows[0],
+        );
+    }
     let q_pills: Vec<(String, Style, PlayOptionsHit)> = Quality::ALL
         .iter()
         .enumerate()
         .map(|(idx, q)| {
-            let active = state.play_quality_idx == idx;
+            let active = if is_swift {
+                *q == Quality::Best
+            } else {
+                state.play_quality_idx == idx
+            };
             let lbl = match q {
                 Quality::Best => "Auto",
                 Quality::P2160 => "4K",
@@ -228,7 +295,9 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
             (
                 if active { format!("[{lbl}]") } else { format!(" {lbl} ") },
                 if active {
-                    Style::default().fg(emerald).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(if is_swift { swift_col } else { emerald })
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text_dim)
                 },
@@ -240,6 +309,7 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
 
     // 2: Performance Mode pills
     let modes = [
+        (PerformanceMode::Swift, "Swift", swift_col),
         (PerformanceMode::Efficient, "Eco", emerald),
         (PerformanceMode::Balanced, "Balanced", cyan),
         (PerformanceMode::Quality, "Quality", amber),
@@ -269,19 +339,27 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
     );
 
     // 3: Profiles Dropdown trigger
-    let prof_label = state
-        .studio
-        .active_profile
-        .map(|p| p.label())
-        .unwrap_or("Choose a Content Profile");
-    let prof_arrow = if state.studio.profile_dropdown_open { "▴" } else { "▾" };
-    let prof_pills = [(
-        format!("[ {prof_label} {prof_arrow} ]"),
-        Style::default()
-            .fg(if state.studio.profile_dropdown_open { emerald } else { cyan })
-            .add_modifier(Modifier::BOLD),
-        PlayOptionsHit::ToggleProfileDropdown,
-    )];
+    let prof_pills = if is_swift {
+        [(
+            "[ Locked by Swift ]".to_string(),
+            Style::default().fg(theme.text_dim),
+            PlayOptionsHit::ToggleProfileDropdown,
+        )]
+    } else {
+        let prof_label = state
+            .studio
+            .active_profile
+            .map(|p| p.label())
+            .unwrap_or("Choose a Content Profile");
+        let prof_arrow = if state.studio.profile_dropdown_open { "▴" } else { "▾" };
+        [(
+            format!("[ {prof_label} {prof_arrow} ]"),
+            Style::default()
+                .fg(if state.studio.profile_dropdown_open { emerald } else { cyan })
+                .add_modifier(Modifier::BOLD),
+            PlayOptionsHit::ToggleProfileDropdown,
+        )]
+    };
     render_inline_pills(
         frame,
         rows[3],
@@ -291,24 +369,41 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
     );
 
     // 4: Decode Recipe Dropdown + [ ! ] Plain-English Guide button
-    let active_hwdec = state.config.effective_mastering().hwdec;
-    let dec_arrow = if state.studio.hwdec_dropdown_open { "▴" } else { "▾" };
-    let dec_pills = [
-        (
-            format!("[ {} {dec_arrow} ]", active_hwdec.label()),
-            Style::default()
-                .fg(if state.studio.hwdec_dropdown_open { emerald } else { cyan })
-                .add_modifier(Modifier::BOLD),
-            PlayOptionsHit::ToggleHwdecDropdown,
-        ),
-        (
-            "[ ! ]".to_string(),
-            Style::default()
-                .fg(if state.studio.hwdec_guide_open { emerald } else { amber })
-                .add_modifier(Modifier::BOLD),
-            PlayOptionsHit::ToggleHwdecGuide,
-        ),
-    ];
+    let dec_pills = if is_swift {
+        [
+            (
+                "[ Auto Zero-Copy (Swift) ]".to_string(),
+                Style::default().fg(theme.text_dim),
+                PlayOptionsHit::ToggleHwdecDropdown,
+            ),
+            (
+                "[ ! ]".to_string(),
+                Style::default()
+                    .fg(if state.studio.hwdec_guide_open { emerald } else { amber })
+                    .add_modifier(Modifier::BOLD),
+                PlayOptionsHit::ToggleHwdecGuide,
+            ),
+        ]
+    } else {
+        let active_hwdec = state.config.effective_mastering().hwdec;
+        let dec_arrow = if state.studio.hwdec_dropdown_open { "▴" } else { "▾" };
+        [
+            (
+                format!("[ {} {dec_arrow} ]", active_hwdec.label()),
+                Style::default()
+                    .fg(if state.studio.hwdec_dropdown_open { emerald } else { cyan })
+                    .add_modifier(Modifier::BOLD),
+                PlayOptionsHit::ToggleHwdecDropdown,
+            ),
+            (
+                "[ ! ]".to_string(),
+                Style::default()
+                    .fg(if state.studio.hwdec_guide_open { emerald } else { amber })
+                    .add_modifier(Modifier::BOLD),
+                PlayOptionsHit::ToggleHwdecGuide,
+            ),
+        ]
+    };
     render_inline_pills(
         frame,
         rows[4],
@@ -393,8 +488,14 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
         .split(rows[8]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " Picture Enhancement (Live)",
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            if is_swift {
+                " Picture Enhancement (Locked by Swift)"
+            } else {
+                " Picture Enhancement (Live)"
+            },
+            Style::default()
+                .fg(if is_swift { theme.text_dim } else { theme.accent })
+                .add_modifier(Modifier::BOLD),
         ))),
         sh_rows[0],
     );
@@ -410,9 +511,17 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
         if idx >= sh_rows[1].height as usize {
             break;
         }
-        let active = state.config.shader_mode == *mode;
+        let active = if is_swift {
+            *mode == VideoShaderMode::Off
+        } else {
+            state.config.shader_mode == *mode
+        };
         let name_st = if active {
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(if is_swift { swift_col } else { theme.primary })
+                .add_modifier(Modifier::BOLD)
+        } else if is_swift {
+            Style::default().fg(theme.text_dim)
         } else {
             Style::default().fg(theme.text)
         };

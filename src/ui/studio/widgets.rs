@@ -65,6 +65,7 @@ pub fn truncate_words(s: &str, max_chars: usize) -> String {
 
 pub fn mode_badge_color(pm: PerformanceMode) -> Color {
     match pm {
+        PerformanceMode::Swift => Color::Rgb(34, 211, 238),
         PerformanceMode::Efficient => Color::Rgb(52, 211, 153),
         PerformanceMode::Balanced => Color::Rgb(56, 189, 248),
         PerformanceMode::Quality => Color::Rgb(251, 191, 36),

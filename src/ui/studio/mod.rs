@@ -111,6 +111,34 @@ pub fn render_now_playing_bar(frame: &mut Frame, area: Rect, state: &mut AppStat
             Some(NowPlayingHit::CycleLiveMode),
         ));
         spans.push((" ".to_string(), Style::default().bg(bg), None));
+    } else if !state.live_playback.is_local_file
+        && (state.config.performance_mode.is_swift()
+            || state.live_playback.paused_for_cache
+            || state.live_playback.stall_count > 0)
+    {
+        let at_floor = state.config.performance_mode.is_swift()
+            && state.live_playback.current_stream_height > 0
+            && state.live_playback.current_stream_height <= 720;
+        let lbl = if area.width >= 135 {
+            "[Reduce Resolution]"
+        } else {
+            "[Reduce Res]"
+        };
+        let st = if at_floor {
+            Style::default().fg(theme.text_dim).bg(bg)
+        } else if state.live_playback.paused_for_cache || state.live_playback.stall_count > 0 {
+            Style::default()
+                .fg(Color::Rgb(251, 191, 36))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Rgb(34, 211, 238))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD)
+        };
+        spans.push((lbl.to_string(), st, Some(NowPlayingHit::ReduceResolution)));
+        spans.push((" ".to_string(), Style::default().bg(bg), None));
     }
     spans.extend([
         (
@@ -307,6 +335,7 @@ mod tests {
                 }],
                 preferred_sub_url: None,
                 subtitles: Vec::new(),
+                storyboard: None,
             },
         );
         for i in 0..20 {

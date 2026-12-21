@@ -5054,6 +5054,7 @@ pub enum PlayOptionsHit {
     ScrollSponsorSegments(i8),
     SelectShader(VideoShaderMode),
     SetPerformanceMode(PerformanceMode),
+    ReduceResolution,
     ApplyContentProfile(ContentProfile),
     ToggleManual(ManualToggle),
     SeedManualFrom(PerformanceMode),
@@ -5130,6 +5131,7 @@ pub enum NowPlayingHit {
     JumpToLiveEdge,
     CycleLiveMode,
     CycleNetworkMode,
+    ReduceResolution,
     OpenStudio,
     StopPlayer,
 }
@@ -5198,6 +5200,10 @@ pub struct LivePlaybackControlState {
     pub is_local_file: bool,
     pub playback_started_at: Option<Instant>,
     pub last_abr_switch_at: Option<Instant>,
+    pub swift_target_height: u16,
+    pub pending_reduce_resolution: bool,
+    pub pending_quality_switch: Option<(u16, u16)>,
+    pub last_swift_buffer_hint_at: Option<Instant>,
     pub audio_tracks: Vec<LiveMediaTrack>,
     pub audio_track_scroll: usize,
     pub sub_tracks: Vec<LiveMediaTrack>,
@@ -5275,6 +5281,10 @@ impl Default for LivePlaybackControlState {
             is_local_file: false,
             playback_started_at: None,
             last_abr_switch_at: None,
+            swift_target_height: 1440,
+            pending_reduce_resolution: false,
+            pending_quality_switch: None,
+            last_swift_buffer_hint_at: None,
             audio_tracks: Vec::new(),
             audio_track_scroll: 0,
             sub_tracks: Vec::new(),
@@ -5844,6 +5854,7 @@ mod tests {
                 audio_variants: Vec::new(),
                 preferred_sub_url: None,
                 subtitles: Vec::new(),
+                storyboard: None,
             },
         );
         assert_eq!(
@@ -5889,6 +5900,7 @@ mod tests {
                     audio_variants: Vec::new(),
                     preferred_sub_url: None,
                     subtitles: Vec::new(),
+                    storyboard: None,
                 },
             );
         }

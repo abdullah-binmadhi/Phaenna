@@ -194,6 +194,9 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] v2.8.5 — YouTube-Style Timeline Hover Previews: Hover anywhere along the bottom seekbar inside the mpv player window to preview a crisp thumbnail and exact timestamp before you seek—just like YouTube. Storyboard frames load quietly in the background and cache locally, so playback starts instantaneously and previews stay working even after switching video quality. How to use: Move your mouse along the player's bottom progress bar during any YouTube video.",
+    "[NEW] v2.8.5 — Swift Mode (Default Instant-Start Preset): Phaenna now defaults to Swift mode for new setups—built for instant playback with sharp 1440p hardware-decoded video, zero shader overhead, tiny memory footprint (~210 MB), and cool fans. Competing quality, profile, decode, and shader controls lock cleanly while Swift is active, and switching to Eco, Balanced, Quality, or Custom immediately restores your saved settings. How to use: Active automatically for new installs, or open Playback Studio [p] -> Mode -> Swift (also available in Settings [s]).",
+    "[NEW] v2.8.5 — In-Player Quality & Frame Rate Drop-Up Menu (All Modes + 4K): Change video resolution and frame rate live right inside the mpv player window across every mode (Swift, Eco, Balanced, Quality, and Custom). A sleek partitioned drop-up menu above the bottom-right player controls lets you pick 4K, 1440p, 1080p, 720p, or 480p on the left and 60 fps or 30 fps on the right—with larger, easy-to-read uniform text and zero automatic quality hijacking. How to use: Move your mouse in the video window (or click the pill when buffering) to open the Quality & Frame Rate menu, or use [Reduce Resolution] in the Now-Playing bar and Studio.",
     "[FIXED] v2.8.3 — No More Instant Window Close on Intro Skips: Fixed a SponsorBlock timing bug where videos with an intro right at 0:00 could try to skip before the video finished loading, causing the player window to close immediately on the loading screen. SponsorBlock now waits until the stream is fully loaded and seekable before skipping.",
     "[FIXED] v2.8.2 — Clearer Broken-Player Diagnostics & Safer Arch Installs: If your system's mpv player is missing a shared library (such as libx265 after a partial system upgrade), Phaenna now names the exact missing library with a simple fix, automatically falls back to another working mpv on your system if available, and reports BROKEN instead of READY in phaenna doctor. The Arch Linux install script now also runs a full pacman -Syu upgrade and respects AUR packages like mpv-git to prevent library mismatches.",
     "[NEW] v2.8.0 — Automatic Updates & Instant Relaunch: Phaenna now downloads, verifies, installs, and automatically restarts itself inside your same terminal window whenever a new version is ready—no commands to re-type! If you are watching a video, playing Music, or downloading, Phaenna finishes quietly in the background and waits until you are done before restarting. How to use: Works automatically by default! Press [U] anytime to check status, or open Settings [s] -> Auto-Update Mode to switch between Auto-Install, Notify Me, or Disabled.",
@@ -1776,18 +1779,24 @@ Automated build for commit `abcdef1`: chore: release";
             ]
         );
 
-        // Verify v2.8.0 notes prepend on top of existing v2.7.2 + v2.7.1 + v2.6.0 notes and repeat shoutouts exist.
+        // Verify v2.8.5 notes prepend on top of existing v2.8.3–v2.6.0 notes and repeat shoutouts exist.
         let current_notes = default_current_release_notes();
-        assert!(current_notes.len() >= 16);
-        assert!(current_notes[0].contains("v2.8.3") && current_notes[0].contains("SponsorBlock"));
+        assert!(current_notes.len() >= 19);
+        assert!(current_notes[0].contains("v2.8.5") && current_notes[0].contains("Timeline Hover Previews"));
         assert!(!current_notes[0].contains('`'));
-        assert!(current_notes[1].contains("v2.8.2") && current_notes[1].contains("pacman -Syu"));
+        assert!(current_notes[1].contains("v2.8.5") && current_notes[1].contains("Swift Mode"));
         assert!(!current_notes[1].contains('`'));
-        assert!(current_notes[2].contains("v2.8.0") && current_notes[2].contains("Instant Relaunch"));
-        assert!(current_notes[3].contains("v2.8.0") && current_notes[3].contains("AUR"));
-        assert!(current_notes[4].contains("v2.8.0") && current_notes[4].contains("Which Update Method Should I Pick?"));
+        assert!(current_notes[2].contains("v2.8.5") && current_notes[2].contains("Quality & Frame Rate") && current_notes[2].contains("4K"));
+        assert!(!current_notes[2].contains('`'));
+        assert!(current_notes[3].contains("v2.8.3") && current_notes[3].contains("SponsorBlock"));
+        assert!(!current_notes[3].contains('`'));
+        assert!(current_notes[4].contains("v2.8.2") && current_notes[4].contains("pacman -Syu"));
         assert!(!current_notes[4].contains('`'));
-        assert!(current_notes[5].contains("v2.8.0") && current_notes[5].contains("SHA256"));
+        assert!(current_notes[5].contains("v2.8.0") && current_notes[5].contains("Instant Relaunch"));
+        assert!(current_notes[6].contains("v2.8.0") && current_notes[6].contains("AUR"));
+        assert!(current_notes[7].contains("v2.8.0") && current_notes[7].contains("Which Update Method Should I Pick?"));
+        assert!(!current_notes[7].contains('`'));
+        assert!(current_notes[8].contains("v2.8.0") && current_notes[8].contains("SHA256"));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.2") && n.contains("Konsole")));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.1")));
         assert!(current_notes.iter().any(|n| n.contains("Built-In Proxy & Tunnel")));

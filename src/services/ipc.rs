@@ -239,6 +239,8 @@ pub enum PlayerCommand {
     UpdateSkipSegments(Vec<SponsorSegment>),
     UndoLastSkip,
     SetHighlightTimestamp(Option<f64>),
+    SetQualityMenuOptions(String),
+    SetStoryboardOverlay(String),
     SetSponsorOsdToast(bool),
     SetShaderMode(VideoShaderMode, VideoMasteringProfile, PerformanceMode),
     SetPerformanceMode(PerformanceMode, VideoShaderMode, VideoMasteringProfile),
@@ -365,6 +367,7 @@ fn mastering_ipc_commands(
         "no"
     };
     let perf_tag = match perf {
+        PerformanceMode::Swift => "SWIFT",
         PerformanceMode::Efficient => "ECO",
         PerformanceMode::Quality => "MAX",
         PerformanceMode::Balanced => "BAL",
@@ -395,7 +398,7 @@ fn mastering_ipc_commands(
         );
     }
 
-    if perf == PerformanceMode::Efficient {
+    if matches!(perf, PerformanceMode::Swift | PerformanceMode::Efficient) {
         cmds.extend([
             json!({"command": ["set_property", "scale", "spline36"]}).to_string(),
             json!({"command": ["set_property", "cscale", "bilinear"]}).to_string(),
@@ -522,7 +525,7 @@ impl PlayerCommand {
                         json!({"command": ["change-list", "glsl-shaders", "set", shaders]})
                             .to_string(),
                     );
-                    if *perf != PerformanceMode::Efficient {
+                    if !matches!(*perf, PerformanceMode::Swift | PerformanceMode::Efficient) {
                         let eff = ManualMasteringConfig::from_preset(*perf);
                         cmds.push(json!({"command": ["set_property", "deband", "yes"]}).to_string());
                         cmds.push(json!({"command": ["script-message", "phaenna-set-deband", "1"]}).to_string());
@@ -936,6 +939,12 @@ impl PlayerCommand {
             Self::SetHighlightTimestamp(ts) => {
                 let val = ts.map(|t| format!("{t:.2}")).unwrap_or_default();
                 vec![json!({ "command": ["script-message", "phaenna-set-highlight", val] }).to_string()]
+            }
+            Self::SetQualityMenuOptions(payload) => {
+                vec![json!({ "command": ["script-message", "phaenna-set-quality-menu", payload] }).to_string()]
+            }
+            Self::SetStoryboardOverlay(payload) => {
+                vec![json!({ "command": ["script-message", "phaenna-set-storyboard", payload] }).to_string()]
             }
             Self::UpdateSkipSegments(_) | Self::UndoLastSkip | Self::SetSponsorOsdToast(_) => {
                 Vec::new()
@@ -1646,6 +1655,33 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                     .await;
                                 continue;
                             }
+                            "phaenna-ipc-reduce-resolution" => {
+                                let _ = config
+                                    .tx
+                                    .send(AppMessage::ReduceResolutionFromPlayer)
+                                    .await;
+                                continue;
+                            }
+                            "phaenna-ipc-select-quality" => {
+                                let height = args
+                                    .first()
+                                    .and_then(|s| s.parse::<u16>().ok())
+                                    .unwrap_or(0);
+                                let target_fps = args
+                                    .get(1)
+                                    .and_then(|s| s.parse::<u16>().ok())
+                                    .unwrap_or(0);
+                                if height > 0 {
+                                    let _ = config
+                                        .tx
+                                        .send(AppMessage::SelectQualityFromPlayer {
+                                            height,
+                                            target_fps,
+                                        })
+                                        .await;
+                                }
+                                continue;
+                            }
                             "phaenna-ipc-request-comments" => {
                                 let sort_newest = args
                                     .first()
@@ -2311,6 +2347,20 @@ mod tests {
         .unwrap();
         assert_eq!(fs_name, "phaenna-ipc-toggle-fullscreen");
         assert_eq!(fs_args, vec!["1"]);
+
+        let (rr_name, rr_args) = parse_client_message(
+            r#"{"event":"client-message","args":["phaenna-ipc-reduce-resolution"]}"#,
+        )
+        .unwrap();
+        assert_eq!(rr_name, "phaenna-ipc-reduce-resolution");
+        assert!(rr_args.is_empty());
+
+        let (sq_name, sq_args) = parse_client_message(
+            r#"{"event":"client-message","args":["phaenna-ipc-select-quality","1080","60"]}"#,
+        )
+        .unwrap();
+        assert_eq!(sq_name, "phaenna-ipc-select-quality");
+        assert_eq!(sq_args, vec!["1080", "60"]);
         assert!(clean.contains("WebM Opus"));
 
         assert_eq!(parse_comment_timestamp_secs("Look at 4:12 lol"), Some(252.0));
