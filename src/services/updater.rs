@@ -194,6 +194,8 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[FIXED] v2.8.3 — No More Instant Window Close on Intro Skips: Fixed a SponsorBlock timing bug where videos with an intro right at 0:00 could try to skip before the video finished loading, causing the player window to close immediately on the loading screen. SponsorBlock now waits until the stream is fully loaded and seekable before skipping.",
+    "[FIXED] v2.8.2 — Clearer Broken-Player Diagnostics & Safer Arch Installs: If your system's mpv player is missing a shared library (such as libx265 after a partial system upgrade), Phaenna now names the exact missing library with a simple fix, automatically falls back to another working mpv on your system if available, and reports BROKEN instead of READY in phaenna doctor. The Arch Linux install script now also runs a full pacman -Syu upgrade and respects AUR packages like mpv-git to prevent library mismatches.",
     "[NEW] v2.8.0 — Automatic Updates & Instant Relaunch: Phaenna now downloads, verifies, installs, and automatically restarts itself inside your same terminal window whenever a new version is ready—no commands to re-type! If you are watching a video, playing Music, or downloading, Phaenna finishes quietly in the background and waits until you are done before restarting. How to use: Works automatically by default! Press [U] anytime to check status, or open Settings [s] -> Auto-Update Mode to switch between Auto-Install, Notify Me, or Disabled.",
     "[NEW] v2.8.0 — Official Package Manager Support (AUR, Homebrew, APT, Cargo & Scoop): Prefer updating all your apps together with one system command? Phaenna is now built to publish automatically to Arch AUR, Homebrew, Debian/Ubuntu APT, Fedora/openSUSE RPM, Cargo, and Windows Scoop—and automatically detects how you installed it so it shows your matching update command. How to use: Check the Installation & Updates guide on our GitHub README to install via your system's package manager, or run phaenna doctor in your terminal to see your active install method.",
     "[IMPROVED] v2.8.0 — Which Update Method Should I Pick?: Installed Phaenna using the normal installer? You are all set—Phaenna already updates and restarts itself automatically with zero extra steps. Prefer managing all your apps through your computer's own updater (yay, brew, apt, cargo, or scoop)? Install Phaenna through that package manager instead so it updates alongside your system. How to use: Keeping the normal installer requires no action—just enjoy automatic updates. To switch to a package manager later, delete the old standalone file first (rm ~/.local/bin/phaenna on Mac/Linux), then install once from your package manager; all your settings, login, playlists, and watch history stay completely safe.",
@@ -215,6 +217,11 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
 /// Permanent Community Shoutouts & Contributors credited in the Update Modal's Shoutouts tab.
 /// Names here are permanent and never removed across future releases.
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str, &str)] = &[
+    (
+        "@Dospoint0",
+        "v2.8.2 & v2.8.3",
+        "Reported and recorded the exact playback repro (Issue #13) that caught both the Arch installer library-mismatch risk (v2.8.2) and the premature 0:00 SponsorBlock intro-skip bug closing mpv before videos finished loading (v2.8.3)!",
+    ),
     (
         "@DrozdMensch",
         "v2.6, v2.7.2 & v2.8.0",
@@ -1772,14 +1779,21 @@ Automated build for commit `abcdef1`: chore: release";
         // Verify v2.8.0 notes prepend on top of existing v2.7.2 + v2.7.1 + v2.6.0 notes and repeat shoutouts exist.
         let current_notes = default_current_release_notes();
         assert!(current_notes.len() >= 16);
-        assert!(current_notes[0].contains("v2.8.0") && current_notes[0].contains("Instant Relaunch"));
-        assert!(current_notes[1].contains("v2.8.0") && current_notes[1].contains("AUR"));
-        assert!(current_notes[2].contains("v2.8.0") && current_notes[2].contains("Which Update Method Should I Pick?"));
-        assert!(!current_notes[2].contains('`'));
-        assert!(current_notes[3].contains("v2.8.0") && current_notes[3].contains("SHA256"));
+        assert!(current_notes[0].contains("v2.8.3") && current_notes[0].contains("SponsorBlock"));
+        assert!(!current_notes[0].contains('`'));
+        assert!(current_notes[1].contains("v2.8.2") && current_notes[1].contains("pacman -Syu"));
+        assert!(!current_notes[1].contains('`'));
+        assert!(current_notes[2].contains("v2.8.0") && current_notes[2].contains("Instant Relaunch"));
+        assert!(current_notes[3].contains("v2.8.0") && current_notes[3].contains("AUR"));
+        assert!(current_notes[4].contains("v2.8.0") && current_notes[4].contains("Which Update Method Should I Pick?"));
+        assert!(!current_notes[4].contains('`'));
+        assert!(current_notes[5].contains("v2.8.0") && current_notes[5].contains("SHA256"));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.2") && n.contains("Konsole")));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.1")));
         assert!(current_notes.iter().any(|n| n.contains("Built-In Proxy & Tunnel")));
+        assert!(COMMUNITY_SHOUTOUTS
+            .iter()
+            .any(|(name, ver, _)| *name == "@Dospoint0" && ver.contains("v2.8.3")));
         assert!(COMMUNITY_SHOUTOUTS
             .iter()
             .any(|(name, ver, _)| *name == "@DrozdMensch" && ver.contains("v2.8.0")));

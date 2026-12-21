@@ -1035,6 +1035,7 @@ mod tests {
         term.draw(|f| render_update_modal(f, &mut st)).unwrap();
         let shout_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(shout_text.contains("Community Shoutouts"));
+        assert!(shout_text.contains("@Dospoint0"));
         assert!(shout_text.contains("@DrozdMensch"));
         assert!(shout_text.contains("@Liferenko"));
         assert!(shout_text.contains("@its-Du"));
