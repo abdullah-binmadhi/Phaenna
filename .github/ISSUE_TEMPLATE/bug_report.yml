@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a playback, player, or UI bug using Phaenna's built-in redacted diagnostics
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Phaenna can automatically gather a privacy-scrubbed diagnostic log for you:
+        - Inside Phaenna: **Settings (`s`) → Report a Bug / Export Logs** or **Playback Studio (`p`) → Stream Health (`6`) → `[ Report Issue ]`**
+        - From your terminal: run `phaenna report` (or `phaenna logs` to view logs directly)
+
+        Cookies, OAuth tokens, auth headers, emails, proxy passwords, and your home folder path are **automatically removed** before anything is saved or shared.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Briefly describe what you saw (e.g. player closed immediately, video froze, wrong error).
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: How can I trigger this bug? Mention if it happens on every video or a specific one.
+    validations:
+      required: false
+
+  - type: textarea
+    id: report-bundle
+    attributes:
+      label: Diagnostic Report
+      description: Paste the summary copied by `phaenna report` (or Settings → Report a Bug / Export Logs), and drag-and-drop your saved `~/Phaenna/Bug Reports/phaenna-bug-report-*.txt` file here.
+      render: text
+    validations:
+      required: false

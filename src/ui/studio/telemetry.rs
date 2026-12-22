@@ -481,7 +481,7 @@ fn render_recent_activity(frame: &mut Frame, area: Rect, state: &mut AppState) {
         .split(inner);
 
     let hits = &mut state.live_playback.play_hitboxes;
-    let filter_pills = EventLogFilter::ALL
+    let mut filter_pills = EventLogFilter::ALL
         .iter()
         .map(|f| {
             let active = *f == filter;
@@ -496,6 +496,13 @@ fn render_recent_activity(frame: &mut Frame, area: Rect, state: &mut AppState) {
             )
         })
         .collect::<Vec<_>>();
+    filter_pills.push((
+        "[ Report Issue ]".to_string(),
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+        PlayOptionsHit::ReportIssue,
+    ));
     render_inline_pills(
         frame,
         rows[0],

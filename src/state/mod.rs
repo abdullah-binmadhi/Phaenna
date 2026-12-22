@@ -2353,6 +2353,7 @@ pub struct AppState {
     pub mode_picker_pending: bool,
     pub update_modal_pending: bool,
     pub mode_picker_hitboxes: [Option<Rect>; 2],
+    pub debug_mode: bool,
 
     // Toast & focused-card stock-ticker marquee
     pub toast: Option<(String, Instant)>,
@@ -2658,6 +2659,7 @@ impl AppState {
             mode_picker_pending: false,
             update_modal_pending: false,
             mode_picker_hitboxes: [None, None],
+            debug_mode: false,
 
             toast: None,
             ticker_step: 0,
@@ -3112,9 +3114,17 @@ impl AppState {
     }
 
     pub fn log_studio_event(&mut self, kind: &'static str, summary: impl Into<String>) {
+        let summary_str = summary.into();
+        if kind == "ERR" {
+            crate::services::diagnostics::log_error(kind, &summary_str);
+        } else if kind == "WARN" {
+            crate::services::diagnostics::log_warn(kind, &summary_str);
+        } else {
+            crate::services::diagnostics::log_info(kind, &summary_str);
+        }
         self.live_playback
             .telemetry_history
-            .push_event(self.active_playback_pos, kind, summary);
+            .push_event(self.active_playback_pos, kind, summary_str);
     }
 
     /// Store a resolved stream ladder under both raw and `RD`-stripped keys while keeping
@@ -5072,6 +5082,7 @@ pub enum PlayOptionsHit {
     ScrollEventLog(i8),
     SetEventLogFilter(EventLogFilter),
     ClearEventLog,
+    ReportIssue,
     TogglePause,
     SeekDelta(f64),
     SeekRatio(f64),

@@ -366,6 +366,10 @@ struct Cli {
     #[arg(long)]
     no_remote: bool,
 
+    /// Enable verbose debug logging in phaenna.log and mpv-last.log
+    #[arg(long)]
+    debug: bool,
+
     /// Internal hidden flag: launch native macOS WKWebView Google Sign-In popup and exit
     #[arg(long, hide = true, value_name = "PATH")]
     internal_webview_login: Option<PathBuf>,
@@ -384,6 +388,24 @@ enum Commands {
     },
     /// Run System Doctor runtime dependency diagnostic
     Doctor,
+    /// View Phaenna's recent debug logs (app or mpv)
+    Logs {
+        /// Number of lines to display
+        #[arg(short = 'n', long, default_value_t = 80)]
+        lines: usize,
+        /// Show the latest mpv player log instead of phaenna.log
+        #[arg(long)]
+        mpv: bool,
+        /// Only print log file paths
+        #[arg(long)]
+        path: bool,
+    },
+    /// Export a privacy-scrubbed bug report bundle for GitHub Issues
+    Report {
+        /// Automatically open the pre-filled GitHub New Issue page in your browser
+        #[arg(long)]
+        open: bool,
+    },
     /// Check for or install the latest Phaenna update from the terminal
     Update {
         /// Only check if a newer version is available without installing
@@ -469,6 +491,56 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 app::doctor::run_doctor();
                 return Ok(());
             }
+            Commands::Logs { lines, mpv, path } => {
+                let app_log = Config::app_log_path()?;
+                let prev_log = Config::prev_app_log_path()?;
+                let mpv_log = Config::mpv_last_log_path()?;
+                println!("phaenna.log      : {}", app_log.display());
+                println!("phaenna-prev.log : {}", prev_log.display());
+                println!("mpv-last.log     : {}", mpv_log.display());
+                if !path {
+                    let target = if mpv { &mpv_log } else { &app_log };
+                    let tail = services::diagnostics::read_log_tail(target, lines);
+                    println!();
+                    if tail.is_empty() {
+                        println!("(no entries found in {} yet)", target.display());
+                    } else {
+                        for line in tail {
+                            println!("{}", services::diagnostics::scrub_sensitive_text(&line));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Commands::Report { open } => {
+                let export = services::diagnostics::export_bug_report(None)?;
+                println!("Saved bug report : {}", export.report_path.display());
+                println!(
+                    "Clipboard copy   : {}",
+                    if export.copied_to_clipboard {
+                        "YES (summary copied)"
+                    } else {
+                        "NO (copy manually or attach the file above)"
+                    }
+                );
+                println!("Privacy          : Cookies, OAuth tokens, emails, proxy passwords, and home paths were automatically removed.");
+                println!("GitHub Issue URL : {}", export.github_issue_url);
+                if open {
+                    let opened_browser =
+                        services::auth::open_url_in_default_browser(&export.github_issue_url);
+                    let opened_folder =
+                        services::diagnostics::open_bug_report_in_file_manager(&export.report_path);
+                    if opened_browser {
+                        println!("Opened GitHub New Issue page in your browser.");
+                    } else {
+                        println!("Could not open browser automatically — open the URL above and drag-and-drop the saved file.");
+                    }
+                    if opened_folder {
+                        println!("Opened Bug Reports folder in your file manager.");
+                    }
+                }
+                return Ok(());
+            }
             Commands::Update { check } => {
                 run_cli_update(&cfg, check).await?;
                 return Ok(());
@@ -493,6 +565,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let _ = services::updater::capture_launch_exe_path();
     cleanup_legacy_update_files();
 
+    // 0.5 Initialize always-on rotating session log & crash panic hook
+    let debug_mode = cli.debug
+        || std::env::var("PHAENNA_DEBUG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    let _ = services::diagnostics::init_session_log(debug_mode);
+    services::diagnostics::log_debug("INIT", "Verbose debug logging enabled");
+    services::diagnostics::install_panic_hook();
+
     // 1. Initialize SQLite WAL Pool (<15ms cold boot)
     let db_path = Config::db_path()?;
     let pool = db::init(&db_path.to_string_lossy()).await?;
@@ -504,6 +585,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
 
     // 2. Setup AppState and hydrate immediately from SQLite & isolated auth vault
     let mut state = AppState::new(cfg.clone());
+    state.debug_mode = debug_mode;
     if let Ok(cpath) = cfg.cookies_path() {
         let _ = state.auth_vault.sync_isolated_cookie_jar(&cpath);
     }
@@ -4424,6 +4506,40 @@ async fn handle_app_message(
                 }
             }
         }
+        AppMessage::BugReportExported(res) => match res {
+            Ok(export) => {
+                let opened_browser =
+                    services::auth::open_url_in_default_browser(&export.github_issue_url);
+                let opened_folder =
+                    services::diagnostics::open_bug_report_in_file_manager(&export.report_path);
+                let display_path = services::diagnostics::scrub_sensitive_text(
+                    &export.report_path.display().to_string(),
+                );
+                let clip_note = if export.copied_to_clipboard {
+                    "summary copied"
+                } else {
+                    "attach file"
+                };
+                match (opened_browser, opened_folder) {
+                    (true, true) => state.show_toast(format!(
+                        "Saved to {display_path} (secrets stripped, {clip_note}) — opened GitHub Issue & Bug Reports folder"
+                    )),
+                    (true, false) => state.show_toast(format!(
+                        "Saved to {display_path} (secrets stripped, {clip_note}) — opened GitHub Issue"
+                    )),
+                    (false, true) => state.show_toast(format!(
+                        "Saved to {display_path} (secrets stripped, {clip_note}) — opened Bug Reports folder"
+                    )),
+                    (false, false) => state.show_toast(format!(
+                        "Saved to {display_path} (secrets stripped, {clip_note}) — open github.com/abdullah-binmadhi/Phaenna/issues/new"
+                    )),
+                }
+            }
+            Err(err) => {
+                services::diagnostics::log_error("REPORT", &format!("Export failed: {err}"));
+                state.show_toast(format!("Failed to export bug report: {err}"));
+            }
+        },
         AppMessage::MusicPageLoaded {
             section,
             append,
@@ -6565,6 +6681,8 @@ async fn start_nonblocking_playback_with_live_opts(
         } else {
             None
         },
+        log_file: Config::mpv_last_log_path().ok(),
+        debug_logging: state.debug_mode,
         auto_fullscreen: if force_audio_headless {
             false
         } else {
@@ -6620,6 +6738,17 @@ async fn start_nonblocking_playback_with_live_opts(
     match spawn_player(&opts) {
         Ok(Some(mut child)) => {
             let player_pid = child.id();
+            services::diagnostics::log_info(
+                "PLAY",
+                &format!(
+                    "Launched mpv (pid={:?}, video_id={}, mode={}, audio_headless={}, debug={})",
+                    player_pid,
+                    opts.video_id,
+                    opts.performance_mode.label(),
+                    opts.audio_headless,
+                    opts.debug_logging
+                ),
+            );
             if track_owned_lifetime {
                 if let Some(pid) = player_pid {
                     register_owned_player_process(pid, Some(sock_path.clone()));
@@ -6742,6 +6871,7 @@ async fn start_nonblocking_playback_with_live_opts(
                             })
                             .await;
                     } else if let Some(msg) = classify_player_crash_stderr(&combined, status.code()) {
+                        services::diagnostics::log_error("MPV", &msg);
                         let _ = tx_watch.send(AppMessage::ShowToast(msg)).await;
                     }
                 }
@@ -10839,6 +10969,9 @@ async fn execute_hub_action(
             };
             state.open_post_update_welcome(ver_label, notes);
         }
+        HubActionId::ReportIssue => {
+            spawn_bug_report_export(state, tx);
+        }
         HubActionId::AutoUpdateMode => {
             if !state.config.update.check_on_startup {
                 state.config.update.check_on_startup = true;
@@ -10855,6 +10988,29 @@ async fn execute_hub_action(
             let _ = state.config.save();
         }
     }
+}
+
+fn spawn_bug_report_export(state: &mut AppState, tx: &mpsc::Sender<AppMessage>) {
+    let runtime_summary = format!(
+        "Mode: {} · Quality: {:?} · Decode: {:?} · SponsorBlock: {:?} · Proxy: {} · Debug: {}",
+        state.config.performance_mode.label(),
+        state.config.quality,
+        state.config.effective_mastering().hwdec,
+        state.config.sponsorblock_mode,
+        if state.config.proxy.enabled { "ON" } else { "OFF" },
+        if state.debug_mode { "ON" } else { "OFF" },
+    );
+    state.show_toast("Generating privacy-scrubbed bug report...");
+    let tx_out = tx.clone();
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            services::diagnostics::export_bug_report(Some(&runtime_summary))
+        })
+        .await
+        .map_err(|e| format!("Report task failed: {e}"))
+        .and_then(|inner| inner.map_err(|e| e.to_string()));
+        let _ = tx_out.send(AppMessage::BugReportExported(res)).await;
+    });
 }
 
 async fn toggle_dub_live_or_config(
@@ -13615,6 +13771,9 @@ async fn apply_play_options_hit(
             state.live_playback.telemetry_history.events.clear();
             state.studio.event_log_scroll = 0;
             state.show_toast("Cleared session event log");
+        }
+        PlayOptionsHit::ReportIssue => {
+            spawn_bug_report_export(state, tx);
         }
         PlayOptionsHit::CycleNetworkMode => {
             cycle_network_mode(state);

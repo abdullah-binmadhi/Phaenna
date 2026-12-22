@@ -1296,6 +1296,66 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
+/// Write plain text to the OS clipboard (e.g. one-click bug report summaries).
+pub fn write_clipboard_text(text: &str) -> bool {
+    use std::io::Write;
+    let try_pipe = |bin: &str, args: &[&str]| -> bool {
+        let mut child = match Command::new(bin)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_err() {
+                let _ = child.wait();
+                return false;
+            }
+            drop(stdin);
+        } else {
+            let _ = child.wait();
+            return false;
+        }
+        child.wait().map(|s| s.success()).unwrap_or(false)
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        try_pipe("pbcopy", &[])
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-copy", &[]));
+        }
+        if std::env::var_os("DISPLAY").is_some() {
+            candidates.push(("xclip", &["-selection", "clipboard"][..]));
+            candidates.push(("xsel", &["-ib"][..]));
+        }
+        for (bin, args) in candidates {
+            if try_pipe(bin, args) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        try_pipe("powershell", &["-NoProfile", "-Command", "Set-Clipboard"])
+            || try_pipe("clip", &[])
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = try_pipe;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

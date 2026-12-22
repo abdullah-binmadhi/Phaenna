@@ -3689,6 +3689,26 @@ impl Config {
             .ok_or_else(|| AppError::Config("Could not determine cache directory".into()))
     }
 
+    /// Directory holding rotating Phaenna and mpv diagnostic logs (`<cache_dir>/logs`).
+    pub fn logs_dir() -> Result<PathBuf> {
+        Ok(Self::cache_dir()?.join("logs"))
+    }
+
+    /// Active session debug log (`<cache_dir>/logs/phaenna.log`).
+    pub fn app_log_path() -> Result<PathBuf> {
+        Ok(Self::logs_dir()?.join("phaenna.log"))
+    }
+
+    /// Previous session debug log retained across restarts/crashes (`<cache_dir>/logs/phaenna-prev.log`).
+    pub fn prev_app_log_path() -> Result<PathBuf> {
+        Ok(Self::logs_dir()?.join("phaenna-prev.log"))
+    }
+
+    /// Full mpv log for the most recent playback session (`<cache_dir>/logs/mpv-last.log`).
+    pub fn mpv_last_log_path() -> Result<PathBuf> {
+        Ok(Self::logs_dir()?.join("mpv-last.log"))
+    }
+
     pub fn config_path() -> Result<PathBuf> {
         Ok(Self::config_dir()?.join("config.toml"))
     }

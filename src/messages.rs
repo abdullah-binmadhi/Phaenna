@@ -425,4 +425,5 @@ pub enum AppMessage {
         generation: u64,
         result: ProxyTestResult,
     },
+    BugReportExported(Result<crate::services::diagnostics::BugReportExport, String>),
 }

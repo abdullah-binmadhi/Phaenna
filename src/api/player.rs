@@ -396,6 +396,10 @@ pub struct PlayOptions {
     pub ytdl_proxy: Option<String>,
     /// Optional `no_proxy` bypass list exported to `mpv` alongside `HTTP_PROXY`/`HTTPS_PROXY`.
     pub no_proxy: Option<String>,
+    /// Optional path for `mpv --log-file=...` capture (used by Phaenna's diagnostic logs).
+    pub log_file: Option<PathBuf>,
+    /// When true and `log_file` is set, raises `mpv --msg-level` to `all=v`.
+    pub debug_logging: bool,
 }
 
 /// Resolve a crisp UI sans-serif font with uniform full-height Latin digits (`0-9`) so
@@ -5160,6 +5164,15 @@ pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
     for kv in shared_mpv_kv_flags(opts) {
         args.push(format!("--{kv}"));
     }
+    if let Some(ref log_path) = opts.log_file {
+        args.push(format!("--log-file={}", log_path.display()));
+        let level = if opts.debug_logging {
+            "all=v"
+        } else {
+            "all=status,ytdl_hook=v,ffmpeg=warn"
+        };
+        args.push(format!("--msg-level={level}"));
+    }
     args.push(resolved_mpv_target(opts));
     args
 }
@@ -5408,6 +5421,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
         };
 
         let args = build_mpv_args(&opts);
@@ -5547,6 +5562,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
         };
 
         let m_args = build_mpv_args(&opts);
@@ -5618,6 +5635,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
         };
 
         let args = build_mpv_args(&opts);
@@ -5688,6 +5707,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
             auto_fullscreen: false,
             auto_pip: false,
             audio_headless: false,
@@ -5899,6 +5920,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
         };
         let vid_args = build_mpv_args(&vid_opts);
         if host_caps.has_focus_on {
@@ -5959,6 +5982,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
         };
         let args = build_mpv_args(&opts);
         assert!(args.iter().any(|a| a == "--idle=yes"));
@@ -6143,6 +6168,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
         };
 
         let kitty_args = build_mpv_args(&base);
@@ -6229,6 +6256,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
         };
 
         let args = build_mpv_args(&opts);
@@ -6379,6 +6408,8 @@ mod tests {
             http_proxy: None,
             ytdl_proxy: None,
             no_proxy: None,
+            log_file: None,
+            debug_logging: false,
         };
         let args = build_mpv_args(&opts);
         assert!(args.iter().any(|a| a == "--hwdec=no"));
@@ -6422,5 +6453,20 @@ mod tests {
         assert!(proxy_args
             .iter()
             .any(|a| a == "--ytdl-raw-options-append=proxy=socks5h://127.0.0.1:10808"));
+
+        // Verify optional diagnostic log flags
+        assert!(!proxy_args.iter().any(|a| a.starts_with("--log-file=")));
+        opts.log_file = Some(PathBuf::from("/tmp/mpv-last.log"));
+        opts.debug_logging = false;
+        let log_args = build_mpv_args(&opts);
+        assert!(log_args.iter().any(|a| a == "--log-file=/tmp/mpv-last.log"));
+        assert!(log_args
+            .iter()
+            .any(|a| a == "--msg-level=all=status,ytdl_hook=v,ffmpeg=warn"));
+
+        opts.debug_logging = true;
+        let dbg_args = build_mpv_args(&opts);
+        assert!(dbg_args.iter().any(|a| a == "--log-file=/tmp/mpv-last.log"));
+        assert!(dbg_args.iter().any(|a| a == "--msg-level=all=v"));
     }
 }

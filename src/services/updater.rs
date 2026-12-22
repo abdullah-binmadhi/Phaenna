@@ -194,6 +194,8 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] v2.8.6 — Always-On Debug Logs & One-Click Bug Reports: Phaenna now records lightweight rotating logs in the background (app events, crash info, and your last mpv session) with zero setup needed. How to use: Open Settings [s] -> Report a Bug / Export Logs, click [ Report Issue ] in Playback Studio [p] -> Stream Health [6], or run phaenna report / phaenna logs in your terminal (add --debug for extra detail).",
+    "[NEW] v2.8.6 — Auto-Opening Bug Reports Folder & Privacy Scrubber: Every report saves to ~/Phaenna/Bug Reports/ (keeping the latest 10 automatically) and opens that folder right alongside a pre-filled GitHub Issue for easy drag-and-drop. What is shared: version, OS, tool health check, playback mode, and recent logs. Automatically removed before saving or sharing: cookies, OAuth tokens, auth headers, emails, proxy passwords, stream IP addresses, and your home folder path.",
     "[NEW] v2.8.5 — YouTube-Style Timeline Hover Previews: Hover anywhere along the bottom seekbar inside the mpv player window to preview a crisp thumbnail and exact timestamp before you seek—just like YouTube. Storyboard frames load quietly in the background and cache locally, so playback starts instantaneously and previews stay working even after switching video quality. How to use: Move your mouse along the player's bottom progress bar during any YouTube video.",
     "[NEW] v2.8.5 — Swift Mode (Default Instant-Start Preset): Phaenna now defaults to Swift mode for new setups—built for instant playback with sharp 1440p hardware-decoded video, zero shader overhead, tiny memory footprint (~210 MB), and cool fans. Competing quality, profile, decode, and shader controls lock cleanly while Swift is active, and switching to Eco, Balanced, Quality, or Custom immediately restores your saved settings. How to use: Active automatically for new installs, or open Playback Studio [p] -> Mode -> Swift (also available in Settings [s]).",
     "[NEW] v2.8.5 — In-Player Quality & Frame Rate Drop-Up Menu (All Modes + 4K): Change video resolution and frame rate live right inside the mpv player window across every mode (Swift, Eco, Balanced, Quality, and Custom). A sleek partitioned drop-up menu above the bottom-right player controls lets you pick 4K, 1440p, 1080p, 720p, or 480p on the left and 60 fps or 30 fps on the right—with larger, easy-to-read uniform text and zero automatic quality hijacking. How to use: Move your mouse in the video window (or click the pill when buffering) to open the Quality & Frame Rate menu, or use [Reduce Resolution] in the Now-Playing bar and Studio.",
@@ -1779,24 +1781,28 @@ Automated build for commit `abcdef1`: chore: release";
             ]
         );
 
-        // Verify v2.8.5 notes prepend on top of existing v2.8.3–v2.6.0 notes and repeat shoutouts exist.
+        // Verify v2.8.6 notes prepend on top of existing v2.8.5–v2.6.0 notes and repeat shoutouts exist.
         let current_notes = default_current_release_notes();
-        assert!(current_notes.len() >= 19);
-        assert!(current_notes[0].contains("v2.8.5") && current_notes[0].contains("Timeline Hover Previews"));
+        assert!(current_notes.len() >= 21);
+        assert!(current_notes[0].contains("v2.8.6") && current_notes[0].contains("Debug Logs"));
         assert!(!current_notes[0].contains('`'));
-        assert!(current_notes[1].contains("v2.8.5") && current_notes[1].contains("Swift Mode"));
+        assert!(current_notes[1].contains("v2.8.6") && current_notes[1].contains("Bug Reports Folder"));
         assert!(!current_notes[1].contains('`'));
-        assert!(current_notes[2].contains("v2.8.5") && current_notes[2].contains("Quality & Frame Rate") && current_notes[2].contains("4K"));
+        assert!(current_notes[2].contains("v2.8.5") && current_notes[2].contains("Timeline Hover Previews"));
         assert!(!current_notes[2].contains('`'));
-        assert!(current_notes[3].contains("v2.8.3") && current_notes[3].contains("SponsorBlock"));
+        assert!(current_notes[3].contains("v2.8.5") && current_notes[3].contains("Swift Mode"));
         assert!(!current_notes[3].contains('`'));
-        assert!(current_notes[4].contains("v2.8.2") && current_notes[4].contains("pacman -Syu"));
+        assert!(current_notes[4].contains("v2.8.5") && current_notes[4].contains("Quality & Frame Rate") && current_notes[4].contains("4K"));
         assert!(!current_notes[4].contains('`'));
-        assert!(current_notes[5].contains("v2.8.0") && current_notes[5].contains("Instant Relaunch"));
-        assert!(current_notes[6].contains("v2.8.0") && current_notes[6].contains("AUR"));
-        assert!(current_notes[7].contains("v2.8.0") && current_notes[7].contains("Which Update Method Should I Pick?"));
-        assert!(!current_notes[7].contains('`'));
-        assert!(current_notes[8].contains("v2.8.0") && current_notes[8].contains("SHA256"));
+        assert!(current_notes[5].contains("v2.8.3") && current_notes[5].contains("SponsorBlock"));
+        assert!(!current_notes[5].contains('`'));
+        assert!(current_notes[6].contains("v2.8.2") && current_notes[6].contains("pacman -Syu"));
+        assert!(!current_notes[6].contains('`'));
+        assert!(current_notes[7].contains("v2.8.0") && current_notes[7].contains("Instant Relaunch"));
+        assert!(current_notes[8].contains("v2.8.0") && current_notes[8].contains("AUR"));
+        assert!(current_notes[9].contains("v2.8.0") && current_notes[9].contains("Which Update Method Should I Pick?"));
+        assert!(!current_notes[9].contains('`'));
+        assert!(current_notes[10].contains("v2.8.0") && current_notes[10].contains("SHA256"));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.2") && n.contains("Konsole")));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.1")));
         assert!(current_notes.iter().any(|n| n.contains("Built-In Proxy & Tunnel")));

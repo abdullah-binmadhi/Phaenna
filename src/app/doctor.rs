@@ -138,8 +138,9 @@ pub fn classify_graphics_protocol(
     }
 }
 
-/// Execute `phaenna doctor` and print a clean, pipe-safe diagnostic summary.
-pub fn run_doctor() {
+/// Collect a clean, pipe-safe diagnostic summary shared by `phaenna doctor` and `phaenna report`.
+pub fn collect_doctor_report() -> String {
+    use std::fmt::Write as _;
     let mpv_bin = find_mpv_binary();
     let ytdlp_bin = find_binary("yt-dlp");
     let deno_bin = find_binary("deno");
@@ -203,20 +204,25 @@ pub fn run_doctor() {
     let db_path_str = Config::db_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
+    let logs_dir_str = Config::logs_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
 
     let install_channel = crate::services::updater::detect_install_channel();
     let exe_path = crate::services::updater::current_executable_display_path();
 
-    println!(
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "Phaenna v{} ({})",
         crate::services::updater::short_version(),
         env!("PHAENNA_GIT_SHA")
     );
-    println!("  Install  : {} ({})", install_channel.label(), exe_path);
-    println!("  mpv      : {mpv_ver}");
-    println!("  yt-dlp   : {ytdlp_ver}");
-    println!("  deno     : {deno_ver}");
-    println!("  ffmpeg   : {ffmpeg_ver}");
+    let _ = writeln!(out, "  Install  : {} ({})", install_channel.label(), exe_path);
+    let _ = writeln!(out, "  mpv      : {mpv_ver}");
+    let _ = writeln!(out, "  yt-dlp   : {ytdlp_ver}");
+    let _ = writeln!(out, "  deno     : {deno_ver}");
+    let _ = writeln!(out, "  ffmpeg   : {ffmpeg_ver}");
     if any_broken {
         #[cfg(target_os = "macos")]
         let lib_env_var = "DYLD_LIBRARY_PATH";
@@ -224,14 +230,16 @@ pub fn run_doctor() {
         let lib_env_var = "LD_LIBRARY_PATH";
         if let Ok(val) = std::env::var(lib_env_var) {
             if !val.trim().is_empty() {
-                println!(
+                let _ = writeln!(
+                    out,
                     "  Warning  : {lib_env_var}={val} is set and may shadow system libraries"
                 );
             }
         }
     }
-    println!("  Graphics : {term_gfx}");
-    println!(
+    let _ = writeln!(out, "  Graphics : {term_gfx}");
+    let _ = writeln!(
+        out,
         "  Sign-In  : {}",
         match popup_browser {
             Some(b) => format!("READY ({b} Popup + Cookie Import + OAuth PKCE)"),
@@ -241,8 +249,15 @@ pub fn run_doctor() {
             }
         }
     );
-    println!("  Config   : {cfg_path}");
-    println!("  Database : {db_path_str}");
+    let _ = writeln!(out, "  Config   : {cfg_path}");
+    let _ = writeln!(out, "  Database : {db_path_str}");
+    let _ = writeln!(out, "  Logs     : {logs_dir_str}");
+    out
+}
+
+/// Execute `phaenna doctor` and print a clean, pipe-safe diagnostic summary.
+pub fn run_doctor() {
+    print!("{}", collect_doctor_report());
 }
 
 #[cfg(test)]
@@ -331,5 +346,12 @@ mod tests {
             ),
             "BROKEN (permission denied)"
         );
+    }
+
+    #[test]
+    fn test_collect_doctor_report_includes_version_and_logs() {
+        let report = collect_doctor_report();
+        assert!(report.contains("Phaenna v"));
+        assert!(report.contains("Logs     :"));
     }
 }

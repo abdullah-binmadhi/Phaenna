@@ -53,6 +53,7 @@ pub enum HubActionId {
     AnalysisDashboard,
     CheckUpdates,
     WhatsNewNotes,
+    ReportIssue,
     AutoUpdateMode,
 }
 
@@ -383,6 +384,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 keywords: "whats new release notes changelog shoutouts credits",
                 badge: format!("[ v{} ]", crate::services::updater::short_version()),
                 description: "Read what changed in this update and see community shoutouts.",
+            },
+            HubItem {
+                id: HubActionId::ReportIssue,
+                category: "ACCOUNT & UPDATES",
+                label: "Report a Bug / Export Logs",
+                keywords: "bug report issue log logs debug crash ticket github support",
+                badge: "[ Export & Report ]".to_string(),
+                description: "Save a privacy-scrubbed diagnostic log file, copy summary, and open a pre-filled GitHub Issue.",
             },
             HubItem {
                 id: HubActionId::AutoUpdateMode,
@@ -737,6 +746,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             keywords: "whats new release notes changelog update fixes features plain english",
             badge: "[ View Notes ]".to_string(),
             description: "Open a clean, jargon-free popup showing what is new, fixed, and how to use updated features.",
+        },
+        HubItem {
+            id: HubActionId::ReportIssue,
+            category: "ACCOUNT & TOOLS",
+            label: "Report a Bug / Export Logs",
+            keywords: "bug report issue log logs debug crash ticket github support",
+            badge: "[ Export & Report ]".to_string(),
+            description: "Save a privacy-scrubbed diagnostic log file, copy summary, and open a pre-filled GitHub Issue.",
         },
         HubItem {
             id: HubActionId::AutoUpdateMode,
@@ -1401,6 +1418,9 @@ mod tests {
 
         st.settings_query = "release notes".to_string();
         assert!(filtered_hub_items(&st).iter().any(|it| it.id == HubActionId::WhatsNewNotes));
+
+        st.settings_query = "bug report".to_string();
+        assert!(filtered_hub_items(&st).iter().any(|it| it.id == HubActionId::ReportIssue));
 
         st.settings_query = "card size".to_string();
         let grid_filtered = filtered_hub_items(&st);
