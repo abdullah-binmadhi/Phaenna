@@ -7,6 +7,7 @@ use crate::config::{
     PerformanceMode, PictureGrade, PicturePreset, Player, VideoShaderMode, EQ_BAND_FREQS_HZ,
 };
 use crate::error::{AppError, Result};
+use crate::services::pip::{detect_linux_pip_backend, LinuxPipBackend};
 use crate::services::shaders::{
     mpv_mastering_flags_with_manual, prepare_video_shaders_with_mastering, VideoMasteringProfile,
 };
@@ -5142,8 +5143,15 @@ fn resolved_mpv_target(opts: &PlayOptions) -> String {
         .unwrap_or_else(|| youtube_watch_url(&opts.video_id))
 }
 
-/// Build arguments for standalone `mpv` (pure function for unit testing).
+/// Build arguments for standalone `mpv`.
 pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
+    build_mpv_args_for_backend(opts, detect_linux_pip_backend())
+}
+
+fn build_mpv_args_for_backend(
+    opts: &PlayOptions,
+    backend: LinuxPipBackend,
+) -> Vec<String> {
     let mut args = if opts.audio_headless {
         vec![
             "--idle=yes".to_string(),
@@ -5155,6 +5163,10 @@ pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
             "--no-input-terminal".to_string(),
             "--really-quiet".to_string(),
         ]
+    } else if backend == LinuxPipBackend::Hyprland {
+        // An empty Vulkan window can acquire a Wayland color surface before the
+        // first frame. Hyprland disconnects mpv when it requests a second one.
+        vec!["--force-window=yes".to_string()]
     } else {
         vec!["--force-window=immediate".to_string()]
     };
@@ -5759,7 +5771,11 @@ mod tests {
         auto_fs_opts.loading_channel = "ByteByteGo".to_string();
         auto_fs_opts.loading_quality = "1080P".to_string();
         auto_fs_opts.start_pos = Some(65.0);
-        let fs_args = build_mpv_args(&auto_fs_opts);
+        let hypr_args = build_mpv_args_for_backend(&auto_fs_opts, LinuxPipBackend::Hyprland);
+        assert!(hypr_args.iter().any(|a| a == "--force-window=yes"));
+        assert!(!hypr_args.iter().any(|a| a == "--force-window=immediate"));
+        let fs_args = build_mpv_args_for_backend(&auto_fs_opts, LinuxPipBackend::Sway);
+        assert!(fs_args.iter().any(|a| a == "--force-window=immediate"));
         assert!(fs_args.iter().any(|a| a == "--fullscreen=yes"));
         assert!(!fs_args.iter().any(|a| a == "--image-display-duration=2"));
         assert!(fs_args.iter().any(|a| a.contains("phaenna_card_dir=/tmp/phaenna-portraits")));
