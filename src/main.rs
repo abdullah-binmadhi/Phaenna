@@ -690,6 +690,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     if state.config.remote.enabled {
         state.remote_handle = start_remote_server(state.config.remote.port).await;
     }
+    // 4b. Start Linux MPRIS2 D-Bus media player service if enabled (no-op on non-Linux / headless)
+    if state.config.os_media_controls {
+        state.mpris_handle = services::mpris::MprisHandle::start(tx.clone()).await;
+    }
 
     // 5. Silent token refresh if active OAuth2 session is expiring, one-time brand profile
     // discovery for existing cookie-authenticated logins, plus SWR feed hydration
@@ -1393,6 +1397,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // before exiting or seamlessly exec-relaunching into the updated binary.
     drop(socks_bridge);
     state.remote_handle.take();
+    if let Some(mpris) = state.mpris_handle.take() {
+        mpris.shutdown().await;
+    }
     let _ = tokio::time::timeout(Duration::from_millis(300), pool.close()).await;
     if state.should_relaunch {
         services::updater::relaunch_current_binary();
@@ -3450,6 +3457,33 @@ async fn handle_app_message(
                 start_nonblocking_playback(&video, start_pos, state, pool, tx, client).await;
             }
         }
+        AppMessage::WaylandSurfaceCrashFallback {
+            video,
+            start_pos,
+            force_from_start,
+            session_id,
+        } => {
+            if state.active_session_id == session_id && !state.wayland_defer_window_map {
+                state.wayland_defer_window_map = true;
+                services::diagnostics::log_warn(
+                    "MPV",
+                    "Wayland color-surface conflict detected — switching session to --force-window=yes",
+                );
+                state.show_toast("Wayland color-surface conflict — retrying with safe window mode");
+                start_nonblocking_playback_with_live_opts(
+                    &video,
+                    start_pos,
+                    force_from_start,
+                    false,
+                    false,
+                    state,
+                    pool,
+                    tx,
+                    client,
+                )
+                .await;
+            }
+        }
         AppMessage::PlaybackStarted {
             video_id,
             title,
@@ -3459,6 +3493,9 @@ async fn handle_app_message(
             is_local,
             player_pid,
         } => {
+            if session_id < state.active_session_id {
+                return;
+            }
             state.reset_live_playback();
             state.live_playback.player_pid = player_pid;
             state.live_playback.is_local_file = is_local;
@@ -3509,6 +3546,7 @@ async fn handle_app_message(
                     .state_tx
                     .send(serde_json::to_string(&*rst).unwrap_or_default());
             }
+            sync_mpris_state(state);
         }
         AppMessage::PlaybackCommandReady { session_id, cmd_tx } => {
             if session_id == state.active_session_id {
@@ -3661,6 +3699,15 @@ async fn handle_app_message(
                         .state_tx
                         .send(serde_json::to_string(&*rst).unwrap_or_default());
                 }
+                if matches!(
+                    ev_copy,
+                    LiveIpcEvent::Paused(_)
+                        | LiveIpcEvent::Volume(_)
+                        | LiveIpcEvent::Muted(_)
+                        | LiveIpcEvent::Speed(_)
+                ) {
+                    sync_mpris_state(state);
+                }
             }
         }
         AppMessage::PlaybackProgressUpdated {
@@ -3688,6 +3735,7 @@ async fn handle_app_message(
                     .state_tx
                     .send(serde_json::to_string(&*rst).unwrap_or_default());
             }
+            sync_mpris_state(state);
         }
         AppMessage::OverlayCommentsRequested {
             session_id,
@@ -4137,6 +4185,7 @@ async fn handle_app_message(
                     let mut rst = handle.state.write().await;
                     rst.is_playing = false;
                 }
+                sync_mpris_state(state);
             }
         }
         AppMessage::PipToggleFromPlayer {
@@ -4654,6 +4703,7 @@ async fn handle_app_message(
                 }
                 state.music.queue_continuation = queue.continuation;
                 state.music.queue_loading_more = false;
+                sync_mpris_state(state);
                 state.music.lyrics_browse_id = queue.lyrics_browse_id.clone();
                 state.music.related_browse_id = queue.related_browse_id;
                 let track_meta = state.music.current_track().cloned();
@@ -4774,6 +4824,9 @@ async fn handle_app_message(
                     state.music.queue_continuation = None;
                 } else {
                     state.music.queue_continuation = queue.continuation;
+                }
+                if added > 0 {
+                    sync_mpris_state(state);
                 }
             }
         }
@@ -4956,8 +5009,240 @@ async fn handle_app_message(
                 state.show_toast("Queue finished");
             }
         }
+        AppMessage::MprisCommand(cmd) => {
+            use services::mpris::MprisCommand;
+            match cmd {
+                MprisCommand::Play => {
+                    if state.has_live_ipc() {
+                        state.live_playback.paused = false;
+                        state.active_playback_synced_at = Some(Instant::now());
+                        state.send_player_cmd(PlayerCommand::SetPaused(false));
+                        sync_mpris_state(state);
+                    }
+                }
+                MprisCommand::Pause => {
+                    if state.has_live_ipc() {
+                        state.active_playback_pos = state.effective_playback_pos_secs();
+                        state.live_playback.paused = true;
+                        state.active_playback_synced_at = None;
+                        state.send_player_cmd(PlayerCommand::SetPaused(true));
+                        sync_mpris_state(state);
+                    }
+                }
+                MprisCommand::PlayPause => {
+                    if state.has_live_ipc() {
+                        let next_paused = !state.live_playback.paused;
+                        if next_paused {
+                            state.active_playback_pos = state.effective_playback_pos_secs();
+                            state.live_playback.paused = true;
+                            state.active_playback_synced_at = None;
+                        } else {
+                            state.live_playback.paused = false;
+                            state.active_playback_synced_at = Some(Instant::now());
+                        }
+                        state.send_player_cmd(PlayerCommand::SetPaused(next_paused));
+                        sync_mpris_state(state);
+                    }
+                }
+                MprisCommand::Stop => {
+                    if state.has_live_ipc() {
+                        state.send_player_cmd(PlayerCommand::Stop);
+                    }
+                }
+                MprisCommand::Next => {
+                    if is_mpris_music_active(state) {
+                        if state.music.karaoke.session_active {
+                            karaoke_ops::advance_karaoke_on_eof(state, pool, tx, client).await;
+                        } else if let Some(next_idx) = state.music.next_queue_index(true) {
+                            play_music_track_at(next_idx, None, false, state, pool, tx, client)
+                                .await;
+                            maybe_load_more_up_next(state, tx, client);
+                        }
+                    }
+                }
+                MprisCommand::Previous => {
+                    if is_mpris_music_active(state) {
+                        if state.music.karaoke.session_active {
+                            let cur_pos = state
+                                .music
+                                .karaoke
+                                .active_item_id
+                                .and_then(|aid| {
+                                    state
+                                        .music
+                                        .karaoke
+                                        .items
+                                        .iter()
+                                        .position(|e| e.id == aid)
+                                })
+                                .unwrap_or(state.music.queue_index);
+                            if cur_pos > 0 {
+                                karaoke_ops::play_karaoke_entry_at(
+                                    cur_pos - 1,
+                                    state,
+                                    pool,
+                                    tx,
+                                    client,
+                                )
+                                .await;
+                            }
+                        } else if let Some(prev_idx) = state.music.prev_queue_index() {
+                            play_music_track_at(prev_idx, None, false, state, pool, tx, client)
+                                .await;
+                        }
+                    }
+                }
+                MprisCommand::Seek(delta) => {
+                    if state.has_live_ipc()
+                        && !state.live_playback.is_live_stream
+                        && delta.is_finite()
+                    {
+                        state.send_player_cmd(PlayerCommand::SeekRelative(delta));
+                    }
+                }
+                MprisCommand::SetPosition(pos) => {
+                    if state.has_live_ipc()
+                        && !state.live_playback.is_live_stream
+                        && pos.is_finite()
+                    {
+                        state.send_player_cmd(PlayerCommand::SeekAbsolute(pos.max(0.0)));
+                    }
+                }
+                MprisCommand::SetVolume(vol) => {
+                    if state.has_live_ipc() && vol.is_finite() {
+                        let vol_pct = (vol.clamp(0.0, 1.5) * 100.0).round() as i64;
+                        state.live_playback.volume = vol_pct;
+                        if state.live_playback.muted && vol_pct > 0 {
+                            state.live_playback.muted = false;
+                            state.send_player_cmd(PlayerCommand::ToggleMute);
+                        }
+                        state.send_player_cmd(PlayerCommand::SetVolume(vol_pct));
+                        sync_mpris_state(state);
+                    }
+                }
+            }
+        }
         _ => {}
     }
+}
+
+fn is_mpris_music_active(state: &AppState) -> bool {
+    let Some(ref active_vid) = state.active_playback_video_id else {
+        return false;
+    };
+    state.music.current_track().is_some_and(|t| {
+        state.music.active_audio_session_id == Some(state.active_session_id)
+            || t.video_id == *active_vid
+    })
+}
+
+fn sync_mpris_state(state: &AppState) {
+    use services::mpris::{MprisMetadata, MprisPlaybackStatus, MprisSnapshot};
+
+    let Some(ref handle) = state.mpris_handle else {
+        return;
+    };
+    let volume = if state.live_playback.muted {
+        0.0
+    } else {
+        (state.live_playback.volume as f64 / 100.0).clamp(0.0, 1.5)
+    };
+    let rate = state.live_playback.speed.clamp(0.25, 4.0);
+    let Some(ref active_vid) = state.active_playback_video_id else {
+        handle.update(MprisSnapshot {
+            status: MprisPlaybackStatus::Stopped,
+            metadata: None,
+            position_secs: 0.0,
+            volume,
+            rate,
+        });
+        return;
+    };
+
+    let is_music_active = is_mpris_music_active(state);
+
+    let metadata = if is_music_active {
+        if let Some(track) = state.music.current_track() {
+            let dur = if state.active_playback_dur > 0.0 {
+                state.active_playback_dur
+            } else {
+                track.duration_secs.unwrap_or(0) as f64
+            };
+            let artist = if track.artist.trim().is_empty() {
+                "YouTube Music".to_string()
+            } else {
+                track.artist.clone()
+            };
+            let (can_next, can_prev) = if state.music.karaoke.session_active {
+                let cur_pos = state
+                    .music
+                    .karaoke
+                    .active_item_id
+                    .and_then(|aid| state.music.karaoke.items.iter().position(|e| e.id == aid))
+                    .unwrap_or(state.music.queue_index);
+                let has_next = cur_pos + 1 < state.music.karaoke.items.len()
+                    || (state.music.repeat == crate::state::YtmRepeatMode::All
+                        && !state.music.karaoke.items.is_empty());
+                (has_next, cur_pos > 0)
+            } else {
+                (
+                    state.music.next_queue_index(true).is_some(),
+                    state.music.prev_queue_index().is_some(),
+                )
+            };
+            Some(MprisMetadata {
+                track_id: track.video_id.clone(),
+                title: track.title.clone(),
+                artist,
+                album: track.album.clone(),
+                art_url: Some(track.effective_thumb_url()),
+                duration_secs: dur,
+                can_go_next: can_next,
+                can_go_previous: can_prev,
+                is_live: false,
+            })
+        } else {
+            None
+        }
+    } else {
+        let title = state
+            .active_playback_title
+            .clone()
+            .unwrap_or_else(|| active_vid.clone());
+        let artist = state
+            .overlay_comments_uploader
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "YouTube".to_string());
+        let clean_id = active_vid.trim_start_matches("RD");
+        let art_url = (!clean_id.is_empty())
+            .then(|| format!("https://i.ytimg.com/vi/{clean_id}/hqdefault.jpg"));
+        Some(MprisMetadata {
+            track_id: active_vid.clone(),
+            title,
+            artist,
+            album: None,
+            art_url,
+            duration_secs: state.active_playback_dur,
+            can_go_next: false,
+            can_go_previous: false,
+            is_live: state.live_playback.is_live_stream,
+        })
+    };
+
+    let status = if state.live_playback.paused {
+        MprisPlaybackStatus::Paused
+    } else {
+        MprisPlaybackStatus::Playing
+    };
+
+    handle.update(MprisSnapshot {
+        status,
+        metadata,
+        position_secs: state.effective_playback_pos_secs(),
+        volume,
+        rate,
+    });
 }
 
 fn spawn_fetch_comment_replies(
@@ -6683,6 +6968,9 @@ async fn start_nonblocking_playback_with_live_opts(
         },
         log_file: Config::mpv_last_log_path().ok(),
         debug_logging: state.debug_mode,
+        suppress_external_mpv_scripts: state.mpris_handle.is_some()
+            && (force_audio_headless || api::player::detect_mpv_mpris_script()),
+        defer_window_map: state.wayland_defer_window_map,
         auto_fullscreen: if force_audio_headless {
             false
         } else {
@@ -6838,9 +7126,39 @@ async fn start_nonblocking_playback_with_live_opts(
                 stdout_pipe
             };
 
+            // Commit session ownership and enqueue `PlaybackStarted` BEFORE spawning `tx_watch`
+            // or awaiting SQLite history writes, so an instant mpv crash (<100ms) can never race
+            // ahead of `PlaybackStarted` and have its fallback dropped or clobbered.
+            state.active_session_id = session_id;
+            if force_audio_headless {
+                state.music.active_audio_session_id = Some(session_id);
+            } else {
+                state.music.active_audio_session_id = None;
+            }
+            let _ = tx
+                .send(AppMessage::PlaybackStarted {
+                    video_id: video.id.clone(),
+                    title: video.title.clone(),
+                    session_id,
+                    sock_path: sock_path.clone(),
+                    stream_hint,
+                    is_local,
+                    player_pid,
+                })
+                .await;
+
+            let is_wayland_session = cfg!(target_os = "linux")
+                && (std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    || std::env::var("XDG_SESSION_TYPE")
+                        .is_ok_and(|v| v.eq_ignore_ascii_case("wayland")));
             let used_direct_stream = opts.direct_stream.is_some();
+            let used_force_window_immediate = is_wayland_session
+                && !opts.audio_headless
+                && !opts.terminal_box.is_piped_terminal()
+                && !opts.defer_window_map;
             let retry_video = video.clone();
             let retry_start = start_pos;
+            let retry_force_from_start = force_from_start;
             let launch_started = std::time::Instant::now();
             tokio::spawn(async move {
                 let (out_ring, err_ring) =
@@ -6859,7 +7177,19 @@ async fn start_nonblocking_playback_with_live_opts(
                         }
                         combined.push_str(&String::from_utf8_lossy(&err_ring));
                     }
-                    if used_direct_stream
+                    if used_force_window_immediate
+                        && launch_started.elapsed().as_secs() < 15
+                        && api::player::is_wayland_color_surface_crash(&combined)
+                    {
+                        let _ = tx_watch
+                            .send(AppMessage::WaylandSurfaceCrashFallback {
+                                video: retry_video,
+                                start_pos: retry_start,
+                                force_from_start: retry_force_from_start,
+                                session_id,
+                            })
+                            .await;
+                    } else if used_direct_stream
                         && status.code() == Some(2)
                         && launch_started.elapsed().as_secs() < 12
                     {
@@ -6876,11 +7206,6 @@ async fn start_nonblocking_playback_with_live_opts(
                     }
                 }
             });
-            if force_audio_headless {
-                state.music.active_audio_session_id = Some(session_id);
-            } else {
-                state.music.active_audio_session_id = None;
-            }
             let ts = now_unix();
             let _ = touch_watch_history(pool, Some(video), &video.id, ts).await;
             state.mark_video_watched(video);
@@ -6981,18 +7306,6 @@ async fn start_nonblocking_playback_with_live_opts(
                 } else {
                     None
                 };
-
-                let _ = tx
-                    .send(AppMessage::PlaybackStarted {
-                        video_id: video.id.clone(),
-                        title: video.title.clone(),
-                        session_id,
-                        sock_path: sock_path.clone(),
-                        stream_hint,
-                        is_local,
-                        player_pid,
-                    })
-                    .await;
 
                 spawn_mpv_ipc_monitor(IpcMonitorConfig {
                     session_id,
@@ -7627,6 +7940,7 @@ async fn play_music_track_at_inner(
             if !from_karaoke {
                 apply_music_audio_filter_chain(state);
             }
+            sync_mpris_state(state);
             state.show_toast(format!("▸ Now Playing: {}", track.title));
         } else {
             let vid_item = shelf_item_to_video_item(&track);
@@ -10789,6 +11103,24 @@ async fn execute_hub_action(
             state.config.subtitles_enabled = !state.config.subtitles_enabled;
             let _ = state.config.save();
             sync_live_hud_presets(state);
+        }
+        HubActionId::OsMediaControls => {
+            state.config.os_media_controls = !state.config.os_media_controls;
+            let _ = state.config.save();
+            if let Some(old) = state.mpris_handle.take() {
+                old.shutdown().await;
+            }
+            if state.config.os_media_controls {
+                state.mpris_handle = services::mpris::MprisHandle::start(tx.clone()).await;
+                sync_mpris_state(state);
+                if state.mpris_handle.is_some() {
+                    state.show_toast("OS Media Controls (MPRIS): ON");
+                } else {
+                    state.show_toast("OS Media Controls: ON (no D-Bus session detected)");
+                }
+            } else {
+                state.show_toast("OS Media Controls (MPRIS): OFF");
+            }
         }
         HubActionId::SubtitlePreset => {
             state.config.subtitle_style.cycle_preset();

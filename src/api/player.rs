@@ -400,6 +400,73 @@ pub struct PlayOptions {
     pub log_file: Option<PathBuf>,
     /// When true and `log_file` is set, raises `mpv --msg-level` to `all=v`.
     pub debug_logging: bool,
+    /// When true, passes `--load-scripts=no` to `mpv` so external user scripts (e.g. `mpv-mpris`)
+    /// do not register a duplicate MPRIS player alongside Phaenna. Phaenna's own `--script=...`
+    /// flags still load normally.
+    pub suppress_external_mpv_scripts: bool,
+    /// When true, uses `--force-window=yes` instead of `--force-window=immediate` as a fallback
+    /// for Wayland compositors (e.g. Hyprland + `mpv 0.42` + Vulkan) where creating an empty
+    /// pre-playback window causes `CM Surface already exists` / `VK_ERROR_SURFACE_LOST_KHR`.
+    pub defer_window_map: bool,
+}
+
+/// Detect Wayland `wp_color_management_v1` duplicate-surface disconnects (`mpv 0.42` + Vulkan
+/// on Hyprland/Wayland compositors when `--force-window=immediate` is used).
+pub fn is_wayland_color_surface_crash(stderr_text: &str) -> bool {
+    // Never treat a clean user quit or normal end-of-file as a compositor crash
+    // (Vulkan can occasionally log a benign `VK_ERROR_SURFACE_LOST_KHR` during window teardown).
+    if stderr_text.contains("Exiting... (Quit)")
+        || stderr_text.contains("Exiting... (End of file)")
+    {
+        return false;
+    }
+    stderr_text.contains("CM Surface already exists")
+        || stderr_text.contains("VK_ERROR_SURFACE_LOST_KHR")
+        || (stderr_text.contains("wp_color_management_surface")
+            && stderr_text.contains("already exists"))
+}
+
+/// Detect whether `mpv-mpris` (`mpris.so` / `mpris.lua`) is installed in standard Linux `mpv`
+/// script directories so Phaenna can avoid duplicate OS media player entries when its own MPRIS
+/// service is enabled.
+#[cfg(target_os = "linux")]
+pub fn detect_mpv_mpris_script() -> bool {
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/etc/mpv/scripts"),
+        PathBuf::from("/usr/lib/mpv"),
+        PathBuf::from("/usr/local/lib/mpv"),
+    ];
+    if let Ok(mpv_home) = std::env::var("MPV_HOME") {
+        let trimmed = mpv_home.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join("scripts"));
+        }
+    }
+    let xdg_config = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(xdg) = xdg_config {
+        dirs.push(PathBuf::from(xdg).join("mpv").join("scripts"));
+    } else if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            dirs.push(
+                PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("mpv")
+                    .join("scripts"),
+            );
+        }
+    }
+    dirs.into_iter().any(|dir| {
+        dir.join("mpris.so").exists() || dir.join("mpris.lua").exists()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn detect_mpv_mpris_script() -> bool {
+    false
 }
 
 /// Resolve a crisp UI sans-serif font with uniform full-height Latin digits (`0-9`) so
@@ -4601,6 +4668,12 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
         f
     };
 
+    // Label the audio stream cleanly as "Phaenna" in PipeWire / PulseAudio / OS mixers.
+    flags.push("audio-client-name=Phaenna".to_string());
+    if opts.suppress_external_mpv_scripts {
+        flags.push("load-scripts=no".to_string());
+    }
+
     if !opts.audio_headless && !is_terminal_box {
         if let Some(focus_flag) = caps.focus_on_open_flag() {
             flags.push(focus_flag.to_string());
@@ -4639,6 +4712,7 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             sanitize_script_opt(&ytdlp_path.to_string_lossy())
         ));
     }
+
     if !opts.audio_headless && !is_terminal_box {
         if let Some(lua_path) = prepare_loading_overlay_script() {
             flags.push(format!("script={}", lua_path.to_string_lossy()));
@@ -5155,6 +5229,11 @@ pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
             "--no-input-terminal".to_string(),
             "--really-quiet".to_string(),
         ]
+    } else if opts.defer_window_map {
+        // Fallback for Wayland compositors (e.g. Hyprland + mpv 0.42 + Vulkan)
+        // where `--force-window=immediate` triggers `CM Surface already exists`
+        // (`wp_color_management_surface_v1` duplicate surface disconnect).
+        vec!["--force-window=yes".to_string()]
     } else {
         vec!["--force-window=immediate".to_string()]
     };
@@ -5285,6 +5364,12 @@ pub fn classify_player_crash_stderr(stderr_text: &str, exit_code: Option<i32>) -
                 .to_string(),
         );
     }
+    if is_wayland_color_surface_crash(stderr_text) {
+        return Some(
+            "Wayland color-surface conflict (mpv + Vulkan) — switch video backend (e.g. OpenGL) in Playback Studio [p] or update Hyprland/mpv"
+                .to_string(),
+        );
+    }
     if let Some(code) = exit_code {
         if code != 0 {
             let is_generic_exit = |l: &str| {
@@ -5410,6 +5495,8 @@ mod tests {
             music_replaygain: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -5551,6 +5638,8 @@ mod tests {
             music_replaygain: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -5624,6 +5713,8 @@ mod tests {
             music_replaygain: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -5715,6 +5806,8 @@ mod tests {
             music_replaygain: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
         };
@@ -5909,6 +6002,8 @@ mod tests {
             auto_pip: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -5971,6 +6066,8 @@ mod tests {
             music_replaygain: true,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -6157,6 +6254,8 @@ mod tests {
             auto_pip: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: "Test".to_string(),
             loading_quality: "720P".to_string(),
             picture: PictureGrade::default(),
@@ -6245,6 +6344,8 @@ mod tests {
             auto_pip: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: String::new(),
             loading_quality: "4K".to_string(),
             picture: PictureGrade::default(),
@@ -6397,6 +6498,8 @@ mod tests {
             auto_pip: false,
             loading_art_dir: None,
             loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
             loading_channel: String::new(),
             loading_quality: "1080p".to_string(),
             picture: PictureGrade::default(),
@@ -6468,5 +6571,184 @@ mod tests {
         let dbg_args = build_mpv_args(&opts);
         assert!(dbg_args.iter().any(|a| a == "--log-file=/tmp/mpv-last.log"));
         assert!(dbg_args.iter().any(|a| a == "--msg-level=all=v"));
+    }
+
+    #[test]
+    fn test_mpv_audio_client_name_and_load_scripts_guard() {
+        let mut opts = PlayOptions {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "Mixer Test".to_string(),
+            local_file: None,
+            quality_format: "bestvideo[height<=1080]+bestaudio/best".to_string(),
+            cookies_path: None,
+            mark_watched: true,
+            terminal_box: TerminalBoxVo::Off,
+            start_pos: None,
+            ipc_socket: None,
+            subtitles_enabled: false,
+            sub_lang: None,
+            sub_url: None,
+            sub_style: SubtitleStyleConfig::default(),
+            shader_mode: VideoShaderMode::Off,
+            mastering_profile: VideoMasteringProfile::StandardHd,
+            performance_mode: PerformanceMode::Balanced,
+            manual_mastering: ManualMasteringConfig::default(),
+            motion_mode: MotionMode::Off,
+            dub_preference: DubPreference::OriginalOnly,
+            dub_lang: "en".to_string(),
+            audio_multistreams: true,
+            audio_loudnorm: false,
+            audio_filter_chain: None,
+            is_live: false,
+            live_mode: LiveStreamMode::Off,
+            live_from_start: false,
+            live_auto_catchup: true,
+            network_mode: NetworkMode::default(),
+            force_ipv4: false,
+            audio_headless: false,
+            music_replaygain: false,
+            auto_fullscreen: false,
+            auto_pip: false,
+            loading_art_dir: None,
+            loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
+            loading_channel: String::new(),
+            loading_quality: "1080p".to_string(),
+            picture: PictureGrade::default(),
+            picture_preset: crate::config::PicturePreset::Neutral,
+            audio_eq_preset: crate::config::AudioEqPreset::Flat,
+            content_profile: None,
+            is_sprout: false,
+            direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
+            log_file: None,
+            debug_logging: false,
+        };
+
+        let video_args = build_mpv_args(&opts);
+        assert_eq!(
+            video_args
+                .iter()
+                .filter(|a| a.as_str() == "--audio-client-name=Phaenna")
+                .count(),
+            1
+        );
+        assert_eq!(
+            video_args
+                .iter()
+                .filter(|a| a.as_str() == "--load-scripts=no")
+                .count(),
+            0
+        );
+
+        opts.audio_headless = true;
+        opts.suppress_external_mpv_scripts = true;
+        let audio_args = build_mpv_args(&opts);
+        assert_eq!(
+            audio_args
+                .iter()
+                .filter(|a| a.as_str() == "--audio-client-name=Phaenna")
+                .count(),
+            1
+        );
+        assert_eq!(
+            audio_args
+                .iter()
+                .filter(|a| a.as_str() == "--load-scripts=no")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_wayland_color_surface_fallback_and_detection() {
+        let mut opts = PlayOptions {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "Wayland Test".to_string(),
+            local_file: None,
+            quality_format: "bestvideo[height<=1080]+bestaudio/best".to_string(),
+            cookies_path: None,
+            mark_watched: true,
+            terminal_box: TerminalBoxVo::Off,
+            start_pos: None,
+            ipc_socket: None,
+            subtitles_enabled: false,
+            sub_lang: None,
+            sub_url: None,
+            sub_style: SubtitleStyleConfig::default(),
+            shader_mode: VideoShaderMode::Off,
+            mastering_profile: VideoMasteringProfile::StandardHd,
+            performance_mode: PerformanceMode::Balanced,
+            manual_mastering: ManualMasteringConfig::default(),
+            motion_mode: MotionMode::Off,
+            dub_preference: DubPreference::OriginalOnly,
+            dub_lang: "en".to_string(),
+            audio_multistreams: true,
+            audio_loudnorm: false,
+            audio_filter_chain: None,
+            is_live: false,
+            live_mode: LiveStreamMode::Off,
+            live_from_start: false,
+            live_auto_catchup: true,
+            network_mode: NetworkMode::default(),
+            force_ipv4: false,
+            audio_headless: false,
+            music_replaygain: false,
+            auto_fullscreen: false,
+            auto_pip: false,
+            loading_art_dir: Some("/tmp/phaenna-portraits".to_string()),
+            loading_variant_idx: 0,
+            suppress_external_mpv_scripts: false,
+            defer_window_map: false,
+            loading_channel: "Test".to_string(),
+            loading_quality: "1080P".to_string(),
+            picture: PictureGrade::default(),
+            picture_preset: crate::config::PicturePreset::Neutral,
+            audio_eq_preset: crate::config::AudioEqPreset::Flat,
+            content_profile: None,
+            is_sprout: false,
+            direct_stream: None,
+            http_proxy: None,
+            ytdl_proxy: None,
+            no_proxy: None,
+            log_file: None,
+            debug_logging: false,
+        };
+
+        let imm_args = build_mpv_args(&opts);
+        assert!(imm_args.iter().any(|a| a == "--force-window=immediate"));
+        assert!(!imm_args.iter().any(|a| a == "--force-window=yes"));
+        assert!(imm_args
+            .iter()
+            .any(|a| a.contains("phaenna_card_dir=/tmp/phaenna-portraits")));
+
+        opts.defer_window_map = true;
+        let yes_args = build_mpv_args(&opts);
+        assert!(yes_args.iter().any(|a| a == "--force-window=yes"));
+        assert!(!yes_args.iter().any(|a| a == "--force-window=immediate"));
+        assert!(yes_args
+            .iter()
+            .any(|a| a.contains("phaenna_card_dir=/tmp/phaenna-portraits")));
+
+        assert!(is_wayland_color_surface_crash("wp_color_management_v1: CM Surface already exists"));
+        assert!(is_wayland_color_surface_crash("[vo/gpu-next/vulkan] VK_ERROR_SURFACE_LOST_KHR"));
+        assert!(is_wayland_color_surface_crash("wp_color_management_surface_v1 error: already exists"));
+        assert!(!is_wayland_color_surface_crash("Exiting... (End of file)"));
+        assert!(!is_wayland_color_surface_crash(
+            "[vo/gpu-next/vulkan] VK_ERROR_SURFACE_LOST_KHR\nExiting... (Quit)"
+        ));
+        assert!(!is_wayland_color_surface_crash(
+            "[vo/gpu-next/vulkan] VK_ERROR_SURFACE_LOST_KHR\nExiting... (End of file)"
+        ));
+
+        let classified = classify_player_crash_stderr(
+            "[vo/gpu-next/vulkan] VK_ERROR_SURFACE_LOST_KHR",
+            Some(0),
+        )
+        .expect("should classify Wayland color-surface crash");
+        assert!(classified.contains("Wayland color-surface conflict"));
     }
 }

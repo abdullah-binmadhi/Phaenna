@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod downloader;
 pub mod ipc;
 pub mod loading_art;
+pub mod mpris;
 pub mod pip;
 pub mod platform;
 pub mod proxy;

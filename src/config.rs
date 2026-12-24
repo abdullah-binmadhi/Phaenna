@@ -3573,6 +3573,8 @@ pub struct Config {
     pub picture: PictureConfig,
     #[serde(default)]
     pub music: MusicSettingsConfig,
+    #[serde(default = "default_true")]
+    pub os_media_controls: bool,
     #[serde(default)]
     pub proxy: ProxyConfig,
 }
@@ -3633,6 +3635,7 @@ impl Default for Config {
             ui_mode_chosen: false,
             picture: PictureConfig::default(),
             music: MusicSettingsConfig::default(),
+            os_media_controls: true,
             proxy: ProxyConfig::default(),
         }
     }
@@ -4525,5 +4528,20 @@ mod tests {
             legacy.terminal_graphics_protocol,
             TerminalGraphicsProtocol::Auto
         );
+    }
+
+    #[test]
+    fn test_os_media_controls_default_and_toml_roundtrip() {
+        assert!(Config::default().os_media_controls);
+        let legacy: Config = toml::from_str("").unwrap();
+        assert!(legacy.os_media_controls);
+
+        let cfg = Config {
+            os_media_controls: false,
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&toml_str).unwrap();
+        assert!(!decoded.os_media_controls);
     }
 }

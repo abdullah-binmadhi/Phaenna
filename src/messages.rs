@@ -200,6 +200,12 @@ pub enum AppMessage {
         start_pos: Option<f64>,
         session_id: u64,
     },
+    WaylandSurfaceCrashFallback {
+        video: VideoItem,
+        start_pos: Option<f64>,
+        force_from_start: bool,
+        session_id: u64,
+    },
     PipToggleFromPlayer {
         enabled: bool,
         corner_idx: Option<usize>,
@@ -395,6 +401,7 @@ pub enum AppMessage {
     MusicTrackEof {
         session_id: u64,
     },
+    MprisCommand(crate::services::mpris::MprisCommand),
 
     // Dedicated Karaoke Stage & Playlist Management
     KaraokePlaylistsLoaded {

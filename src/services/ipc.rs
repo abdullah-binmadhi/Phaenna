@@ -216,6 +216,7 @@ pub enum LiveIpcEvent {
 #[derive(Debug, Clone)]
 pub enum PlayerCommand {
     TogglePause,
+    SetPaused(bool),
     SeekRelative(f64),
     SeekAbsolute(f64),
     ChapterStep(i32),
@@ -460,6 +461,9 @@ impl PlayerCommand {
     pub fn to_mpv_json_commands(&self) -> Vec<String> {
         match self {
             Self::TogglePause => vec![json!({"command": ["cycle", "pause"]}).to_string()],
+            Self::SetPaused(paused) => {
+                vec![json!({"command": ["set_property", "pause", paused]}).to_string()]
+            }
             Self::SeekRelative(sec) => {
                 vec![json!({"command": ["seek", sec, "relative"]}).to_string()]
             }
@@ -2054,6 +2058,10 @@ mod tests {
 
         let cmds = PlayerCommand::SetAudioTrack(2).to_mpv_json_commands();
         assert!(cmds[0].contains("\"aid\""));
+        let pause_cmds = PlayerCommand::SetPaused(true).to_mpv_json_commands();
+        assert_eq!(pause_cmds, vec![r#"{"command":["set_property","pause",true]}"#]);
+        let play_cmds = PlayerCommand::SetPaused(false).to_mpv_json_commands();
+        assert_eq!(play_cmds, vec![r#"{"command":["set_property","pause",false]}"#]);
         let shader_cmds = PlayerCommand::SetShaderMode(
             VideoShaderMode::Off,
             VideoMasteringProfile::StandardHd,

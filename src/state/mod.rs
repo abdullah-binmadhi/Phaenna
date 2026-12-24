@@ -2313,6 +2313,10 @@ pub struct AppState {
     pub calendar_last_click: Option<(usize, Instant)>,
 
     pub remote_handle: Option<RemoteServerHandle>,
+    pub mpris_handle: Option<crate::services::mpris::MprisHandle>,
+    /// Session-latched fallback for Wayland compositors hitting `CM Surface already exists`
+    /// (`--force-window=immediate` -> `--force-window=yes`) while preserving mid-stream loading art.
+    pub wayland_defer_window_map: bool,
     pub cast_devices: Vec<CastDevice>,
     pub cast_cursor: usize,
     pub proxy_modal: ProxyModalState,
@@ -2622,6 +2626,8 @@ impl AppState {
             calendar_last_click: None,
 
             remote_handle: None,
+            mpris_handle: None,
+            wayland_defer_window_map: false,
             cast_devices: Vec::new(),
             cast_cursor: 0,
             proxy_modal: ProxyModalState::default(),

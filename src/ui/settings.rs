@@ -30,6 +30,7 @@ pub enum HubActionId {
     OrganicGrain,
     InstallShaderPack,
     SubtitlesEnabled,
+    OsMediaControls,
     SubtitlePreset,
     SubtitleCollisionGuard,
     AmbilightBorders,
@@ -222,6 +223,15 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 keywords: "subtitles captions language text",
                 badge: if cfg.subtitles_enabled { "[ ON ]".to_string() } else { "[ OFF ]".to_string() },
                 description: "Show subtitles automatically when starting a video (you can still press 'c' anytime while watching).",
+            },
+            #[cfg(target_os = "linux")]
+            HubItem {
+                id: HubActionId::OsMediaControls,
+                category: "PLAYBACK",
+                label: "OS Media Controls (MPRIS)",
+                keywords: "mpris dbus media keys lock screen playerctl audio player desktop metadata",
+                badge: if cfg.os_media_controls { "[ ON ]".to_string() } else { "[ OFF ]".to_string() },
+                description: "Expose playback controls, track metadata, and cover art to your desktop environment, lock screen, and media keys.",
             },
             HubItem {
                 id: HubActionId::AutoFullscreen,
@@ -530,6 +540,15 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             keywords: "sponsorblock filler tangent jokes off topic skip",
             badge: format!("[ {} ]", cfg.effective_sponsor_policy("filler").label()),
             description: "Cycle Auto-Skip / Notify Only / Ignore for off-topic filler tangents.",
+        },
+        #[cfg(target_os = "linux")]
+        HubItem {
+            id: HubActionId::OsMediaControls,
+            category: "▶ PLAYBACK & STREAMING",
+            label: "OS Media Controls (MPRIS)",
+            keywords: "mpris dbus media keys lock screen playerctl audio player desktop metadata",
+            badge: if cfg.os_media_controls { "[ ON ]".to_string() } else { "[ OFF ]".to_string() },
+            description: "Expose playback controls, track metadata, and cover art to your desktop environment, lock screen, and media keys.",
         },
         HubItem {
             id: HubActionId::VideoShaders,
@@ -1505,6 +1524,12 @@ mod tests {
 
         // Verify Balanced & Classic wide modes render cleanly with right-aligned badges
         st.settings_dropdown = None;
+        if let Some(pos) = filtered_hub_items(&st)
+            .iter()
+            .position(|it| it.id == HubActionId::ModalProportion)
+        {
+            st.settings_cursor = pos;
+        }
         for prop in [
             crate::config::ModalProportion::Balanced,
             crate::config::ModalProportion::Classic,

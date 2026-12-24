@@ -22,6 +22,8 @@ const CYAN: Color = Color::Rgb(56, 189, 248);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const CORAL: Color = Color::Rgb(248, 113, 113);
 
+const WHATS_NEW_V2_8_7_OS_MEDIA_CONTROLS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_8_7_os_media_controls.jpg");
 const WHATS_NEW_V2_8_5_TIMELINE_PREVIEW_JPG: &[u8] =
     include_bytes!("../../assets/whats_new_v2_8_5_timeline_preview.jpg");
 const WHATS_NEW_V2_8_5_MPV_QUALITY_MENU_PNG: &[u8] =
@@ -37,7 +39,7 @@ const WHATS_NEW_V2_6_PROXY_MANUAL_JPG: &[u8] =
 const WHATS_NEW_V2_6_MUSIC_ARTIST_JPG: &[u8] =
     include_bytes!("../../assets/whats_new_v2_6_music_artist.jpg");
 
-pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 7;
+pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 8;
 pub const UPDATE_MODAL_PREVIEW_HITBOX_COUNT: usize = UPDATE_MODAL_PREVIEW_COUNT + 2;
 
 /// Render release notes alongside a single large interactive 1–3 preview gallery when the
@@ -71,37 +73,42 @@ fn render_notes_with_previews(
 
         let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_PREVIEW_COUNT] = [
             (
-                " Preview 1/7 · Timeline Hover Thumbnail Preview ",
+                " Preview 1/8 · Linux OS Media Controls & Now Playing ",
+                "__whats_new_v2_8_7_os_media_controls__",
+                WHATS_NEW_V2_8_7_OS_MEDIA_CONTROLS_JPG,
+            ),
+            (
+                " Preview 2/8 · Timeline Hover Thumbnail Preview ",
                 "__whats_new_v2_8_5_timeline_preview__",
                 WHATS_NEW_V2_8_5_TIMELINE_PREVIEW_JPG,
             ),
             (
-                " Preview 2/7 · In-Player Quality & Frame Rate Menu ",
+                " Preview 3/8 · In-Player Quality & Frame Rate Menu ",
                 "__whats_new_v2_8_5_mpv_quality_menu__",
                 WHATS_NEW_V2_8_5_MPV_QUALITY_MENU_PNG,
             ),
             (
-                " Preview 3/7 · Swift Mode (Instant-Start Preset) ",
+                " Preview 4/8 · Swift Mode (Instant-Start Preset) ",
                 "__whats_new_v2_8_5_swift_mode__",
                 WHATS_NEW_V2_8_5_SWIFT_MODE_JPG,
             ),
             (
-                " Preview 4/7 · Terminal Graphics & Konsole HD ",
+                " Preview 5/8 · Terminal Graphics & Konsole HD ",
                 "__whats_new_v2_7_2_terminal_graphics__",
                 WHATS_NEW_V2_7_2_TERMINAL_GRAPHICS_JPG,
             ),
             (
-                " Preview 5/7 · One-Click Proxy Setup ",
+                " Preview 6/8 · One-Click Proxy Setup ",
                 "__whats_new_v2_6_proxy_quick__",
                 WHATS_NEW_V2_6_PROXY_QUICK_JPG,
             ),
             (
-                " Preview 6/7 · Pro Manual Proxy Controls ",
+                " Preview 7/8 · Pro Manual Proxy Controls ",
                 "__whats_new_v2_6_proxy_manual__",
                 WHATS_NEW_V2_6_PROXY_MANUAL_JPG,
             ),
             (
-                " Preview 7/7 · Music Artist Pages & Filters ",
+                " Preview 8/8 · Music Artist Pages & Filters ",
                 "__whats_new_v2_6_music_artist__",
                 WHATS_NEW_V2_6_MUSIC_ARTIST_JPG,
             ),
@@ -171,6 +178,7 @@ fn render_notes_with_previews(
             if idx == 4 { "[5]" } else { " 5 " },
             if idx == 5 { "[6]" } else { " 6 " },
             if idx == 6 { "[7]" } else { " 7 " },
+            if idx == 7 { "[8]" } else { " 8 " },
         ];
         let gap: u16 = 1;
         let parts: [&str; UPDATE_MODAL_PREVIEW_HITBOX_COUNT] = [
@@ -182,6 +190,7 @@ fn render_notes_with_previews(
             num_lbls[4],
             num_lbls[5],
             num_lbls[6],
+            num_lbls[7],
             next_lbl,
         ];
         let last_part_idx = parts.len() - 1;
@@ -1075,17 +1084,18 @@ mod tests {
         assert!(shout_scrolled.contains("Ba77yogurt"));
         assert!(shout_scrolled.contains("Budget_Confection498"));
 
-        // Verify all 7 showcase slides and all 9 gallery pager hitboxes render cleanly.
+        // Verify all 8 showcase slides and all 10 gallery pager hitboxes render cleanly.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.8.5".to_string(), default_current_release_notes());
+        st.open_post_update_welcome("v2.8.7".to_string(), default_current_release_notes());
         for (idx, expected_title, expected_label) in [
-            (0, "Preview 1/7", "Timeline Hover"),
-            (1, "Preview 2/7", "In-Player Quality"),
-            (2, "Preview 3/7", "Swift Mode"),
-            (3, "Preview 4/7", "Terminal Graphics"),
-            (4, "Preview 5/7", "One-Click Proxy Setup"),
-            (5, "Preview 6/7", "Pro Manual Proxy Controls"),
-            (6, "Preview 7/7", "Music Artist Pages & Filters"),
+            (0, "Preview 1/8", "Linux OS Media Controls"),
+            (1, "Preview 2/8", "Timeline Hover"),
+            (2, "Preview 3/8", "In-Player Quality"),
+            (3, "Preview 4/8", "Swift Mode"),
+            (4, "Preview 5/8", "Terminal Graphics"),
+            (5, "Preview 6/8", "One-Click Proxy Setup"),
+            (6, "Preview 7/8", "Pro Manual Proxy Controls"),
+            (7, "Preview 8/8", "Music Artist Pages & Filters"),
         ] {
             st.update_modal_preview_idx = idx;
             term.draw(|f| render_update_modal(f, &mut st)).unwrap();
@@ -1094,7 +1104,7 @@ mod tests {
             assert!(text.contains(expected_label), "missing {expected_label}");
             assert!(
                 st.update_modal_preview_hitboxes.iter().all(|h| h.is_some()),
-                "all 9 gallery pager hitboxes should be populated"
+                "all 10 gallery pager hitboxes should be populated"
             );
         }
 
@@ -1109,8 +1119,8 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mac_text.contains("Preview 1/7"));
-        assert!(mac_text.contains("Timeline Hover"));
+        assert!(mac_text.contains("Preview 1/8"));
+        assert!(mac_text.contains("Linux OS Media Controls"));
 
         // Verify externally managed channels show their native package-manager command and ModePicker dismissal opens queued update modal.
         let mut aur_info = info.clone();
@@ -1186,7 +1196,7 @@ mod tests {
                 st.update_modal_preview_idx = slide_idx;
                 term.draw(|f| render_update_modal(f, &mut st)).unwrap();
                 let buf = term.backend().buffer();
-                let expected = ["◀", "1", "2", "3", "4", "5", "6", "7", "▶"];
+                let expected = ["◀", "1", "2", "3", "4", "5", "6", "7", "8", "▶"];
                 for (hb_i, needle) in expected.iter().enumerate() {
                     let hb = st.update_modal_preview_hitboxes[hb_i]
                         .unwrap_or_else(|| panic!("missing hitbox {hb_i} at {tw}x{th}"));

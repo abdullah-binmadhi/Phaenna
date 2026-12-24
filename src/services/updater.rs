@@ -194,6 +194,8 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[FIXED] v2.8.7 — Hyprland & Wayland Color-Surface Crash Auto-Recovery: Fixed an issue on Hyprland (and other Wayland desktops running mpv 0.42 + Vulkan) where videos could open briefly and close on the first frame due to a duplicate Wayland color-management surface error. Phaenna keeps instant Y2K loading art by default, reliably catches instant startup crashes without race conditions or false triggers on normal quits, retries cleanly in safe window mode for the rest of your session, and extends Hyprland PiP/Fullscreen window detection (with zombie-process checks) so Auto-PiP and Auto-Fullscreen stay rock-solid even on slower streams.",
+    "[NEW] v2.8.7 — Native Linux OS Media Controls, Lock-Screen Widget & System Mixer Name: Phaenna now registers directly with your Linux desktop's media player system (MPRIS) and labels its audio stream cleanly as Phaenna in PipeWire and PulseAudio. See live song/video titles, artist or channel names, and album art on your desktop bar and lock screen, and control Play, Pause, Next, Previous, Volume/Mute, and Seek from keyboard media keys, Bluetooth headphones, or playerctl — with smart video-vs-music key protection, clean instant D-Bus toggle/shutdown, and a built-in guard against duplicate mpv-mpris widgets. How to use: Works automatically on Linux! Toggle OS Media Controls (MPRIS) anytime in Settings [s].",
     "[NEW] v2.8.6 — Always-On Debug Logs & One-Click Bug Reports: Phaenna now records lightweight rotating logs in the background (app events, crash info, and your last mpv session) with zero setup needed. How to use: Open Settings [s] -> Report a Bug / Export Logs, click [ Report Issue ] in Playback Studio [p] -> Stream Health [6], or run phaenna report / phaenna logs in your terminal (add --debug for extra detail).",
     "[NEW] v2.8.6 — Auto-Opening Bug Reports Folder & Privacy Scrubber: Every report saves to ~/Phaenna/Bug Reports/ (keeping the latest 10 automatically) and opens that folder right alongside a pre-filled GitHub Issue for easy drag-and-drop. What is shared: version, OS, tool health check, playback mode, and recent logs. Automatically removed before saving or sharing: cookies, OAuth tokens, auth headers, emails, proxy passwords, stream IP addresses, and your home folder path.",
     "[NEW] v2.8.5 — YouTube-Style Timeline Hover Previews: Hover anywhere along the bottom seekbar inside the mpv player window to preview a crisp thumbnail and exact timestamp before you seek—just like YouTube. Storyboard frames load quietly in the background and cache locally, so playback starts instantaneously and previews stay working even after switching video quality. How to use: Move your mouse along the player's bottom progress bar during any YouTube video.",
@@ -223,9 +225,14 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
 /// Names here are permanent and never removed across future releases.
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str, &str)] = &[
     (
+        "TheFlowingDuckling",
+        "v2.8.7",
+        "Suggested native Linux OS media player integration so Phaenna registers with desktop media widgets, lock screens, hardware media keys, and system audio mixers with live track metadata and cover art!",
+    ),
+    (
         "@Dospoint0",
-        "v2.8.2 & v2.8.3",
-        "Reported and recorded the exact playback repro (Issue #13) that caught both the Arch installer library-mismatch risk (v2.8.2) and the premature 0:00 SponsorBlock intro-skip bug closing mpv before videos finished loading (v2.8.3)!",
+        "v2.8.2, v2.8.3 & v2.8.7",
+        "Reported and recorded the exact playback repro (Issue #13) that caught both the Arch installer library-mismatch risk (v2.8.2) and the premature 0:00 SponsorBlock intro-skip bug closing mpv before videos finished loading (v2.8.3), and diagnosed & submitted PR #15 for the Hyprland mpv 0.42 + Vulkan Wayland color-surface crash (v2.8.7)!",
     ),
     (
         "@DrozdMensch",
@@ -1781,34 +1788,41 @@ Automated build for commit `abcdef1`: chore: release";
             ]
         );
 
-        // Verify v2.8.6 notes prepend on top of existing v2.8.5–v2.6.0 notes and repeat shoutouts exist.
+        // Verify v2.8.7 notes prepend on top of existing v2.8.6–v2.6.0 notes and repeat shoutouts exist.
         let current_notes = default_current_release_notes();
-        assert!(current_notes.len() >= 21);
-        assert!(current_notes[0].contains("v2.8.6") && current_notes[0].contains("Debug Logs"));
+        assert!(current_notes.len() >= 23);
+        assert!(current_notes[0].contains("v2.8.7") && current_notes[0].contains("Color-Surface"));
         assert!(!current_notes[0].contains('`'));
-        assert!(current_notes[1].contains("v2.8.6") && current_notes[1].contains("Bug Reports Folder"));
+        assert!(current_notes[1].contains("v2.8.7") && current_notes[1].contains("OS Media Controls"));
         assert!(!current_notes[1].contains('`'));
-        assert!(current_notes[2].contains("v2.8.5") && current_notes[2].contains("Timeline Hover Previews"));
+        assert!(current_notes[2].contains("v2.8.6") && current_notes[2].contains("Debug Logs"));
         assert!(!current_notes[2].contains('`'));
-        assert!(current_notes[3].contains("v2.8.5") && current_notes[3].contains("Swift Mode"));
+        assert!(current_notes[3].contains("v2.8.6") && current_notes[3].contains("Bug Reports Folder"));
         assert!(!current_notes[3].contains('`'));
-        assert!(current_notes[4].contains("v2.8.5") && current_notes[4].contains("Quality & Frame Rate") && current_notes[4].contains("4K"));
+        assert!(current_notes[4].contains("v2.8.5") && current_notes[4].contains("Timeline Hover Previews"));
         assert!(!current_notes[4].contains('`'));
-        assert!(current_notes[5].contains("v2.8.3") && current_notes[5].contains("SponsorBlock"));
+        assert!(current_notes[5].contains("v2.8.5") && current_notes[5].contains("Swift Mode"));
         assert!(!current_notes[5].contains('`'));
-        assert!(current_notes[6].contains("v2.8.2") && current_notes[6].contains("pacman -Syu"));
+        assert!(current_notes[6].contains("v2.8.5") && current_notes[6].contains("Quality & Frame Rate") && current_notes[6].contains("4K"));
         assert!(!current_notes[6].contains('`'));
-        assert!(current_notes[7].contains("v2.8.0") && current_notes[7].contains("Instant Relaunch"));
-        assert!(current_notes[8].contains("v2.8.0") && current_notes[8].contains("AUR"));
-        assert!(current_notes[9].contains("v2.8.0") && current_notes[9].contains("Which Update Method Should I Pick?"));
-        assert!(!current_notes[9].contains('`'));
-        assert!(current_notes[10].contains("v2.8.0") && current_notes[10].contains("SHA256"));
+        assert!(current_notes[7].contains("v2.8.3") && current_notes[7].contains("SponsorBlock"));
+        assert!(!current_notes[7].contains('`'));
+        assert!(current_notes[8].contains("v2.8.2") && current_notes[8].contains("pacman -Syu"));
+        assert!(!current_notes[8].contains('`'));
+        assert!(current_notes[9].contains("v2.8.0") && current_notes[9].contains("Instant Relaunch"));
+        assert!(current_notes[10].contains("v2.8.0") && current_notes[10].contains("AUR"));
+        assert!(current_notes[11].contains("v2.8.0") && current_notes[11].contains("Which Update Method Should I Pick?"));
+        assert!(!current_notes[11].contains('`'));
+        assert!(current_notes[12].contains("v2.8.0") && current_notes[12].contains("SHA256"));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.2") && n.contains("Konsole")));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.1")));
         assert!(current_notes.iter().any(|n| n.contains("Built-In Proxy & Tunnel")));
         assert!(COMMUNITY_SHOUTOUTS
             .iter()
-            .any(|(name, ver, _)| *name == "@Dospoint0" && ver.contains("v2.8.3")));
+            .any(|(name, ver, _)| *name == "TheFlowingDuckling" && ver.contains("v2.8.7")));
+        assert!(COMMUNITY_SHOUTOUTS
+            .iter()
+            .any(|(name, ver, _)| *name == "@Dospoint0" && ver.contains("v2.8.3") && ver.contains("v2.8.7")));
         assert!(COMMUNITY_SHOUTOUTS
             .iter()
             .any(|(name, ver, _)| *name == "@DrozdMensch" && ver.contains("v2.8.0")));
