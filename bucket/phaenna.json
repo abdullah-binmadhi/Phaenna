@@ -1,12 +1,12 @@
 {
-    "version": "2.8.6",
+    "version": "2.8.7",
     "description": "High-definition terminal YouTube & YouTube Music client with SponsorBlock, Karaoke, and mpv playback",
     "homepage": "https://github.com/abdullah-binmadhi/Phaenna",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/abdullah-binmadhi/Phaenna/releases/download/v2.8.6/phaenna-windows-x86_64.exe#/phaenna.exe",
-            "hash": "d5f897ee65103b7c455151226bbfa0dbf2c493ad3653d51f5b66e1eddb5aac53"
+            "url": "https://github.com/abdullah-binmadhi/Phaenna/releases/download/v2.8.7/phaenna-windows-x86_64.exe#/phaenna.exe",
+            "hash": "54a51676250d354bdd15f8d7c2d2a4b7dab087c7b34896f4584bad787512141d"
         }
     },
     "bin": "phaenna.exe",
