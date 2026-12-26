@@ -144,6 +144,7 @@ pub fn compute_lyric_sung_chars_and_frac(
     }
 }
 
+#[allow(dead_code)]
 pub fn compute_lyric_sung_chars(
     line: &YtmLyricLine,
     pos_ms: u64,
@@ -655,7 +656,7 @@ fn render_karaoke_stage(
 
     // 4. Center Lyric Theatre
     let theatre = parts[4];
-    render_karaoke_theatre(frame, theatre, state, spotify_green, &theme);
+    render_karaoke_theatre(frame, theatre, state, spotify_green, &theme, modal_rect);
 
     // 5. Conditional Stage Controls Footer
     render_karaoke_stage_footer(frame, parts[6], state, spotify_green, &theme);
@@ -672,6 +673,7 @@ fn render_karaoke_theatre(
     state: &mut AppState,
     spotify_green: Color,
     theme: &crate::ui::theme::ThemePalette,
+    modal_rect: Option<Rect>,
 ) {
     if area.height < 3 || area.width < 12 {
         return;
@@ -841,9 +843,15 @@ fn render_karaoke_theatre(
 
     struct StageVisualRow {
         spans: Vec<Span<'static>>,
+        canvas_row: crate::ui::rtl_canvas::RtlCanvasRow,
         seek_ms: Option<u64>,
         is_focus: bool,
     }
+
+    let has_rtl_lyrics = lyrics
+        .lines
+        .iter()
+        .any(|l| crate::ui::bidi::contains_rtl(&l.text));
 
     let text_w = (body.width.saturating_sub(4) as usize).clamp(
         12,
@@ -868,21 +876,32 @@ fn render_karaoke_theatre(
             2 => "● ● ● ○",
             _ => "◈ ● ● ●",
         };
+        let intro_txt = format!("▸  {pulse}  Vocals in {rem_secs:.1}s  ◂");
         rows.push(StageVisualRow {
             spans: vec![
                 Span::styled(
-                    format!("▸  {pulse}  Vocals in {rem_secs:.1}s  ◂"),
+                    intro_txt.clone(),
                     Style::default()
                         .fg(spotify_green)
                         .add_modifier(Modifier::BOLD),
                 ),
             ],
+            canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                text: intro_txt,
+                role: crate::ui::rtl_canvas::RtlLyricRole::Accent,
+                sweep_pct: None,
+            },
             seek_ms: Some(first_s),
             is_focus: true,
         });
         if wide_breathing {
             rows.push(StageVisualRow {
                 spans: Vec::new(),
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: String::new(),
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Dim,
+                    sweep_pct: None,
+                },
                 seek_ms: None,
                 is_focus: false,
             });
@@ -916,6 +935,11 @@ fn render_karaoke_theatre(
         if line.text.trim().is_empty() {
             rows.push(StageVisualRow {
                 spans: vec![Span::styled("◈ • • •", Style::default().fg(theme.text_dim))],
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: "◈ • • •".to_string(),
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Dim,
+                    sweep_pct: None,
+                },
                 seek_ms: line.start_ms,
                 is_focus: is_active && !in_post_interlude,
             });
@@ -936,6 +960,11 @@ fn render_karaoke_theatre(
         if spotlight_cushion {
             rows.push(StageVisualRow {
                 spans: Vec::new(),
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: String::new(),
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Dim,
+                    sweep_pct: None,
+                },
                 seek_ms: None,
                 is_focus: false,
             });
@@ -967,6 +996,17 @@ fn render_karaoke_theatre(
             for (bi, bl) in big_lines.into_iter().enumerate() {
                 rows.push(StageVisualRow {
                     spans: bl.spans,
+                    canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                        text: if bi == mid_idx {
+                            line.text.clone()
+                        } else {
+                            String::new()
+                        },
+                        role: crate::ui::rtl_canvas::RtlLyricRole::Active,
+                        sweep_pct: Some(
+                            (((sweep_frac.clamp(0.0, 1.0) * 20.0).round() as u8) * 5).min(100),
+                        ),
+                    },
                     seek_ms: line.start_ms,
                     is_focus: bi == mid_idx,
                 });
@@ -984,7 +1024,9 @@ fn render_karaoke_theatre(
                     ));
                 }
 
-                if state.music.karaoke.tap_sync_active {
+                let logical_chunk = chunk.clone();
+                let shaped_chunk = crate::ui::bidi::shape_tui_line(&chunk);
+                let (canvas_role, canvas_sweep) = if state.music.karaoke.tap_sync_active {
                     let col = if is_active {
                         Color::Rgb(255, 210, 90)
                     } else if is_past {
@@ -996,47 +1038,75 @@ fn render_karaoke_theatre(
                     if is_active {
                         st = st.add_modifier(Modifier::BOLD);
                     }
-                    spans.push(Span::styled(chunk, st));
+                    spans.push(Span::styled(shaped_chunk, st));
+                    (
+                        if is_active {
+                            crate::ui::rtl_canvas::RtlLyricRole::Accent
+                        } else if is_past {
+                            crate::ui::rtl_canvas::RtlLyricRole::Active
+                        } else {
+                            crate::ui::rtl_canvas::RtlLyricRole::Next
+                        },
+                        None,
+                    )
                 } else if is_active {
-                    let (sung, tip, unsung) =
-                        karaoke_chunk_parts(&chunk, cs, total_chars, sung_chars);
-                    if !sung.is_empty() {
+                    if crate::ui::bidi::contains_rtl(&logical_chunk) {
                         spans.push(Span::styled(
-                            sung,
+                            shaped_chunk,
                             Style::default()
                                 .fg(spotify_green)
                                 .add_modifier(Modifier::BOLD),
                         ));
+                    } else {
+                        let (sung, tip, unsung) =
+                            karaoke_chunk_parts(&chunk, cs, total_chars, sung_chars);
+                        if !sung.is_empty() {
+                            spans.push(Span::styled(
+                                sung,
+                                Style::default()
+                                    .fg(spotify_green)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                        if !tip.is_empty() {
+                            spans.push(Span::styled(
+                                tip,
+                                Style::default()
+                                    .fg(Color::White)
+                                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                            ));
+                        }
+                        if !unsung.is_empty() {
+                            spans.push(Span::styled(
+                                unsung,
+                                Style::default()
+                                    .fg(Color::Rgb(215, 222, 235))
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
                     }
-                    if !tip.is_empty() {
-                        spans.push(Span::styled(
-                            tip,
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                        ));
-                    }
-                    if !unsung.is_empty() {
-                        spans.push(Span::styled(
-                            unsung,
-                            Style::default()
-                                .fg(Color::Rgb(215, 222, 235))
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    }
+                    let q_pct = if lyrics.is_timed {
+                        Some((((sweep_frac.clamp(0.0, 1.0) * 20.0).round() as u8) * 5).min(100))
+                    } else {
+                        None
+                    };
+                    (crate::ui::rtl_canvas::RtlLyricRole::Active, q_pct)
                 } else if is_past {
-                    spans.push(Span::styled(chunk, Style::default().fg(theme.text_dim)));
+                    spans.push(Span::styled(shaped_chunk, Style::default().fg(theme.text_dim)));
+                    (crate::ui::rtl_canvas::RtlLyricRole::Past, None)
                 } else if is_next {
                     spans.push(Span::styled(
-                        chunk,
+                        shaped_chunk,
                         Style::default().fg(Color::Rgb(205, 214, 226)),
                     ));
+                    (crate::ui::rtl_canvas::RtlLyricRole::Next, None)
                 } else {
                     spans.push(Span::styled(
-                        chunk,
+                        shaped_chunk,
                         Style::default().fg(Color::Rgb(115, 125, 140)),
                     ));
-                }
+                    (crate::ui::rtl_canvas::RtlLyricRole::Future, None)
+                };
 
                 if focus_line && ci == 0 {
                     spans.push(Span::styled(
@@ -1049,6 +1119,11 @@ fn render_karaoke_theatre(
 
                 rows.push(StageVisualRow {
                     spans,
+                    canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                        text: logical_chunk,
+                        role: canvas_role,
+                        sweep_pct: canvas_sweep,
+                    },
                     seek_ms: line.start_ms,
                     is_focus: focus_line && ci == 0,
                 });
@@ -1066,11 +1141,21 @@ fn render_karaoke_theatre(
                     Span::styled("●", Style::default().fg(Color::White)),
                     Span::styled("─".repeat(rem), Style::default().fg(Color::Rgb(65, 72, 88))),
                 ],
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: String::new(),
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Dim,
+                    sweep_pct: None,
+                },
                 seek_ms: line.start_ms,
                 is_focus: false,
             });
             rows.push(StageVisualRow {
                 spans: Vec::new(),
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: String::new(),
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Dim,
+                    sweep_pct: None,
+                },
                 seek_ms: None,
                 is_focus: false,
             });
@@ -1080,13 +1165,19 @@ fn render_karaoke_theatre(
             let rem_s = next_start
                 .map(|ns| (ns.saturating_sub(pos_ms) as f64) / 1000.0)
                 .unwrap_or(0.0);
+            let inter_txt = format!("◈ • • • Next verse in {rem_s:.1}s • • •");
             rows.push(StageVisualRow {
                 spans: vec![Span::styled(
-                    format!("◈ • • • Next verse in {rem_s:.1}s • • •"),
+                    inter_txt.clone(),
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 )],
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: inter_txt,
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Accent,
+                    sweep_pct: None,
+                },
                 seek_ms: next_start,
                 is_focus: true,
             });
@@ -1095,6 +1186,11 @@ fn render_karaoke_theatre(
         if wide_breathing {
             rows.push(StageVisualRow {
                 spans: Vec::new(),
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: String::new(),
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Dim,
+                    sweep_pct: None,
+                },
                 seek_ms: None,
                 is_focus: false,
             });
@@ -1121,12 +1217,12 @@ fn render_karaoke_theatre(
 
     let has_sb = total_vis > view_h && view_h >= 2 && body.width >= 12;
     let draw_w = if has_sb { body.width - 1 } else { body.width };
-    for (vi, vr) in rows
+    let visible_rows: Vec<StageVisualRow> = rows
         .into_iter()
         .skip(state.music.karaoke.lyrics_scroll)
         .take(view_h)
-        .enumerate()
-    {
+        .collect();
+    for (vi, vr) in visible_rows.iter().enumerate() {
         let r = Rect::new(body.x, body.y + vi as u16, draw_w, 1);
         if let Some(ms) = vr.seek_ms {
             state
@@ -1135,12 +1231,31 @@ fn render_karaoke_theatre(
                 .hitboxes
                 .push((r, KaraokeHit::SeekLyricMs(ms)));
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(vr.spans))
-                .alignment(Alignment::Center)
-                .style(Style::default().bg(Color::Reset)),
-            r,
-        );
+    }
+    let canvas_rect = Rect::new(body.x, body.y, draw_w, body.height);
+    let can_use_rtl_canvas = has_rtl_lyrics
+        && state.music_context_menu.is_none()
+        && state.context_menu.is_none()
+        && state.playlist_prompt.is_none()
+        && state.music.karaoke.intermission_deadline.is_none()
+        && !crate::state::occluded_by_modal(canvas_rect, modal_rect);
+    let rendered_as_canvas = if can_use_rtl_canvas {
+        let canvas_rows: Vec<crate::ui::rtl_canvas::RtlCanvasRow> =
+            visible_rows.iter().map(|vr| vr.canvas_row.clone()).collect();
+        crate::ui::rtl_canvas::render_rtl_lyrics_canvas(frame, canvas_rect, &canvas_rows, true, state)
+    } else {
+        false
+    };
+    if !rendered_as_canvas {
+        for (vi, vr) in visible_rows.into_iter().enumerate() {
+            let r = Rect::new(body.x, body.y + vi as u16, draw_w, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(vr.spans))
+                    .alignment(Alignment::Center)
+                    .style(Style::default().bg(Color::Reset)),
+                r,
+            );
+        }
     }
     if has_sb {
         render_vertical_scrollbar(

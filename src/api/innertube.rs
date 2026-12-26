@@ -735,7 +735,9 @@ pub async fn fetch_playlists_for_video(
     Ok(out)
 }
 
-/// Add or remove a video from any YouTube playlist (`playlist_id`) via InnerTube `/browse/edit_playlist`.
+/// Add or remove a video/song from any YouTube / YouTube Music playlist (`playlist_id`)
+/// via InnerTube `/browse/edit_playlist`, verifying YouTube's response status so phone sync
+/// is guaranteed (never silently succeeding on `STATUS_FAILED`).
 pub async fn edit_youtube_playlist(
     client: &reqwest::Client,
     session: &GoogleAccountSession,
@@ -745,15 +747,20 @@ pub async fn edit_youtube_playlist(
 ) -> Result<()> {
     if !session.capabilities().innertube_cookies {
         return Err(AppError::Auth(
-            "Sign in with YouTube cookies ([L]) to edit playlists".into(),
+            "Sign in with YouTube cookies ([L]) to sync playlists with YouTube".into(),
         ));
     }
-    let clean_id = video_id.trim_start_matches("RD");
+    let clean_pl = playlist_id.trim().trim_start_matches("VL");
+    let clean_id = video_id.trim().trim_start_matches("RD");
+    if clean_pl.is_empty() || clean_id.is_empty() {
+        return Err(AppError::Parse("Invalid playlist or video ID".into()));
+    }
     let ctx = resolve_innertube_context(client, Some(session)).await;
     let action = if add {
         serde_json::json!({
             "addedVideoId": clean_id,
-            "action": "ACTION_ADD_VIDEO"
+            "action": "ACTION_ADD_VIDEO",
+            "dedupeOption": "DEDUPE_OPTION_SKIP"
         })
     } else {
         serde_json::json!({
@@ -763,7 +770,7 @@ pub async fn edit_youtube_playlist(
     };
     let payload = serde_json::json!({
         "context": build_web_client_context(&ctx),
-        "playlistId": playlist_id,
+        "playlistId": clean_pl,
         "actions": [action]
     });
     let req = client
@@ -774,9 +781,30 @@ pub async fn edit_youtube_playlist(
         .send()
         .await?;
     let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
         return Err(AppError::Http(format_innertube_http_error(status, &body)));
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(err_msg) = json
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Err(AppError::Http(format!("YouTube rejected edit: {err_msg}")));
+        }
+        if let Some(st) = json.get("status").and_then(|v| v.as_str()) {
+            if st.eq_ignore_ascii_case("STATUS_FAILED") {
+                let detail = json
+                    .pointer("/actions/0/addToToastAction/item/notificationTextRenderer/text/simpleText")
+                    .or_else(|| {
+                        json.pointer("/actions/0/addToToastAction/item/notificationTextRenderer/text/runs/0/text")
+                    })
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("YouTube returned STATUS_FAILED (check sign-in cookies or playlist permissions)");
+                return Err(AppError::Http(detail.to_string()));
+            }
+        }
     }
     Ok(())
 }

@@ -32,6 +32,7 @@ pub enum HubActionId {
     SubtitlesEnabled,
     OsMediaControls,
     GpuBackend,
+    ArabicShaping,
     SubtitlePreset,
     SubtitleCollisionGuard,
     AmbilightBorders,
@@ -241,6 +242,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 keywords: "gpu api backend vulkan opengl wayland hyprland crash window safe video",
                 badge: format!("[ {} ▾ ]", cfg.gpu_backend.label()),
                 description: "Choose Auto, Vulkan, OpenGL, or Safe Wayland if video windows close immediately on Linux/Hyprland.",
+            },
+            HubItem {
+                id: HubActionId::ArabicShaping,
+                category: "APPEARANCE & MODE",
+                label: "Arabic & RTL Text Shaping",
+                keywords: "arabic rtl connected cursive lyrics karaoke bidi font harfbuzz persian urdu",
+                badge: format!("[ {} ▾ ]", cfg.arabic_text_shaping.label()),
+                description: "Render seamless connected Arabic lyrics via HarfBuzz graphics, native terminal BiDi, or classic text cells.",
             },
             HubItem {
                 id: HubActionId::AutoFullscreen,
@@ -566,6 +575,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             keywords: "gpu api backend vulkan opengl wayland hyprland crash window safe video",
             badge: format!("[ {} ▾ ]", cfg.gpu_backend.label()),
             description: "Persistent mpv GPU API & Wayland compatibility profile (Auto, Vulkan, OpenGL, or Safe Wayland).",
+        },
+        HubItem {
+            id: HubActionId::ArabicShaping,
+            category: "APPEARANCE & DISPLAY",
+            label: "Arabic & RTL Text Shaping",
+            keywords: "arabic rtl connected cursive lyrics karaoke bidi font harfbuzz persian urdu",
+            badge: format!("[ {} ▾ ]", cfg.arabic_text_shaping.label()),
+            description: "Switch between HarfBuzz connected Arabic lyrics canvas, native terminal BiDi, or classic TUI text cells.",
         },
         HubItem {
             id: HubActionId::VideoShaders,
@@ -985,6 +1002,24 @@ pub fn dropdown_options_for_action(
                 options: backends
                     .iter()
                     .map(|b| (b.label().to_string(), b.description().to_string()))
+                    .collect(),
+                active_idx: active,
+                cursor: active,
+            })
+        }
+        HubActionId::ArabicShaping => {
+            use crate::config::ArabicTextShaping;
+            let modes = ArabicTextShaping::ALL;
+            let active = modes
+                .iter()
+                .position(|&m| m == cfg.arabic_text_shaping)
+                .unwrap_or(0);
+            Some(SettingsDropdownState {
+                action: id,
+                title: "Arabic & RTL Text Shaping".to_string(),
+                options: modes
+                    .iter()
+                    .map(|m| (m.label().to_string(), m.description().to_string()))
                     .collect(),
                 active_idx: active,
                 cursor: active,

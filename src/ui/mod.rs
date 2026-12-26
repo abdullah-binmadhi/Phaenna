@@ -15,6 +15,7 @@ pub mod music;
 pub mod play_options;
 pub mod proxy;
 pub mod remote;
+pub mod rtl_canvas;
 pub mod search;
 pub mod settings;
 pub mod studio;
@@ -26,6 +27,7 @@ use crate::state::{active_modal_rect_for, ActiveOverlay, AppState, Screen};
 use ratatui::Frame;
 
 pub fn render_app(frame: &mut Frame, state: &mut AppState) {
+    rtl_canvas::begin_render_frame();
     if state.overlay == ActiveOverlay::Search {
         search::render_search_modal(frame, state);
         if let Some((ref msg, _)) = state.toast {

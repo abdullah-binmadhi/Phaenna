@@ -3519,6 +3519,46 @@ impl GpuBackendPreference {
     }
 }
 
+/// Arabic & RTL text shaping mode for lyrics and TUI labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ArabicTextShaping {
+    /// Connected HarfBuzz-shaped pixel rendering for Arabic/RTL lyrics & karaoke + built-in TUI BiDi.
+    #[default]
+    Connected,
+    /// Pass raw logical Arabic to terminals with native BiDi + HarfBuzz (WezTerm, Konsole, Foot, WT).
+    NativeTerminal,
+    /// Pure monospace cell rendering via built-in Presentation Forms-B (no pixel canvas for lyrics).
+    ClassicCells,
+}
+
+impl ArabicTextShaping {
+    pub const ALL: [Self; 3] = [Self::Connected, Self::NativeTerminal, Self::ClassicCells];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "Connected (HarfBuzz)",
+            Self::NativeTerminal => "Native Terminal BiDi",
+            Self::ClassicCells => "Classic TUI Cells",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Connected => Self::NativeTerminal,
+            Self::NativeTerminal => Self::ClassicCells,
+            Self::ClassicCells => Self::Connected,
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Connected => "Recommended · True seamless connected Arabic in Lyrics & Karaoke via HarfBuzz graphics",
+            Self::NativeTerminal => "Let BiDi-capable terminals (WezTerm, Konsole, Foot, WT) shape Arabic natively",
+            Self::ClassicCells => "Pure text-cell Presentation Forms without inline graphics canvas",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -3632,6 +3672,8 @@ pub struct Config {
     #[serde(default)]
     pub gpu_backend: GpuBackendPreference,
     #[serde(default)]
+    pub arabic_text_shaping: ArabicTextShaping,
+    #[serde(default)]
     pub proxy: ProxyConfig,
 }
 
@@ -3693,6 +3735,7 @@ impl Default for Config {
             music: MusicSettingsConfig::default(),
             os_media_controls: true,
             gpu_backend: GpuBackendPreference::default(),
+            arabic_text_shaping: ArabicTextShaping::default(),
             proxy: ProxyConfig::default(),
         }
     }

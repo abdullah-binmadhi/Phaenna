@@ -1,8 +1,21 @@
 //! Unicode BiDi (UAX #9) visual reordering, Arabic/Persian/Urdu contextual shaping,
 //! and terminal display-width helpers for clean multilingual TUI rendering.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_bidi::BidiInfo;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+static NATIVE_TERMINAL_SHAPING: AtomicBool = AtomicBool::new(false);
+
+/// Configure whether `shape_tui_line` passes logical RTL text directly to a BiDi-capable terminal.
+pub fn set_native_terminal_shaping(enabled: bool) {
+    NATIVE_TERMINAL_SHAPING.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_native_terminal_shaping() -> bool {
+    NATIVE_TERMINAL_SHAPING.load(Ordering::Relaxed)
+}
 
 /// Returns `true` if `ch` belongs to a right-to-left script (Hebrew, Arabic, Syriac, Thaana, etc.).
 #[inline]
@@ -248,7 +261,7 @@ fn reverse_rtl_run(run: &str) -> String {
 /// Fast-paths ASCII and pure-LTR text with zero overhead; shapes Arabic and applies
 /// UAX #9 Unicode BiDi reordering for Hebrew, Arabic, Persian, Urdu, and mixed RTL+LTR lines.
 pub fn shape_tui_line(line: &str) -> String {
-    if !contains_rtl(line) {
+    if !contains_rtl(line) || is_native_terminal_shaping() {
         return line.to_string();
     }
     let shaped = shape_arabic(line);

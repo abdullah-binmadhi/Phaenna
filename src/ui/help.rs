@@ -408,6 +408,11 @@ pub fn render_video_context_menu(frame: &mut Frame, state: &mut AppState) {
             theme.text,
         ),
         (
+            Some(ContextMenuAction::AddToPlaylist),
+            "Add to Playlist... (P)".to_string(),
+            theme.accent,
+        ),
+        (
             Some(ContextMenuAction::OpenChannel),
             format!("Open Channel ({})", {
                 let n = video.display_uploader();
@@ -520,12 +525,15 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
                         (Some(MusicContextAction::PlayNext), "Play Next (Up Next)".to_string(), theme.text),
                         (Some(MusicContextAction::StartRadio), "Start Radio Mix".to_string(), theme.text),
                         (Some(MusicContextAction::AddToKaraoke), "Add to Karaoke".to_string(), theme.primary),
-                        (
-                            Some(MusicContextAction::ToggleLike),
-                            if is_liked { "Remove from Liked".to_string() } else { "Add to Liked Songs".to_string() },
-                            if is_liked { spotify_green } else { theme.text },
-                        ),
                     ];
+                    if it.video_id.is_some() {
+                        v.push((Some(MusicContextAction::AddToPlaylist), "Add to Playlist...".to_string(), theme.accent));
+                    }
+                    v.push((
+                        Some(MusicContextAction::ToggleLike),
+                        if is_liked { "Remove from Liked".to_string() } else { "Add to Liked Songs".to_string() },
+                        if is_liked { spotify_green } else { theme.text },
+                    ));
                     if it.browse_id.is_some() {
                         v.push((Some(MusicContextAction::OpenAlbum), "Open Album / Page".to_string(), theme.secondary));
                     }
@@ -554,6 +562,7 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
                 (Some(MusicContextAction::AddToQueue), "Add to Queue".to_string(), theme.text),
                 (Some(MusicContextAction::StartRadio), "Start Radio Mix".to_string(), theme.text),
                 (Some(MusicContextAction::AddToKaraoke), "Add to Karaoke".to_string(), theme.primary),
+                (Some(MusicContextAction::AddToPlaylist), "Add to Playlist...".to_string(), theme.accent),
                 (
                     Some(MusicContextAction::ToggleLike),
                     if is_liked { "Remove from Liked".to_string() } else { "Add to Liked Songs".to_string() },
@@ -575,6 +584,7 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
             vec![
                 (Some(MusicContextAction::PlayNow), "Play Now".to_string(), spotify_green),
                 (Some(MusicContextAction::AddToKaraoke), "Add to Karaoke".to_string(), theme.primary),
+                (Some(MusicContextAction::AddToPlaylist), "Add to Playlist...".to_string(), theme.accent),
                 (
                     Some(MusicContextAction::ToggleLike),
                     if is_liked { "Remove from Liked".to_string() } else { "Add to Liked Songs".to_string() },
@@ -586,6 +596,7 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
         }
         MusicContextTarget::KaraokeTrack(_, _) => vec![
             (Some(MusicContextAction::SingNow), "Sing Now".to_string(), spotify_green),
+            (Some(MusicContextAction::AddToPlaylist), "Add to Playlist...".to_string(), theme.accent),
             (Some(MusicContextAction::KaraokeMoveUp), "Move Up in Queue".to_string(), theme.text),
             (Some(MusicContextAction::KaraokeMoveDown), "Move Down in Queue".to_string(), theme.text),
             (None, "──────────────────────────".to_string(), theme.divider),
@@ -1426,6 +1437,7 @@ mod tests {
         let buf = term.backend().buffer();
         let txt: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(txt.contains("Play Now"));
+        assert!(txt.contains("Add to Playlist"));
         assert!(txt.contains("Subscribe to Channel"));
         assert!(txt.contains("Not interested"));
         assert!(txt.contains("Don't recommend channel"));
@@ -1433,7 +1445,7 @@ mod tests {
             assert_eq!(cell.bg, Color::Reset);
         }
         let m = st.context_menu.as_ref().unwrap();
-        assert_eq!(m.hitboxes.len(), 8);
+        assert_eq!(m.hitboxes.len(), 9);
     }
 
     #[test]
@@ -1458,11 +1470,12 @@ mod tests {
         let txt: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(txt.contains("Play Now"));
         assert!(txt.contains("Add to Karaoke"));
+        assert!(txt.contains("Add to Playlist..."));
         assert!(txt.contains("Start Radio Mix"));
         for cell in buf.content() {
             assert_eq!(cell.bg, Color::Reset);
         }
-        assert!(st.music_context_menu.as_ref().unwrap().hitboxes.len() >= 5);
+        assert!(st.music_context_menu.as_ref().unwrap().hitboxes.len() >= 6);
     }
 
     #[test]

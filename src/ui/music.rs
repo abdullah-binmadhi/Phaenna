@@ -1258,7 +1258,7 @@ fn render_right_drawer(
 
     match state.music.right_tab {
         YtmRightPaneTab::UpNext => render_up_next_list(frame, body, state, &pal),
-        YtmRightPaneTab::Lyrics => render_lyrics_view(frame, body, state, &pal),
+        YtmRightPaneTab::Lyrics => render_lyrics_view(frame, body, state, &pal, modal_rect),
         YtmRightPaneTab::Info => render_info_tab(frame, body, state, &pal, modal_rect),
     }
 }
@@ -1593,7 +1593,7 @@ fn render_info_tab(
             .unwrap_or_else(|| "--:--".to_string());
         let eff_preamp = crate::api::player::effective_music_preamp_db(&state.config.music);
         let eq_badge = state.config.music.eq_badge_label();
-        let audio_mode = if tr.kind == YtmItemKind::Video || state.music.video_mode {
+        let audio_mode = if state.music.video_mode {
             "Video"
         } else if state.config.music.anti_clip_limiter {
             "Lossless Safe"
@@ -1699,8 +1699,8 @@ fn render_info_tab(
     if is_preview {
         let kind = preview.as_ref().map(|p| p.kind).unwrap_or(YtmItemKind::Song);
         let play_lbl = match kind {
-            YtmItemKind::Video => " ▶ Watch ",
             YtmItemKind::Album | YtmItemKind::Playlist | YtmItemKind::Artist => " ◈ Open ",
+            _ if state.music.video_mode => " ▶ Watch ",
             _ => " ▶ Play ",
         };
         push_pill(&mut pills, play_lbl, MusicHit::PreviewPlay, Color::Black, spotify_green);
@@ -2707,6 +2707,7 @@ fn render_lyrics_view(
     area: Rect,
     state: &mut AppState,
     theme: &crate::ui::theme::ThemePalette,
+    modal_rect: Option<Rect>,
 ) {
     if state.music.lyrics_loading {
         state.music.lyrics_max_scroll = 0;
@@ -2817,9 +2818,15 @@ fn render_lyrics_view(
 
     struct LyricVisualRow {
         spans: Vec<Span<'static>>,
+        canvas_row: crate::ui::rtl_canvas::RtlCanvasRow,
         seek_ms: Option<u64>,
         is_focus: bool,
     }
+
+    let has_rtl_lyrics = lyrics
+        .lines
+        .iter()
+        .any(|l| crate::ui::bidi::contains_rtl(&l.text));
 
     let effective_pos = state.effective_playback_pos_secs();
     let pos_ms = (effective_pos.max(0.0) * 1000.0) as u64;
@@ -2862,6 +2869,11 @@ fn render_lyrics_view(
                         .add_modifier(Modifier::BOLD),
                 ),
             ],
+            canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                text: "◈ • • • (Intro)".to_string(),
+                role: crate::ui::rtl_canvas::RtlLyricRole::Accent,
+                sweep_pct: None,
+            },
             seek_ms: lyrics.lines.first().and_then(|l| l.start_ms),
             is_focus: true,
         });
@@ -2881,6 +2893,11 @@ fn render_lyrics_view(
         if line.text.trim().is_empty() {
             visual_rows.push(LyricVisualRow {
                 spans: vec![Span::styled("  ◈ • • •", Style::default().fg(theme.text_dim))],
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: "◈ • • •".to_string(),
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Dim,
+                    sweep_pct: None,
+                },
                 seek_ms: line.start_ms,
                 is_focus: is_active && !in_post_interlude,
             });
@@ -2889,15 +2906,15 @@ fn render_lyrics_view(
 
         let chunks = wrap_lyric_line_with_offsets(&line.text, text_w);
         let total_chars = line.text.chars().count();
-        let sung_chars = if is_active {
+        let (sung_chars, sweep_frac) = if is_active {
             let swp = if state.music.karaoke.session_active {
                 state.music.karaoke.sweep_speed_pct
             } else {
                 100
             };
-            crate::ui::karaoke::compute_lyric_sung_chars(line, pos_ms, next_start, swp)
+            crate::ui::karaoke::compute_lyric_sung_chars_and_frac(line, pos_ms, next_start, swp)
         } else {
-            0
+            (0, 0.0)
         };
 
         for (ci, (cs, _ce, chunk)) in chunks.into_iter().enumerate() {
@@ -2914,48 +2931,73 @@ fn render_lyrics_view(
                 Style::default().fg(theme.text_dim)
             };
 
+            let logical_chunk = chunk.clone();
+            let shaped_chunk = crate::ui::bidi::shape_tui_line(&chunk);
             let mut spans = vec![Span::styled(prefix, pfx_style)];
-            if is_active {
-                let (sung, tip, unsung) =
-                    karaoke_chunk_parts(&chunk, cs, total_chars, sung_chars);
-                if !sung.is_empty() {
+            let (canvas_role, canvas_sweep) = if is_active {
+                if crate::ui::bidi::contains_rtl(&logical_chunk) {
                     spans.push(Span::styled(
-                        sung,
+                        shaped_chunk,
                         Style::default()
                             .fg(spotify_green)
                             .add_modifier(Modifier::BOLD),
                     ));
+                } else {
+                    let (sung, tip, unsung) =
+                        karaoke_chunk_parts(&chunk, cs, total_chars, sung_chars);
+                    if !sung.is_empty() {
+                        spans.push(Span::styled(
+                            sung,
+                            Style::default()
+                                .fg(spotify_green)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    if !tip.is_empty() {
+                        spans.push(Span::styled(
+                            tip,
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    if !unsung.is_empty() {
+                        spans.push(Span::styled(
+                            unsung,
+                            Style::default().fg(Color::Rgb(185, 195, 210)),
+                        ));
+                    }
                 }
-                if !tip.is_empty() {
-                    spans.push(Span::styled(
-                        tip,
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-                if !unsung.is_empty() {
-                    spans.push(Span::styled(
-                        unsung,
-                        Style::default().fg(Color::Rgb(185, 195, 210)),
-                    ));
-                }
+                let q_pct = if lyrics.is_timed {
+                    Some((((sweep_frac.clamp(0.0, 1.0) * 20.0).round() as u8) * 5).min(100))
+                } else {
+                    None
+                };
+                (crate::ui::rtl_canvas::RtlLyricRole::Active, q_pct)
             } else if is_past {
-                spans.push(Span::styled(chunk, Style::default().fg(theme.text_dim)));
+                spans.push(Span::styled(shaped_chunk, Style::default().fg(theme.text_dim)));
+                (crate::ui::rtl_canvas::RtlLyricRole::Past, None)
             } else if is_next {
                 spans.push(Span::styled(
-                    chunk,
+                    shaped_chunk,
                     Style::default().fg(Color::Rgb(205, 212, 224)),
                 ));
+                (crate::ui::rtl_canvas::RtlLyricRole::Next, None)
             } else {
                 spans.push(Span::styled(
-                    chunk,
+                    shaped_chunk,
                     Style::default().fg(Color::Rgb(155, 162, 175)),
                 ));
-            }
+                (crate::ui::rtl_canvas::RtlLyricRole::Future, None)
+            };
 
             visual_rows.push(LyricVisualRow {
                 spans,
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: logical_chunk,
+                    role: canvas_role,
+                    sweep_pct: canvas_sweep,
+                },
                 seek_ms: line.start_ms,
                 is_focus: is_active && !in_post_interlude && ci == 0,
             });
@@ -2977,6 +3019,11 @@ fn render_lyrics_view(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ],
+                canvas_row: crate::ui::rtl_canvas::RtlCanvasRow {
+                    text: "◈ • • •".to_string(),
+                    role: crate::ui::rtl_canvas::RtlLyricRole::Accent,
+                    sweep_pct: None,
+                },
                 seek_ms: next_start,
                 is_focus: true,
             });
@@ -3007,17 +3054,35 @@ fn render_lyrics_view(
     } else {
         body_area.width
     };
-    for (vi, vr) in visual_rows
+    let visible_slice: Vec<LyricVisualRow> = visual_rows
         .into_iter()
         .skip(state.music.lyrics_scroll)
         .take(view_h)
-        .enumerate()
-    {
+        .collect();
+    for (vi, vr) in visible_slice.iter().enumerate() {
         let r = Rect::new(body_area.x, body_area.y + vi as u16, draw_w, 1);
         if let Some(ms) = vr.seek_ms {
             state.music.hitboxes.push((r, MusicHit::SeekLyricMs(ms)));
         }
-        frame.render_widget(Paragraph::new(Line::from(vr.spans)), r);
+    }
+    let canvas_rect = Rect::new(body_area.x, body_area.y, draw_w, body_area.height);
+    let can_use_rtl_canvas = has_rtl_lyrics
+        && state.music_context_menu.is_none()
+        && state.context_menu.is_none()
+        && state.playlist_prompt.is_none()
+        && !crate::state::occluded_by_modal(canvas_rect, modal_rect);
+    let rendered_as_canvas = if can_use_rtl_canvas {
+        let canvas_rows: Vec<crate::ui::rtl_canvas::RtlCanvasRow> =
+            visible_slice.iter().map(|vr| vr.canvas_row.clone()).collect();
+        crate::ui::rtl_canvas::render_rtl_lyrics_canvas(frame, canvas_rect, &canvas_rows, false, state)
+    } else {
+        false
+    };
+    if !rendered_as_canvas {
+        for (vi, vr) in visible_slice.into_iter().enumerate() {
+            let r = Rect::new(body_area.x, body_area.y + vi as u16, draw_w, 1);
+            frame.render_widget(Paragraph::new(Line::from(vr.spans)), r);
+        }
     }
 
     if show_sb {
@@ -4066,8 +4131,10 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                     if let Some(ref tr) = inspected_track {
                         let k = tr.thumb_cache_key();
                         let u = tr.effective_thumb_url();
-                        let kind = if tr.kind == YtmItemKind::Video {
+                        let kind = if state.music.video_mode {
                             "[VID] mpv Video"
+                        } else if tr.kind == YtmItemKind::Video {
+                            "[MV] Windowless Audio"
                         } else {
                             "[TRK] Lossless Audio"
                         };
@@ -4098,8 +4165,20 @@ pub fn render_album_popup_modal(frame: &mut Frame, state: &mut AppState) {
                         let k = it.thumb_cache_key();
                         let u = it.thumb_url.clone();
                         let kind = match it.kind {
-                            YtmItemKind::Video => "[VID] mpv Video",
-                            YtmItemKind::Song => "[TRK] Song Preview",
+                            YtmItemKind::Video => {
+                                if state.music.video_mode {
+                                    "[VID] mpv Video"
+                                } else {
+                                    "[MV] Windowless Audio"
+                                }
+                            }
+                            YtmItemKind::Song => {
+                                if state.music.video_mode {
+                                    "[VID] mpv Video"
+                                } else {
+                                    "[TRK] Song Preview"
+                                }
+                            }
                             YtmItemKind::Album => "[ALB] Album",
                             YtmItemKind::Playlist => "[PLS] Playlist",
                             YtmItemKind::Artist => "[ART] Artist",
@@ -5654,5 +5733,59 @@ mod tests {
                 "pill hitbox {hit:?} at {rect:?} rendered '{cell_str}', expected '{expected_tok}'"
             );
         }
+    }
+
+    #[test]
+    fn test_audio_mode_honored_for_music_video_tracks_in_playlist() {
+        let backend = TestBackend::new(120, 32);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut st = AppState::new(crate::config::Config::default());
+        st.overlay = ActiveOverlay::MusicAlbum;
+        st.music.video_mode = false;
+        st.music.album_popup.title = "MV Playlist".to_string();
+        st.music.album_popup.browse_id = "VLPL_mv".to_string();
+        st.music.album_popup.cursor = 0;
+        st.music.album_popup.page = Some(YtmPage {
+            header_title: Some("MV Playlist".to_string()),
+            tracks: vec![YtmTrack {
+                video_id: "mv_vid_1".to_string(),
+                title: "Official Music Video Track".to_string(),
+                artist: "Test Artist".to_string(),
+                artist_browse_id: None,
+                album: None,
+                album_browse_id: None,
+                duration_text: Some("3:40".to_string()),
+                duration_secs: Some(220),
+                plays_text: None,
+                thumb_url: String::new(),
+                playlist_id: None,
+                kind: YtmItemKind::Video,
+            }],
+            ..Default::default()
+        });
+
+        // In [ Audio ] mode, even a YtmItemKind::Video playlist track should display Windowless Audio
+        term.draw(|f| render_album_popup_modal(f, &mut st)).unwrap();
+        let audio_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(audio_text.contains("[MV] Windowless Audio"));
+        assert!(!audio_text.contains("[VID] mpv Video"));
+
+        // In [ Video ] mode, it should switch to mpv Video
+        st.music.video_mode = true;
+        term.draw(|f| render_album_popup_modal(f, &mut st)).unwrap();
+        let video_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(video_text.contains("[VID] mpv Video"));
     }
 }

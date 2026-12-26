@@ -584,6 +584,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     }
 
     // 2. Setup AppState and hydrate immediately from SQLite & isolated auth vault
+    ui::bidi::set_native_terminal_shaping(
+        cfg.arabic_text_shaping == crate::config::ArabicTextShaping::NativeTerminal,
+    );
     let mut state = AppState::new(cfg.clone());
     state.debug_mode = debug_mode;
     if let Ok(cpath) = cfg.cookies_path() {
@@ -1061,6 +1064,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         // (including Kitty -> Half-Block or Konsole HD -> Half-Block).
                         if kitty_capable {
                             let _ = std::io::Write::write_all(&mut out_handle, b"\x1b_Ga=d,d=A\x1b\\");
+                            flushed_all_kitty = true;
                         }
                         force_screen_clear = true;
                     }
@@ -1084,6 +1088,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     last_konsole_viewport_key = None;
                 }
                 terminal.draw(|frame| ui::render_app(frame, &mut state))?;
+                ui::rtl_canvas::flush_kitty_rtl_lyrics(&mut out_handle, flushed_all_kitty);
             }
 
             // Atomically replace isolated Kitty image ID `999_001` (`p=1`) in-place inside
@@ -3862,15 +3867,26 @@ async fn handle_app_message(
             reload_for_video,
         } => {
             state.playlist_picker.status_msg = Some(message.clone());
-            state.show_toast(message);
+            state.show_toast(message.clone());
             spawn_refresh_user_playlists(state, tx, client);
             if ok {
-                if let Some(vid) = reload_for_video {
-                    if state.overlay == ActiveOverlay::PlaylistPicker {
-                        if let Some(v) = state.playlist_picker.video.clone() {
-                            if v.clean_id() == vid.trim_start_matches("RD") {
-                                open_playlist_picker_for_video(v, state, tx, client);
-                            }
+                // Keep YouTube Music sidebar playlists synced so newly added tracks appear right away
+                if state.music.library_page.is_some()
+                    || state
+                        .categories
+                        .get(state.active_category)
+                        .is_some_and(|(c, _)| *c == Category::Music)
+                {
+                    ensure_music_section_loaded(YtmSection::Library, true, state, tx, client);
+                }
+            }
+            if let Some(vid) = reload_for_video {
+                if state.overlay == ActiveOverlay::PlaylistPicker {
+                    if let Some(v) = state.playlist_picker.video.clone() {
+                        if v.clean_id() == vid.trim_start_matches("RD") {
+                            open_playlist_picker_for_video(v, state, tx, client);
+                            // Preserve feedback (e.g. creation confirmation or sync error) while reloading
+                            state.playlist_picker.status_msg = Some(message);
                         }
                     }
                 }
@@ -8025,7 +8041,9 @@ async fn play_music_track_at_inner(
     state.live_playback.paused = false;
     state.live_playback.is_live_stream = false;
 
-    let is_video = track.kind == YtmItemKind::Video || state.music.video_mode;
+    // Strictly honor the user's [ Audio ] / [ Video ] mode toggle: even music videos (OMV/UGC)
+    // in playlists play windowless audio-only when [ Audio ] (`video_mode == false`) is selected.
+    let is_video = state.music.video_mode && !from_karaoke;
     let want_headless = !is_video;
     let can_gapless_ipc = want_headless
         && state.config.music.gapless_audio
@@ -9284,7 +9302,10 @@ async fn handle_music_mouse_event(
                         } else {
                             "Windowless Audio mode ON"
                         });
-                        if state.music.current_track().is_some() && state.has_live_ipc() {
+                        let music_track_playing = state.music.current_track().is_some_and(|tr| {
+                            state.active_playback_video_id.as_deref() == Some(tr.video_id.as_str())
+                        });
+                        if music_track_playing {
                             play_music_track_at(
                                 state.music.queue_index,
                                 resume,
@@ -9734,7 +9755,10 @@ async fn handle_music_key_event(
             } else {
                 "Windowless Audio mode ON"
             });
-            if state.music.current_track().is_some() && state.has_live_ipc() {
+            let music_track_playing = state.music.current_track().is_some_and(|tr| {
+                state.active_playback_video_id.as_deref() == Some(tr.video_id.as_str())
+            });
+            if music_track_playing {
                 play_music_track_at(
                     state.music.queue_index,
                     resume,
@@ -10786,6 +10810,13 @@ fn open_playlist_picker_for_video(
     tx: &mpsc::Sender<AppMessage>,
     client: &reqwest::Client,
 ) {
+    let return_overlay = if state.overlay == ActiveOverlay::PlaylistPicker {
+        state.playlist_picker.return_overlay
+    } else if state.overlay == ActiveOverlay::MusicAlbum {
+        Some(ActiveOverlay::MusicAlbum)
+    } else {
+        None
+    };
     let vid_id = video.clean_id().to_string();
     state.playlist_picker = crate::state::PlaylistPickerState {
         video: Some(video),
@@ -10796,6 +10827,9 @@ fn open_playlist_picker_for_video(
         new_name_input: String::new(),
         new_privacy_idx: 0,
         status_msg: None,
+        row_hitboxes: Vec::new(),
+        new_btn_hitbox: None,
+        return_overlay,
     };
     state.overlay = ActiveOverlay::PlaylistPicker;
     state.kitty_flush_needed = true;
@@ -10803,9 +10837,15 @@ fn open_playlist_picker_for_video(
     let Some(sess) = state.auth_vault.active_account().cloned() else {
         state.playlist_picker.loading = false;
         state.playlist_picker.status_msg =
-            Some("Sign in with YouTube cookies ([L]) to manage playlists.".into());
+            Some("Sign in with YouTube cookies ([L]) so playlists sync to your phone.".into());
         return;
     };
+    if !sess.capabilities().innertube_cookies {
+        state.playlist_picker.loading = false;
+        state.playlist_picker.status_msg =
+            Some("Import YouTube cookies ([L]) so playlists sync to YouTube & your phone.".into());
+        return;
+    }
     let c = client.clone();
     let tx_p = tx.clone();
     tokio::spawn(async move {
@@ -10830,6 +10870,59 @@ fn open_playlist_picker_for_video(
             }
         }
     });
+}
+
+fn toggle_playlist_picker_item(
+    idx: usize,
+    state: &mut AppState,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    if let (Some(pl), Some(vid), Some(sess)) = (
+        state.playlist_picker.playlists.get_mut(idx),
+        state
+            .playlist_picker
+            .video
+            .as_ref()
+            .map(|v| v.clean_id().to_string()),
+        state.auth_vault.active_account().cloned(),
+    ) {
+        let add = !pl.contains_video;
+        pl.contains_video = add;
+        let pid = pl.id.clone();
+        let ptitle = pl.title.clone();
+        let c = client.clone();
+        let tx_p = tx.clone();
+        state.playlist_picker.status_msg = Some(if add {
+            format!("Syncing to \"{ptitle}\" on YouTube...")
+        } else {
+            format!("Removing from \"{ptitle}\" on YouTube...")
+        });
+        tokio::spawn(async move {
+            let (ok, msg) = match crate::api::innertube::edit_youtube_playlist(
+                &c, &sess, &pid, &vid, add,
+            )
+            .await
+            {
+                Ok(()) => (
+                    true,
+                    if add {
+                        format!("✓ Added to \"{ptitle}\" (synced to YouTube)")
+                    } else {
+                        format!("Removed from \"{ptitle}\" (synced to YouTube)")
+                    },
+                ),
+                Err(e) => (false, format!("Playlist sync failed: {e}")),
+            };
+            let _ = tx_p
+                .send(AppMessage::PlaylistActionDone {
+                    ok,
+                    message: msg,
+                    reload_for_video: if ok { None } else { Some(vid) },
+                })
+                .await;
+        });
+    }
 }
 
 fn spawn_offline_download(video: &VideoItem, state: &mut AppState, _pool: &SqlitePool, _tx: &mpsc::Sender<AppMessage>) {
@@ -11032,6 +11125,17 @@ async fn apply_settings_dropdown_pick(
                     "Video Backend (GPU API): {} (applies on next video)",
                     pref.label()
                 ));
+            }
+        }
+        HubActionId::ArabicShaping => {
+            if let Some(&mode) = crate::config::ArabicTextShaping::ALL.get(pick_idx) {
+                state.config.arabic_text_shaping = mode;
+                let _ = state.config.save();
+                ui::bidi::set_native_terminal_shaping(
+                    mode == crate::config::ArabicTextShaping::NativeTerminal,
+                );
+                state.kitty_flush_needed = true;
+                state.show_toast(format!("Arabic & RTL Shaping: {}", mode.label()));
             }
         }
         HubActionId::TerminalGraphics => {
@@ -11361,6 +11465,18 @@ async fn execute_hub_action(
             state.show_toast(format!(
                 "Video Backend (GPU API): {} (applies on next video)",
                 state.config.gpu_backend.label()
+            ));
+        }
+        HubActionId::ArabicShaping => {
+            state.config.arabic_text_shaping = state.config.arabic_text_shaping.next();
+            let _ = state.config.save();
+            ui::bidi::set_native_terminal_shaping(
+                state.config.arabic_text_shaping == crate::config::ArabicTextShaping::NativeTerminal,
+            );
+            state.kitty_flush_needed = true;
+            state.show_toast(format!(
+                "Arabic & RTL Shaping: {}",
+                state.config.arabic_text_shaping.label()
             ));
         }
         HubActionId::TerminalGraphics => {
@@ -15127,6 +15243,9 @@ async fn execute_context_menu_action(
         ContextMenuAction::ToggleWatchLater => {
             toggle_watch_later(&video, state, pool, client).await;
         }
+        ContextMenuAction::AddToPlaylist => {
+            open_playlist_picker_for_video(video, state, tx, client);
+        }
         ContextMenuAction::OpenChannel => {
             open_channel_for_video(&video, state, tx, client);
         }
@@ -15208,6 +15327,17 @@ async fn execute_music_context_action(
                 open_music_album_popup(it.title, bid, it.params, false, state, tx, client);
             }
         }
+        (MusicContextAction::AddToPlaylist, MusicContextTarget::ShelfItem(_, it)) => {
+            if let Some(vid) = it.video_id.clone() {
+                let v = VideoItem {
+                    id: vid,
+                    title: it.title.clone(),
+                    uploader: (!it.subtitle.is_empty()).then(|| it.subtitle.clone()),
+                    ..Default::default()
+                };
+                open_playlist_picker_for_video(v, state, tx, client);
+            }
+        }
         (MusicContextAction::PlayNow, MusicContextTarget::UpNextTrack(idx, _)) => {
             if idx < state.music.queue.len() {
                 play_music_track_at(idx, None, false, state, pool, tx, client).await;
@@ -15215,6 +15345,16 @@ async fn execute_music_context_action(
         }
         (MusicContextAction::AddToKaraoke, MusicContextTarget::UpNextTrack(_, tr)) => {
             karaoke_ops::send_tracks_to_karaoke(vec![tr], state, pool, tx, client).await;
+        }
+        (MusicContextAction::AddToPlaylist, MusicContextTarget::UpNextTrack(_, tr)) => {
+            let v = VideoItem {
+                id: tr.video_id.clone(),
+                title: tr.title.clone(),
+                uploader: (!tr.artist.is_empty()).then(|| tr.artist.clone()),
+                duration: tr.duration_secs,
+                ..Default::default()
+            };
+            open_playlist_picker_for_video(v, state, tx, client);
         }
         (MusicContextAction::ToggleLike, MusicContextTarget::UpNextTrack(_, tr)) => {
             toggle_music_track_like(tr.video_id, state, client);
@@ -15230,6 +15370,16 @@ async fn execute_music_context_action(
         }
         (MusicContextAction::SingNow, MusicContextTarget::KaraokeTrack(idx, _)) => {
             karaoke_ops::play_karaoke_entry_at(idx, state, pool, tx, client).await;
+        }
+        (MusicContextAction::AddToPlaylist, MusicContextTarget::KaraokeTrack(_, entry)) => {
+            let v = VideoItem {
+                id: entry.video_id.clone(),
+                title: entry.title.clone(),
+                uploader: (!entry.artist.is_empty()).then(|| entry.artist.clone()),
+                duration: entry.duration_secs,
+                ..Default::default()
+            };
+            open_playlist_picker_for_video(v, state, tx, client);
         }
         (MusicContextAction::KaraokeMoveUp, MusicContextTarget::KaraokeTrack(idx, _)) => {
             karaoke_ops::handle_karaoke_hit(KaraokeHit::MoveItemUp(idx), state, pool, tx, client).await;
@@ -15261,6 +15411,16 @@ async fn execute_music_context_action(
         }
         (MusicContextAction::AddToKaraoke, MusicContextTarget::AlbumPopupTrack(_, tr)) => {
             karaoke_ops::send_tracks_to_karaoke(vec![tr], state, pool, tx, client).await;
+        }
+        (MusicContextAction::AddToPlaylist, MusicContextTarget::AlbumPopupTrack(_, tr)) => {
+            let v = VideoItem {
+                id: tr.video_id.clone(),
+                title: tr.title.clone(),
+                uploader: (!tr.artist.is_empty()).then(|| tr.artist.clone()),
+                duration: tr.duration_secs,
+                ..Default::default()
+            };
+            open_playlist_picker_for_video(v, state, tx, client);
         }
         (MusicContextAction::ToggleLike, MusicContextTarget::AlbumPopupTrack(_, tr)) => {
             toggle_music_track_like(tr.video_id, state, client);
@@ -17023,6 +17183,77 @@ async fn handle_mouse_event(
                             return true;
                         }
                     }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if state.overlay == ActiveOverlay::PlaylistPicker {
+            let in_rect = |r: ratatui::layout::Rect| -> bool {
+                r.width > 0
+                    && r.height > 0
+                    && mouse.column >= r.x
+                    && mouse.column < r.x + r.width
+                    && mouse.row >= r.y
+                    && mouse.row < r.y + r.height
+            };
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    state.playlist_picker.cursor =
+                        state.playlist_picker.cursor.saturating_sub(1);
+                    return true;
+                }
+                MouseEventKind::ScrollDown => {
+                    let len = state.playlist_picker.playlists.len();
+                    if len > 0 {
+                        state.playlist_picker.cursor =
+                            (state.playlist_picker.cursor + 1).min(len - 1);
+                    }
+                    return true;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(&(_, pl_idx)) = state
+                        .playlist_picker
+                        .row_hitboxes
+                        .iter()
+                        .find(|(r, _)| in_rect(*r))
+                    {
+                        state.playlist_picker.creating_new = false;
+                        state.playlist_picker.cursor = pl_idx;
+                        toggle_playlist_picker_item(pl_idx, state, tx, client);
+                        return true;
+                    }
+                    if let Some(new_r) = state.playlist_picker.new_btn_hitbox {
+                        if in_rect(new_r) {
+                            state.playlist_picker.creating_new = true;
+                            return true;
+                        }
+                    }
+                    if let Some(modal) = crate::state::active_modal_rect_for(
+                        frame_area,
+                        ActiveOverlay::PlaylistPicker,
+                        state.config.modal_proportion,
+                        state.is_lite_mode(),
+                    ) {
+                        if !in_rect(modal) {
+                            state.overlay = state
+                                .playlist_picker
+                                .return_overlay
+                                .take()
+                                .unwrap_or(ActiveOverlay::None);
+                            state.kitty_flush_needed = true;
+                            return true;
+                        }
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    state.overlay = state
+                        .playlist_picker
+                        .return_overlay
+                        .take()
+                        .unwrap_or(ActiveOverlay::None);
+                    state.kitty_flush_needed = true;
+                    return true;
                 }
                 _ => {}
             }
@@ -21212,7 +21443,12 @@ async fn handle_overlay_key(
                         if title.is_empty() {
                             state.playlist_picker.status_msg =
                                 Some("Enter a playlist name first.".into());
-                        } else if let Some(sess) = state.auth_vault.active_account().cloned() {
+                        } else if let Some(sess) = state
+                            .auth_vault
+                            .active_account()
+                            .filter(|s| s.capabilities().innertube_cookies)
+                            .cloned()
+                        {
                             state.playlist_picker.creating_new = false;
                             state.playlist_picker.new_name_input.clear();
                             state.playlist_picker.status_msg =
@@ -21237,6 +21473,11 @@ async fn handle_overlay_key(
                                     })
                                     .await;
                             });
+                        } else {
+                            state.playlist_picker.creating_new = false;
+                            state.playlist_picker.status_msg = Some(
+                                "Sign in with YouTube cookies ([L]) to create playlists.".into(),
+                            );
                         }
                     }
                     _ => {}
@@ -21244,7 +21485,16 @@ async fn handle_overlay_key(
             } else {
                 match code {
                     KeyCode::Esc | KeyCode::Char('P') => {
-                        state.overlay = ActiveOverlay::None;
+                        state.overlay = state
+                            .playlist_picker
+                            .return_overlay
+                            .take()
+                            .unwrap_or(ActiveOverlay::None);
+                        state.kitty_flush_needed = true;
+                    }
+                    KeyCode::Char('L') => {
+                        state.playlist_picker.return_overlay = None;
+                        state.overlay = ActiveOverlay::Login;
                         state.kitty_flush_needed = true;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -21264,51 +21514,7 @@ async fn handle_overlay_key(
                     }
                     KeyCode::Char(' ') | KeyCode::Enter => {
                         let idx = state.playlist_picker.cursor;
-                        if let (Some(pl), Some(vid), Some(sess)) = (
-                            state.playlist_picker.playlists.get_mut(idx),
-                            state
-                                .playlist_picker
-                                .video
-                                .as_ref()
-                                .map(|v| v.clean_id().to_string()),
-                            state.auth_vault.active_account().cloned(),
-                        ) {
-                            let add = !pl.contains_video;
-                            pl.contains_video = add;
-                            let pid = pl.id.clone();
-                            let ptitle = pl.title.clone();
-                            let c = client.clone();
-                            let tx_p = tx.clone();
-                            state.playlist_picker.status_msg = Some(if add {
-                                format!("Adding to \"{ptitle}\"...")
-                            } else {
-                                format!("Removing from \"{ptitle}\"...")
-                            });
-                            tokio::spawn(async move {
-                                let (ok, msg) = match crate::api::innertube::edit_youtube_playlist(
-                                    &c, &sess, &pid, &vid, add,
-                                )
-                                .await
-                                {
-                                    Ok(()) => (
-                                        true,
-                                        if add {
-                                            format!("Added to \"{ptitle}\"")
-                                        } else {
-                                            format!("Removed from \"{ptitle}\"")
-                                        },
-                                    ),
-                                    Err(e) => (false, format!("Playlist update failed: {e}")),
-                                };
-                                let _ = tx_p
-                                    .send(AppMessage::PlaylistActionDone {
-                                        ok,
-                                        message: msg,
-                                        reload_for_video: if ok { None } else { Some(vid) },
-                                    })
-                                    .await;
-                            });
-                        }
+                        toggle_playlist_picker_item(idx, state, tx, client);
                     }
                     KeyCode::Delete | KeyCode::Backspace => {
                         let idx = state.playlist_picker.cursor;

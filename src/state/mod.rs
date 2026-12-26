@@ -251,6 +251,7 @@ pub enum ContextMenuAction {
     OpenDetail,
     ToggleContinueWatching,
     ToggleWatchLater,
+    AddToPlaylist,
     OpenChannel,
     ToggleSubscribe,
     NotInterested,
@@ -303,6 +304,7 @@ pub enum MusicContextAction {
     StartRadio,
     AddToKaraoke,
     SendAllToKaraoke,
+    AddToPlaylist,
     ToggleLike,
     OpenAlbum,
     OpenArtist,
@@ -378,6 +380,9 @@ pub struct PlaylistPickerState {
     pub new_name_input: String,
     pub new_privacy_idx: usize,
     pub status_msg: Option<String>,
+    pub row_hitboxes: Vec<(Rect, usize)>,
+    pub new_btn_hitbox: Option<Rect>,
+    pub return_overlay: Option<ActiveOverlay>,
 }
 
 impl PlaylistPickerState {

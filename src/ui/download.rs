@@ -467,9 +467,12 @@ fn render_progress_step(frame: &mut Frame, inner: ratatui::layout::Rect, state: 
     );
 }
 
-/// Interactive YouTube Playlist Picker modal (`[P]` on any video) — zero emojis, crisp TUI layout.
-pub fn render_playlist_picker_modal(frame: &mut Frame, state: &AppState) {
-    let theme = state.base_theme();
+/// Interactive YouTube / YouTube Music Playlist Picker modal (`[P]` or right-click → Add to Playlist)
+/// — synced directly with YouTube's servers so additions show up immediately on your phone.
+pub fn render_playlist_picker_modal(frame: &mut Frame, state: &mut AppState) {
+    state.playlist_picker.row_hitboxes.clear();
+    state.playlist_picker.new_btn_hitbox = None;
+    let theme = *state.base_theme();
     let area = crate::state::active_modal_rect_for(
         frame.area(),
         ActiveOverlay::PlaylistPicker,
@@ -479,7 +482,6 @@ pub fn render_playlist_picker_modal(frame: &mut Frame, state: &AppState) {
     .unwrap_or_else(|| crate::state::centered_rect(64, 62, frame.area()));
     frame.render_widget(Clear, area);
 
-    let pp = &state.playlist_picker;
     let emerald = Color::Rgb(52, 211, 153);
     let amber = Color::Rgb(251, 191, 36);
 
@@ -504,41 +506,43 @@ pub fn render_playlist_picker_modal(frame: &mut Frame, state: &AppState) {
         .direction(Direction::Vertical)
         .margin(1)
         .constraints([
-            Constraint::Length(2), // Video header
+            Constraint::Length(2), // Track / Video header
             Constraint::Min(5),    // Playlist checkboxes
             Constraint::Length(3), // Inline new playlist creator / status
             Constraint::Length(1), // Footer keybinds
         ])
         .split(inner);
 
-    let vtitle = pp
+    let vtitle = state
+        .playlist_picker
         .video
         .as_ref()
-        .map(|v| v.title.as_str())
-        .unwrap_or("Selected Video");
+        .map(|v| v.title.clone())
+        .unwrap_or_else(|| "Selected Track".to_string());
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("Video: ", Style::default().fg(theme.text_dim)),
+            Span::styled("Item: ", Style::default().fg(theme.text_dim)),
             Span::styled(
-                crate::ui::bidi::truncate_to_width(vtitle, rows[0].width.saturating_sub(8) as usize),
+                crate::ui::bidi::truncate_to_width(&vtitle, rows[0].width.saturating_sub(7) as usize),
                 Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             ),
         ])),
         rows[0],
     );
 
-    if pp.loading {
+    if state.playlist_picker.loading {
         frame.render_widget(
             Paragraph::new("Loading your YouTube playlists...")
                 .alignment(Alignment::Center)
                 .style(Style::default().fg(theme.text_dim)),
             rows[1],
         );
-    } else if pp.playlists.is_empty() {
-        let msg = pp
+    } else if state.playlist_picker.playlists.is_empty() {
+        let msg = state
+            .playlist_picker
             .status_msg
             .as_deref()
-            .unwrap_or("No playlists found — press [n] to create one or [L] to sign in.");
+            .unwrap_or("No playlists found — click [+ New Playlist] or press [n] (or [L] to sign in).");
         frame.render_widget(
             Paragraph::new(msg)
                 .alignment(Alignment::Center)
@@ -547,16 +551,32 @@ pub fn render_playlist_picker_modal(frame: &mut Frame, state: &AppState) {
             rows[1],
         );
     } else {
-        let cur = pp.cursor.min(pp.playlists.len().saturating_sub(1));
+        let cur = state
+            .playlist_picker
+            .cursor
+            .min(state.playlist_picker.playlists.len().saturating_sub(1));
         let vis_h = rows[1].height as usize;
         let scroll = if cur >= vis_h { cur + 1 - vis_h } else { 0 };
+        let creating_new = state.playlist_picker.creating_new;
         let mut lines: Vec<Line<'static>> = Vec::new();
-        for (idx, pl) in pp.playlists.iter().enumerate().skip(scroll).take(vis_h) {
-            let sel = !pp.creating_new && idx == cur;
+        for (vis_idx, (idx, pl)) in state
+            .playlist_picker
+            .playlists
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(vis_h)
+            .enumerate()
+        {
+            let sel = !creating_new && idx == cur;
             let mark = if sel { "▸ " } else { "  " };
             let box_str = if pl.contains_video { "[✓] " } else { "[ ] " };
             let priv_tag = format!("  ({})", pl.privacy.to_lowercase());
             let max_name = rows[1].width.saturating_sub(18) as usize;
+            state.playlist_picker.row_hitboxes.push((
+                ratatui::layout::Rect::new(rows[1].x, rows[1].y + vis_idx as u16, rows[1].width, 1),
+                idx,
+            ));
             lines.push(Line::from(vec![
                 Span::styled(
                     mark,
@@ -581,6 +601,9 @@ pub fn render_playlist_picker_modal(frame: &mut Frame, state: &AppState) {
         }
         frame.render_widget(Paragraph::new(lines), rows[1]);
     }
+
+    state.playlist_picker.new_btn_hitbox = Some(rows[2]);
+    let pp = &state.playlist_picker;
 
     let create_blk = Block::default()
         .title(Span::styled(
@@ -614,8 +637,20 @@ pub fn render_playlist_picker_modal(frame: &mut Frame, state: &AppState) {
             c_inner,
         );
     } else if let Some(ref st_msg) = pp.status_msg {
+        let lower = st_msg.to_lowercase();
+        let is_err = lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("sign in")
+            || lower.contains("import")
+            || lower.contains("could not")
+            || lower.contains("cannot");
+        let col = if is_err {
+            Color::Rgb(248, 113, 113)
+        } else {
+            emerald
+        };
         frame.render_widget(
-            Paragraph::new(st_msg.as_str()).style(Style::default().fg(emerald)),
+            Paragraph::new(st_msg.as_str()).style(Style::default().fg(col)),
             c_inner,
         );
     }
