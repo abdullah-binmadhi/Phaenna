@@ -1037,6 +1037,30 @@ MBTN_LEFT_DBL script-binding phaenna-chat-left-dbl
 ' script-binding phaenna-chat-toggle-replies
 F1 script-binding stats/display-stats-toggle
 L script-binding phaenna-snap-live-edge
+
+# Arabic layout equivalents (Standard & macOS Arabic so player shortcuts work without switching layout)
+ب script-binding phaenna-toggle-fullscreen
+ن cycle pause
+ت seek -10
+م seek 10
+ة cycle mute
+ؤ cycle sub-visibility
+ذ cycle sub-visibility
+ي cycle aid
+ح script-binding phaenna-toggle-pip
+ه script-binding phaenna-toggle-hud
+ل script-binding phaenna-cycle-governor
+ض quit
+٠ seek 0 absolute-percent
+١ seek 10 absolute-percent
+٢ seek 20 absolute-percent
+٣ seek 30 absolute-percent
+٤ seek 40 absolute-percent
+٥ seek 50 absolute-percent
+٦ seek 60 absolute-percent
+٧ seek 70 absolute-percent
+٨ seek 80 absolute-percent
+٩ seek 90 absolute-percent
 "#;
 
 const PHAENNA_LIVE_LUA: &str = r#"-- Phaenna Live Edge Controller: automatic drift catch-up (with DVR rewind guard) & Shift+L snap
@@ -6944,5 +6968,17 @@ mod tests {
         )
         .expect("should classify Wayland color-surface crash");
         assert!(classified.contains("Wayland color-surface conflict"));
+    }
+
+    #[test]
+    fn test_youtube_input_conf_includes_arabic_layout_bindings() {
+        assert!(YOUTUBE_INPUT_CONF.contains("f script-binding phaenna-toggle-fullscreen"));
+        assert!(YOUTUBE_INPUT_CONF.contains("ب script-binding phaenna-toggle-fullscreen"));
+        assert!(YOUTUBE_INPUT_CONF.contains("ن cycle pause"));
+        assert!(YOUTUBE_INPUT_CONF.contains("ت seek -10"));
+        assert!(YOUTUBE_INPUT_CONF.contains("م seek 10"));
+        assert!(YOUTUBE_INPUT_CONF.contains("ح script-binding phaenna-toggle-pip"));
+        assert!(YOUTUBE_INPUT_CONF.contains("ه script-binding phaenna-toggle-hud"));
+        assert!(YOUTUBE_INPUT_CONF.contains("ض quit"));
     }
 }

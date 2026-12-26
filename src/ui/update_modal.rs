@@ -1144,7 +1144,7 @@ mod tests {
 
         // Verify all 12 showcase slides and all 14 gallery pager hitboxes render cleanly.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.8.9".to_string(), default_current_release_notes());
+        st.open_post_update_welcome("v2.9.0".to_string(), default_current_release_notes());
         for (idx, expected_title, expected_label) in [
             (0, "Preview 1/12", "Connected Arabic Lyrics"),
             (1, "Preview 2/12", "Music Right-Click Add to Playlist"),

@@ -441,6 +441,9 @@ pub fn build_hypr_fullscreen_lua_script(client: &HyprClient, enable: bool) -> Op
             stmts.push(format!(
                 "hl.dispatch(hl.dsp.window.fullscreen({{ window = '{addr}', action = 'set' }}))"
             ));
+            stmts.push(format!(
+                "hl.dispatch(hl.dsp.focus({{ window = '{addr}' }}))"
+            ));
         }
     } else if client.fullscreen != 0 {
         stmts.push(format!(
@@ -983,7 +986,55 @@ pub fn build_hypr_unset_fullscreen_legacy_batch(client: &HyprClient) -> Option<S
     ))
 }
 
-/// Build batch command to focus and raise the `mpv` window cleanly to the top of the stack.
+/// Build Lua script for `hyprctl eval` on Hyprland >= 0.57 to focus and raise the `mpv` window.
+pub fn build_hypr_focus_front_lua(mpv: &HyprClient) -> Option<String> {
+    if mpv.address.is_empty() {
+        return None;
+    }
+    let addr = format!("address:{}", mpv.address);
+    Some(format!(
+        "hl.dispatch(hl.dsp.focus({{ window = '{addr}' }})); hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'top', window = '{addr}' }}))"
+    ))
+}
+
+/// Build Lua script for `hyprctl eval` on Hyprland >= 0.57 to focus a specific window by address.
+pub fn build_hypr_focus_window_lua(address: &str) -> Option<String> {
+    if address.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "hl.dispatch(hl.dsp.focus({{ window = 'address:{address}' }}))"
+    ))
+}
+
+/// Build Lua script for `hyprctl eval` on Hyprland >= 0.57 to restore a yielded terminal fullscreen/maximize.
+pub fn build_hypr_restore_fullscreen_lua(address: &str, prev_mode: i32) -> Option<String> {
+    if address.is_empty() || prev_mode == 0 {
+        return None;
+    }
+    let addr = format!("address:{address}");
+    let mode = if prev_mode == 1 {
+        "maximized"
+    } else {
+        "fullscreen"
+    };
+    Some(format!(
+        "hl.dispatch(hl.dsp.focus({{ window = '{addr}' }})); hl.dispatch(hl.dsp.window.fullscreen({{ window = '{addr}', action = 'set', mode = '{mode}' }}))"
+    ))
+}
+
+/// Build legacy `--batch` command for Hyprland < 0.57 to restore a yielded terminal fullscreen/maximize.
+pub fn build_hypr_restore_fullscreen_legacy_batch(address: &str, prev_mode: i32) -> Option<String> {
+    if address.is_empty() || prev_mode == 0 {
+        return None;
+    }
+    let arg = hypr_fullscreen_dispatcher_arg(prev_mode);
+    Some(format!(
+        "dispatch focuswindow address:{address}; dispatch fullscreen {arg}"
+    ))
+}
+
+/// Build legacy `--batch` command to focus and raise the `mpv` window cleanly to the top of the stack.
 pub fn build_hypr_focus_front_batch(mpv: &HyprClient) -> String {
     format!(
         "dispatch focuswindow address:{}; dispatch alterzorder top,address:{}; dispatch bringactivetotop",
@@ -1035,11 +1086,11 @@ pub async fn bring_player_to_front(
                     }
                 }
 
-                let focus_batch = build_hypr_focus_front_batch(&mpv);
-                let _ = tokio::process::Command::new("hyprctl")
-                    .args(["--batch", &focus_batch])
-                    .output()
-                    .await;
+                let _ = exec_hypr_script_or_batch(
+                    build_hypr_focus_front_lua(&mpv),
+                    Some(build_hypr_focus_front_batch(&mpv)),
+                )
+                .await;
 
                 let outcome = if auto_pip {
                     apply_hyprland_pip(true, corner_idx, player_pid, false).await
@@ -1117,14 +1168,11 @@ pub async fn restore_yielded_fullscreen(address: &str, prev_mode: i32) {
                     // Only restore if the terminal window still exists and is currently un-fullscreened
                     if let Some(term) = clients.iter().find(|c| c.mapped && c.address == address) {
                         if term.fullscreen == 0 {
-                            let arg = hypr_fullscreen_dispatcher_arg(prev_mode);
-                            let batch = format!(
-                                "dispatch focuswindow address:{address}; dispatch fullscreen {arg}"
-                            );
-                            let _ = tokio::process::Command::new("hyprctl")
-                                .args(["--batch", &batch])
-                                .output()
-                                .await;
+                            let _ = exec_hypr_script_or_batch(
+                                build_hypr_restore_fullscreen_lua(address, prev_mode),
+                                build_hypr_restore_fullscreen_legacy_batch(address, prev_mode),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -1418,11 +1466,11 @@ async fn apply_hypr_split_overlay_rect(
 
     if needs_two_phase {
         if let Some(ta) = term_addr {
-            let refocus = format!("dispatch focuswindow address:{ta}");
-            let _ = tokio::process::Command::new("hyprctl")
-                .args(["--batch", &refocus])
-                .output()
-                .await;
+            let _ = exec_hypr_script_or_batch(
+                build_hypr_focus_window_lua(ta),
+                Some(format!("dispatch focuswindow address:{ta}")),
+            )
+            .await;
         }
     }
     res
@@ -1734,6 +1782,24 @@ mod tests {
         assert!(fs_lua.contains("hl.dsp.window.pin({ window = 'address:0xdeadbeef', action = 'unset' })"));
         assert!(fs_lua.contains("hl.dsp.window.float({ window = 'address:0xdeadbeef', action = 'unset' })"));
         assert!(fs_lua.contains("hl.dsp.window.fullscreen({ window = 'address:0xdeadbeef', action = 'set' })"));
+        assert!(fs_lua.contains("hl.dsp.focus({ window = 'address:0xdeadbeef' })"));
+
+        let focus_front_lua = build_hypr_focus_front_lua(&pinned_c).unwrap();
+        assert!(focus_front_lua.contains("hl.dsp.focus({ window = 'address:0xdeadbeef' })"));
+        assert!(focus_front_lua.contains("hl.dsp.window.alter_zorder({ mode = 'top', window = 'address:0xdeadbeef' })"));
+
+        let restore_max_lua = build_hypr_restore_fullscreen_lua("0xaaa", 1).unwrap();
+        assert!(restore_max_lua.contains("hl.dsp.focus({ window = 'address:0xaaa' })"));
+        assert!(restore_max_lua.contains("mode = 'maximized'"));
+        let restore_fs_lua = build_hypr_restore_fullscreen_lua("0xaaa", 2).unwrap();
+        assert!(restore_fs_lua.contains("mode = 'fullscreen'"));
+        assert!(build_hypr_restore_fullscreen_lua("0xaaa", 0).is_none());
+
+        let focus_term_lua = build_hypr_focus_window_lua("0x999").unwrap();
+        assert_eq!(
+            focus_term_lua,
+            "hl.dispatch(hl.dsp.focus({ window = 'address:0x999' }))"
+        );
     }
 
     #[test]

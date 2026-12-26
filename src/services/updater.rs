@@ -194,6 +194,7 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[FIXED] v2.9.0 — Instant Fullscreen [f] & Hyprland 0.57+ Window Focus (Including Arabic Keyboards): Fixed a bug where pressing [f] after playing a video wouldn't enter fullscreen unless you hovered back and forth between Phaenna and the video window and pressed [f] multiple times. Phaenna now uses native Hyprland 0.57+ Lua window focus and raise commands so the video window immediately receives keyboard focus when launched, forwards [f] to toggle fullscreen from Home, Detail, Channel, and Studio even while the player is still starting up, and maps Arabic keyboard layout equivalents inside mpv so shortcuts like fullscreen, play/pause, seek, mute, PiP, and HUD work on the first press without switching layouts.",
     "[NEW] v2.8.9 — Connected Arabic Lyrics & Karaoke (HarfBuzz Shaping): Arabic (and mixed Arabic/English) lyrics in YouTube Music and Fullscreen Karaoke now render with properly connected cursive letters and clean right-to-left alignment instead of detached characters, while preserving live synced highlights and click-to-seek. How to use: Works automatically on Kitty-capable terminals! Customize or switch modes anytime in Settings [s] -> Arabic Text Shaping (Connected · Native Terminal · Classic Cells).",
     "[NEW] v2.8.9 — Right-Click Add to Playlist in YouTube Music & Videos (Synced with YouTube): Right-click any track, album/playlist song, Up Next item, Karaoke track, or YouTube video and pick Add to Playlist... (or press [P]) to save it directly into any of your YouTube playlists—verified with YouTube's server so tracks show up right away in the YouTube & YouTube Music apps on your phone, with automatic Music sidebar library refresh. How to use: Right-click any song in YouTube Music (or any video card) -> Add to Playlist..., then click or press [Enter] on the destination playlist.",
     "[FIXED] v2.8.9 — Strict Windowless [ Audio ] Mode for Music Videos in Playlists: Fixed a bug where tracks tagged as official or user-uploaded music videos still launched a video window even when [ Audio ] mode was selected. [ Audio ] mode now strictly plays windowless background audio across playlists, albums, and Up Next with seamless gapless switching, and toggling [ Audio ] / [ Video ] (or pressing [v]) now switches immediately even while a track is still buffering.",
@@ -1794,44 +1795,46 @@ Automated build for commit `abcdef1`: chore: release";
             ]
         );
 
-        // Verify v2.8.9 notes prepend on top of existing v2.8.8–v2.6.0 notes and repeat shoutouts exist.
+        // Verify v2.9.0 notes prepend on top of existing v2.8.9–v2.6.0 notes and repeat shoutouts exist.
         let current_notes = default_current_release_notes();
-        assert!(current_notes.len() >= 29);
-        assert!(current_notes[0].contains("v2.8.9") && current_notes[0].contains("Connected Arabic Lyrics"));
+        assert!(current_notes.len() >= 30);
+        assert!(current_notes[0].contains("v2.9.0") && current_notes[0].contains("Instant Fullscreen"));
         assert!(!current_notes[0].contains('`'));
-        assert!(current_notes[1].contains("v2.8.9") && current_notes[1].contains("Add to Playlist"));
+        assert!(current_notes[1].contains("v2.8.9") && current_notes[1].contains("Connected Arabic Lyrics"));
         assert!(!current_notes[1].contains('`'));
-        assert!(current_notes[2].contains("v2.8.9") && current_notes[2].contains("Windowless [ Audio ]"));
+        assert!(current_notes[2].contains("v2.8.9") && current_notes[2].contains("Add to Playlist"));
         assert!(!current_notes[2].contains('`'));
-        assert!(current_notes[3].contains("v2.8.8") && current_notes[3].contains("Watch History Subtabs"));
+        assert!(current_notes[3].contains("v2.8.9") && current_notes[3].contains("Windowless [ Audio ]"));
         assert!(!current_notes[3].contains('`'));
-        assert!(current_notes[4].contains("v2.8.8") && current_notes[4].contains("GPU API"));
+        assert!(current_notes[4].contains("v2.8.8") && current_notes[4].contains("Watch History Subtabs"));
         assert!(!current_notes[4].contains('`'));
-        assert!(current_notes[5].contains("v2.8.8") && current_notes[5].contains("Privacy-Safe Bug Reports"));
+        assert!(current_notes[5].contains("v2.8.8") && current_notes[5].contains("GPU API"));
         assert!(!current_notes[5].contains('`'));
-        assert!(current_notes[6].contains("v2.8.7") && current_notes[6].contains("Color-Surface"));
+        assert!(current_notes[6].contains("v2.8.8") && current_notes[6].contains("Privacy-Safe Bug Reports"));
         assert!(!current_notes[6].contains('`'));
-        assert!(current_notes[7].contains("v2.8.7") && current_notes[7].contains("OS Media Controls"));
+        assert!(current_notes[7].contains("v2.8.7") && current_notes[7].contains("Color-Surface"));
         assert!(!current_notes[7].contains('`'));
-        assert!(current_notes[8].contains("v2.8.6") && current_notes[8].contains("Debug Logs"));
+        assert!(current_notes[8].contains("v2.8.7") && current_notes[8].contains("OS Media Controls"));
         assert!(!current_notes[8].contains('`'));
-        assert!(current_notes[9].contains("v2.8.6") && current_notes[9].contains("Bug Reports Folder"));
+        assert!(current_notes[9].contains("v2.8.6") && current_notes[9].contains("Debug Logs"));
         assert!(!current_notes[9].contains('`'));
-        assert!(current_notes[10].contains("v2.8.5") && current_notes[10].contains("Timeline Hover Previews"));
+        assert!(current_notes[10].contains("v2.8.6") && current_notes[10].contains("Bug Reports Folder"));
         assert!(!current_notes[10].contains('`'));
-        assert!(current_notes[11].contains("v2.8.5") && current_notes[11].contains("Swift Mode"));
+        assert!(current_notes[11].contains("v2.8.5") && current_notes[11].contains("Timeline Hover Previews"));
         assert!(!current_notes[11].contains('`'));
-        assert!(current_notes[12].contains("v2.8.5") && current_notes[12].contains("Quality & Frame Rate") && current_notes[12].contains("4K"));
+        assert!(current_notes[12].contains("v2.8.5") && current_notes[12].contains("Swift Mode"));
         assert!(!current_notes[12].contains('`'));
-        assert!(current_notes[13].contains("v2.8.3") && current_notes[13].contains("SponsorBlock"));
+        assert!(current_notes[13].contains("v2.8.5") && current_notes[13].contains("Quality & Frame Rate") && current_notes[13].contains("4K"));
         assert!(!current_notes[13].contains('`'));
-        assert!(current_notes[14].contains("v2.8.2") && current_notes[14].contains("pacman -Syu"));
+        assert!(current_notes[14].contains("v2.8.3") && current_notes[14].contains("SponsorBlock"));
         assert!(!current_notes[14].contains('`'));
-        assert!(current_notes[15].contains("v2.8.0") && current_notes[15].contains("Instant Relaunch"));
-        assert!(current_notes[16].contains("v2.8.0") && current_notes[16].contains("AUR"));
-        assert!(current_notes[17].contains("v2.8.0") && current_notes[17].contains("Which Update Method Should I Pick?"));
-        assert!(!current_notes[17].contains('`'));
-        assert!(current_notes[18].contains("v2.8.0") && current_notes[18].contains("SHA256"));
+        assert!(current_notes[15].contains("v2.8.2") && current_notes[15].contains("pacman -Syu"));
+        assert!(!current_notes[15].contains('`'));
+        assert!(current_notes[16].contains("v2.8.0") && current_notes[16].contains("Instant Relaunch"));
+        assert!(current_notes[17].contains("v2.8.0") && current_notes[17].contains("AUR"));
+        assert!(current_notes[18].contains("v2.8.0") && current_notes[18].contains("Which Update Method Should I Pick?"));
+        assert!(!current_notes[18].contains('`'));
+        assert!(current_notes[19].contains("v2.8.0") && current_notes[19].contains("SHA256"));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.2") && n.contains("Konsole")));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.1")));
         assert!(current_notes.iter().any(|n| n.contains("Built-In Proxy & Tunnel")));

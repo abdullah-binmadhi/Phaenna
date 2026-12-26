@@ -3005,6 +3005,14 @@ impl AppState {
         self.active_playback_video_id.is_some() && self.live_playback.cmd_tx.is_some()
     }
 
+    /// True when an external visible video player window (`mpv`) is running or launching
+    /// (excluding windowless Music Audio mode and embedded in-terminal video boxes).
+    pub fn has_active_video_player(&self) -> bool {
+        (self.has_live_ipc() || self.live_playback.player_pid.is_some())
+            && self.music.active_audio_session_id != Some(self.active_session_id)
+            && !self.terminal_video.active
+    }
+
     pub fn send_player_cmd(&self, cmd: PlayerCommand) -> bool {
         if let Some(ref tx) = self.live_playback.cmd_tx {
             tx.send(cmd).is_ok()

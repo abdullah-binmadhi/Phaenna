@@ -9929,7 +9929,12 @@ fn toggle_live_fullscreen_action(
         let _ = state.config.save();
     }
     state.send_player_cmd(PlayerCommand::SetFullscreen(next));
-    spawn_linux_fullscreen_task(next, state.live_playback.player_pid, false, Some(tx.clone()));
+    spawn_linux_fullscreen_task(
+        next,
+        state.live_playback.player_pid,
+        !state.has_live_ipc(),
+        Some(tx.clone()),
+    );
 }
 
 fn toggle_live_pip_action(state: &mut AppState, tx: &tokio::sync::mpsc::Sender<AppMessage>) {
@@ -18897,8 +18902,8 @@ async fn handle_key_event(
                         open_channel_for_video(&v, state, tx, client);
                     }
                 }
-                KeyCode::Char('f') => {
-                    if state.has_live_ipc() {
+                KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Char('ب') => {
+                    if state.has_active_video_player() {
                         toggle_live_fullscreen_action(state, tx);
                         let flag = if state.live_playback.fullscreen { "ON" } else { "OFF" };
                         state.show_toast(format!("Fullscreen: {flag}"));
@@ -19009,6 +19014,13 @@ async fn handle_key_event(
                         pin_video_to_continue_watching(&v, state, pool).await;
                     }
                 }
+                KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Char('ب') => {
+                    if state.has_active_video_player() {
+                        toggle_live_fullscreen_action(state, tx);
+                        let flag = if state.live_playback.fullscreen { "ON" } else { "OFF" };
+                        state.show_toast(format!("Fullscreen: {flag}"));
+                    }
+                }
                 KeyCode::Char('q') => open_confirm_quit(state),
                 _ => {}
             }
@@ -19055,7 +19067,15 @@ async fn handle_key_event(
         KeyCode::Char('L') => {
             open_login_modal(state);
         }
-        KeyCode::Char('f') => state.overlay = ActiveOverlay::Filter,
+        KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Char('ب') => {
+            if state.has_active_video_player() {
+                toggle_live_fullscreen_action(state, tx);
+                let flag = if state.live_playback.fullscreen { "ON" } else { "OFF" };
+                state.show_toast(format!("Fullscreen: {flag}"));
+            } else if code == KeyCode::Char('f') {
+                state.overlay = ActiveOverlay::Filter;
+            }
+        }
         KeyCode::Char('p') => state.overlay = ActiveOverlay::PlayOptions,
         KeyCode::Char('A') => open_analytics(state, pool).await,
         KeyCode::Char('a') | KeyCode::Char('+') => {
@@ -20325,7 +20345,7 @@ async fn handle_overlay_key(
                 )
                 .await;
             }
-            KeyCode::Char('f') => {
+            KeyCode::Char('f') | KeyCode::Char('ب') => {
                 apply_play_options_hit(
                     PlayOptionsHit::ToggleFullscreen,
                     0,
