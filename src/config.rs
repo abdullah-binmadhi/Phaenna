@@ -3465,6 +3465,60 @@ impl ProxyConfig {
 
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
+/// Persistent GPU / Wayland backend preference for `mpv` playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GpuBackendPreference {
+    /// Auto-select best GPU API for this host (Vulkan/D3D11/Metal) with automatic Wayland surface recovery.
+    #[default]
+    Auto,
+    /// Explicitly request Vulkan (`--gpu-api=vulkan`).
+    Vulkan,
+    /// Explicitly request OpenGL (`--gpu-api=opengl`).
+    OpenGl,
+    /// Wayland-safe profile (`--force-window=yes`, `--target-colorspace-hint=no`, `--gpu-api=opengl`).
+    SafeWayland,
+}
+
+impl GpuBackendPreference {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Vulkan, Self::OpenGl, Self::SafeWayland];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Vulkan => "Vulkan",
+            Self::OpenGl => "OpenGL",
+            Self::SafeWayland => "Safe Wayland",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Vulkan => "Vulkan",
+            Self::OpenGl => "OpenGL",
+            Self::SafeWayland => "Safe WL",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Vulkan,
+            Self::Vulkan => Self::OpenGl,
+            Self::OpenGl => Self::SafeWayland,
+            Self::SafeWayland => Self::Auto,
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "Recommended · Picks best GPU backend automatically with Wayland crash recovery",
+            Self::Vulkan => "Force Vulkan (--gpu-api=vulkan) for modern GPU pipelines",
+            Self::OpenGl => "Force OpenGL (--gpu-api=opengl) if Vulkan has driver or swapchain issues",
+            Self::SafeWayland => "Hyprland/Wayland safe mode (--force-window=yes, no colorspace hint, OpenGL)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -3576,6 +3630,8 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub os_media_controls: bool,
     #[serde(default)]
+    pub gpu_backend: GpuBackendPreference,
+    #[serde(default)]
     pub proxy: ProxyConfig,
 }
 
@@ -3636,6 +3692,7 @@ impl Default for Config {
             picture: PictureConfig::default(),
             music: MusicSettingsConfig::default(),
             os_media_controls: true,
+            gpu_backend: GpuBackendPreference::default(),
             proxy: ProxyConfig::default(),
         }
     }

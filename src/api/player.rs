@@ -3,8 +3,9 @@
 use crate::api::ytdlp::SelectedStreamPair;
 use crate::config::{
     AudioChannelMode, AudioEqPreset, Config, ContentProfile, DebandTier, DubPreference,
-    GlslStageMode, GpuScalerMode, LiveStreamMode, ManualMasteringConfig, MotionMode, NetworkMode,
-    PerformanceMode, PictureGrade, PicturePreset, Player, VideoShaderMode, EQ_BAND_FREQS_HZ,
+    GlslStageMode, GpuBackendPreference, GpuScalerMode, LiveStreamMode, ManualMasteringConfig,
+    MotionMode, NetworkMode, PerformanceMode, PictureGrade, PicturePreset, Player, VideoShaderMode,
+    EQ_BAND_FREQS_HZ,
 };
 use crate::error::{AppError, Result};
 use crate::services::shaders::{
@@ -404,26 +405,115 @@ pub struct PlayOptions {
     /// do not register a duplicate MPRIS player alongside Phaenna. Phaenna's own `--script=...`
     /// flags still load normally.
     pub suppress_external_mpv_scripts: bool,
-    /// When true, uses `--force-window=yes` instead of `--force-window=immediate` as a fallback
-    /// for Wayland compositors (e.g. Hyprland + `mpv 0.42` + Vulkan) where creating an empty
-    /// pre-playback window causes `CM Surface already exists` / `VK_ERROR_SURFACE_LOST_KHR`.
-    pub defer_window_map: bool,
+    /// Graduated Wayland compatibility fallback tier for compositors (e.g. Hyprland + `mpv 0.42`
+    /// + Vulkan) where pre-playback window mapping or `wp_color_management_v1` triggers surface loss.
+    pub wayland_compat_tier: WaylandCompatTier,
+    /// Persistent user GPU API / Wayland safety preference from `Config`.
+    pub gpu_backend: GpuBackendPreference,
+    /// Explicitly pass `--target-colorspace-hint=no` (used proactively on Hyprland and on
+    /// Wayland compatibility fallback tiers to avoid `wp_color_management_v1` crashes).
+    pub disable_colorspace_hint: bool,
 }
 
-/// Detect Wayland `wp_color_management_v1` duplicate-surface disconnects (`mpv 0.42` + Vulkan
-/// on Hyprland/Wayland compositors when `--force-window=immediate` is used).
-pub fn is_wayland_color_surface_crash(stderr_text: &str) -> bool {
-    // Never treat a clean user quit or normal end-of-file as a compositor crash
-    // (Vulkan can occasionally log a benign `VK_ERROR_SURFACE_LOST_KHR` during window teardown).
-    if stderr_text.contains("Exiting... (Quit)")
-        || stderr_text.contains("Exiting... (End of file)")
-    {
-        return false;
+/// Graduated auto-recovery tiers for Wayland surface / color-management disconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum WaylandCompatTier {
+    #[default]
+    Standard,
+    /// Switches to `--force-window=yes` + `--target-colorspace-hint=no` while preserving Vulkan + `gpu-next`.
+    SafeColorSurface,
+    /// Switches to `--force-window=yes` + `--target-colorspace-hint=no` + `--gpu-api=opengl`.
+    OpenGlFallback,
+}
+
+impl WaylandCompatTier {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::SafeColorSurface => "SafeColorSurface",
+            Self::OpenGlFallback => "OpenGlFallback",
+        }
     }
+
+    pub const fn next_fallback(self) -> Option<Self> {
+        match self {
+            Self::Standard => Some(Self::SafeColorSurface),
+            Self::SafeColorSurface => Some(Self::OpenGlFallback),
+            Self::OpenGlFallback => None,
+        }
+    }
+
+    /// Compute the next automatic Wayland recovery tier respecting the user's explicit GPU backend.
+    pub const fn next_fallback_for(self, pref: GpuBackendPreference) -> Option<Self> {
+        match pref {
+            GpuBackendPreference::SafeWayland => None,
+            GpuBackendPreference::OpenGl | GpuBackendPreference::Vulkan => match self {
+                Self::Standard => Some(Self::SafeColorSurface),
+                Self::SafeColorSurface | Self::OpenGlFallback => None,
+            },
+            GpuBackendPreference::Auto => self.next_fallback(),
+        }
+    }
+}
+
+/// Returns true when the error text contains an unmistakable Wayland protocol disconnect error
+/// (never a benign window-close teardown).
+pub fn is_hard_wayland_protocol_error(stderr_text: &str) -> bool {
     stderr_text.contains("CM Surface already exists")
-        || stderr_text.contains("VK_ERROR_SURFACE_LOST_KHR")
         || (stderr_text.contains("wp_color_management_surface")
             && stderr_text.contains("already exists"))
+        || (stderr_text.contains("wl_display") && stderr_text.contains("protocol error"))
+}
+
+/// Detect whether the current Linux session is running under Hyprland.
+pub fn is_hyprland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            return true;
+        }
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .is_some_and(|d| d.to_ascii_lowercase().contains("hyprland"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Detect Wayland `wp_color_management_v1` duplicate-surface disconnects and early Vulkan
+/// swapchain surface loss (`mpv 0.42` + Vulkan on Hyprland/Wayland compositors).
+///
+/// When `elapsed_ms` is `Some(ms)` and `< 12_000`, `VK_ERROR_SURFACE_LOST_KHR` is treated as a
+/// startup compositor crash even if `mpv` prints `Exiting... (Quit)` or `Exiting... (End of file)`
+/// when the Wayland surface is destroyed.
+pub fn is_wayland_color_surface_crash_with_elapsed(
+    stderr_text: &str,
+    elapsed_ms: Option<u64>,
+) -> bool {
+    if is_hard_wayland_protocol_error(stderr_text) {
+        return true;
+    }
+
+    if !stderr_text.contains("VK_ERROR_SURFACE_LOST_KHR") {
+        return false;
+    }
+
+    // Early startup/init surface loss (< 12s): Hyprland surface teardown causes mpv's Wayland
+    // backend to close the window and print `Exiting... (Quit)` / `(End of file)`.
+    if elapsed_ms.is_some_and(|ms| ms < 12_000) {
+        return true;
+    }
+
+    // Long-running playback or unknown duration: ignore benign Vulkan teardown during clean quit/EOF.
+    !(stderr_text.contains("Exiting... (Quit)")
+        || stderr_text.contains("Exiting... (End of file)"))
+}
+
+/// Convenience wrapper for crash classification when process lifetime is unavailable.
+pub fn is_wayland_color_surface_crash(stderr_text: &str) -> bool {
+    is_wayland_color_surface_crash_with_elapsed(stderr_text, None)
 }
 
 /// Detect whether `mpv-mpris` (`mpris.so` / `mpris.lua`) is installed in standard Linux `mpv`
@@ -4629,10 +4719,25 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
         }
         f
     } else {
+        let effective_gpu_api = if opts.wayland_compat_tier == WaylandCompatTier::OpenGlFallback
+            || matches!(
+                opts.gpu_backend,
+                GpuBackendPreference::OpenGl | GpuBackendPreference::SafeWayland
+            ) {
+            if caps.has_opengl {
+                "opengl"
+            } else {
+                caps.effective_gpu_api(dev)
+            }
+        } else if opts.gpu_backend == GpuBackendPreference::Vulkan && caps.has_vulkan {
+            "vulkan"
+        } else {
+            caps.effective_gpu_api(dev)
+        };
         let mut f = vec![
             format!("hwdec={hwdec_val}"),
             format!("vo={}", caps.effective_vo()),
-            format!("gpu-api={}", caps.effective_gpu_api(dev)),
+            format!("gpu-api={effective_gpu_api}"),
             "cache=yes".to_string(),
             format!("demuxer-max-bytes={max_buf}"),
             format!("demuxer-max-back-bytes={back_buf}"),
@@ -4645,11 +4750,14 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             f.push(format!("vd-queue-max-bytes={q_bytes}"));
             f.push(format!("vd-queue-max-samples={q_samples}"));
         }
+        let wayland_safe_surface = opts.wayland_compat_tier
+            >= WaylandCompatTier::SafeColorSurface
+            || opts.gpu_backend == GpuBackendPreference::SafeWayland;
         if dev.os_label == "Linux" && dev.display_server == "Wayland" {
-            if caps.has_swapchain_depth {
+            if caps.has_swapchain_depth && effective_gpu_api != "opengl" {
                 f.push("swapchain-depth=3".to_string());
             }
-            if caps.has_wayland_content_type {
+            if caps.has_wayland_content_type && !wayland_safe_surface {
                 f.push("wayland-content-type=video".to_string());
             }
         }
@@ -5150,6 +5258,10 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
         }
     }
 
+    let want_disable_colorspace_hint = opts.disable_colorspace_hint
+        || opts.wayland_compat_tier >= WaylandCompatTier::SafeColorSurface
+        || opts.gpu_backend == GpuBackendPreference::SafeWayland;
+
     // Bypass heavy 4K GLSL shader chains in LowLatency / BalancedLive, Terminal Box, or headless audio mode.
     if allow_shaders {
         if let Some(shaders) = prepare_video_shaders_with_mastering(
@@ -5167,12 +5279,23 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             Some(eff_master),
         ) {
             let trimmed = flag.trim_start_matches("--");
+            if want_disable_colorspace_hint && trimmed.starts_with("target-colorspace-hint=") {
+                continue;
+            }
             if fused_sharp_active && trimmed.starts_with("glsl-shader-opts=") {
                 flags.push(format!("{trimmed},eq_sharp={eq_s:.2}"));
             } else {
                 flags.push(trimmed.to_string());
             }
         }
+    }
+
+    if want_disable_colorspace_hint
+        && !opts.audio_headless
+        && !is_terminal_box
+        && caps.has_target_colorspace_hint
+    {
+        flags.push("target-colorspace-hint=no".to_string());
     }
 
     if !opts.audio_headless && !opts.is_sprout {
@@ -5229,7 +5352,9 @@ pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
             "--no-input-terminal".to_string(),
             "--really-quiet".to_string(),
         ]
-    } else if opts.defer_window_map {
+    } else if opts.wayland_compat_tier >= WaylandCompatTier::SafeColorSurface
+        || opts.gpu_backend == GpuBackendPreference::SafeWayland
+    {
         // Fallback for Wayland compositors (e.g. Hyprland + mpv 0.42 + Vulkan)
         // where `--force-window=immediate` triggers `CM Surface already exists`
         // (`wp_color_management_surface_v1` duplicate surface disconnect).
@@ -5366,7 +5491,7 @@ pub fn classify_player_crash_stderr(stderr_text: &str, exit_code: Option<i32>) -
     }
     if is_wayland_color_surface_crash(stderr_text) {
         return Some(
-            "Wayland color-surface conflict (mpv + Vulkan) — switch video backend (e.g. OpenGL) in Playback Studio [p] or update Hyprland/mpv"
+            "Wayland color-surface conflict (mpv + Vulkan) — switch GPU API to OpenGL or Safe Wayland in Playback Studio [p] -> Mastering"
                 .to_string(),
         );
     }
@@ -5496,7 +5621,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -5639,7 +5766,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -5714,7 +5843,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -5807,7 +5938,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
         };
@@ -6003,7 +6136,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -6067,7 +6202,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: String::new(),
             picture: PictureGrade::default(),
@@ -6255,7 +6392,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: "Test".to_string(),
             loading_quality: "720P".to_string(),
             picture: PictureGrade::default(),
@@ -6345,7 +6484,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: "4K".to_string(),
             picture: PictureGrade::default(),
@@ -6499,7 +6640,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: "1080p".to_string(),
             picture: PictureGrade::default(),
@@ -6612,7 +6755,9 @@ mod tests {
             loading_art_dir: None,
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: String::new(),
             loading_quality: "1080p".to_string(),
             picture: PictureGrade::default(),
@@ -6702,7 +6847,9 @@ mod tests {
             loading_art_dir: Some("/tmp/phaenna-portraits".to_string()),
             loading_variant_idx: 0,
             suppress_external_mpv_scripts: false,
-            defer_window_map: false,
+            wayland_compat_tier: WaylandCompatTier::Standard,
+            gpu_backend: GpuBackendPreference::Auto,
+            disable_colorspace_hint: false,
             loading_channel: "Test".to_string(),
             loading_quality: "1080P".to_string(),
             picture: PictureGrade::default(),
@@ -6725,23 +6872,70 @@ mod tests {
             .iter()
             .any(|a| a.contains("phaenna_card_dir=/tmp/phaenna-portraits")));
 
-        opts.defer_window_map = true;
+        opts.wayland_compat_tier = WaylandCompatTier::SafeColorSurface;
         let yes_args = build_mpv_args(&opts);
         assert!(yes_args.iter().any(|a| a == "--force-window=yes"));
         assert!(!yes_args.iter().any(|a| a == "--force-window=immediate"));
         assert!(yes_args
             .iter()
             .any(|a| a.contains("phaenna_card_dir=/tmp/phaenna-portraits")));
+        assert!(!yes_args.iter().any(|a| a == "--target-colorspace-hint=auto"));
 
+        opts.wayland_compat_tier = WaylandCompatTier::OpenGlFallback;
+        let gl_args = build_mpv_args(&opts);
+        assert!(gl_args.iter().any(|a| a == "--force-window=yes"));
+        assert!(!gl_args.iter().any(|a| a == "--swapchain-depth=3"));
+        assert!(!gl_args.iter().any(|a| a == "--wayland-content-type=video"));
+        if crate::services::platform::detect_player_capabilities().has_opengl {
+            assert!(gl_args.iter().any(|a| a == "--gpu-api=opengl"));
+        }
+
+        // Respect explicit user GPU backend preferences when computing next fallback tier
+        assert_eq!(
+            WaylandCompatTier::Standard.next_fallback_for(GpuBackendPreference::Auto),
+            Some(WaylandCompatTier::SafeColorSurface)
+        );
+        assert_eq!(
+            WaylandCompatTier::SafeColorSurface.next_fallback_for(GpuBackendPreference::Auto),
+            Some(WaylandCompatTier::OpenGlFallback)
+        );
+        assert_eq!(
+            WaylandCompatTier::Standard.next_fallback_for(GpuBackendPreference::SafeWayland),
+            None
+        );
+        assert_eq!(
+            WaylandCompatTier::SafeColorSurface.next_fallback_for(GpuBackendPreference::OpenGl),
+            None
+        );
+        assert_eq!(
+            WaylandCompatTier::SafeColorSurface.next_fallback_for(GpuBackendPreference::Vulkan),
+            None
+        );
+
+        // Hard protocol errors always trigger, even if mpv prints Exiting... (Quit)
         assert!(is_wayland_color_surface_crash("wp_color_management_v1: CM Surface already exists"));
+        assert!(is_wayland_color_surface_crash(
+            "wp_color_management_v1: CM Surface already exists\nExiting... (Quit)"
+        ));
         assert!(is_wayland_color_surface_crash("[vo/gpu-next/vulkan] VK_ERROR_SURFACE_LOST_KHR"));
         assert!(is_wayland_color_surface_crash("wp_color_management_surface_v1 error: already exists"));
         assert!(!is_wayland_color_surface_crash("Exiting... (End of file)"));
-        assert!(!is_wayland_color_surface_crash(
-            "[vo/gpu-next/vulkan] VK_ERROR_SURFACE_LOST_KHR\nExiting... (Quit)"
+        // Long-running teardown ignores benign VK_ERROR_SURFACE_LOST_KHR on clean quit/EOF
+        assert!(!is_wayland_color_surface_crash_with_elapsed(
+            "[vo/gpu-next/vulkan] VK_ERROR_SURFACE_LOST_KHR\nExiting... (Quit)",
+            Some(30_000),
         ));
         assert!(!is_wayland_color_surface_crash(
             "[vo/gpu-next/vulkan] VK_ERROR_SURFACE_LOST_KHR\nExiting... (End of file)"
+        ));
+        // Early startup (< 12s) VK_ERROR_SURFACE_LOST_KHR MUST trigger even with Exiting... (Quit)/(EOF)
+        assert!(is_wayland_color_surface_crash_with_elapsed(
+            "[   1.602][e][vo/gpu-next/libplacebo] Failed acquiring swapchain image: VK_ERROR_SURFACE_LOST_KHR\nExiting... (Quit)",
+            Some(1_640),
+        ));
+        assert!(is_wayland_color_surface_crash_with_elapsed(
+            "[   1.602][e][vo/gpu-next/libplacebo] Failed acquiring swapchain image: VK_ERROR_SURFACE_LOST_KHR\nExiting... (End of file)",
+            Some(1_640),
         ));
 
         let classified = classify_player_crash_stderr(

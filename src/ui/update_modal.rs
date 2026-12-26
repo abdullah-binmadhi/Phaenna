@@ -22,6 +22,10 @@ const CYAN: Color = Color::Rgb(56, 189, 248);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const CORAL: Color = Color::Rgb(248, 113, 113);
 
+const WHATS_NEW_V2_8_8_HISTORY_SUBTABS_PNG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_8_8_history_subtabs.png");
+const WHATS_NEW_V2_8_8_GPU_API_WAYLAND_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_8_8_gpu_api_wayland.jpg");
 const WHATS_NEW_V2_8_7_OS_MEDIA_CONTROLS_JPG: &[u8] =
     include_bytes!("../../assets/whats_new_v2_8_7_os_media_controls.jpg");
 const WHATS_NEW_V2_8_5_TIMELINE_PREVIEW_JPG: &[u8] =
@@ -39,7 +43,7 @@ const WHATS_NEW_V2_6_PROXY_MANUAL_JPG: &[u8] =
 const WHATS_NEW_V2_6_MUSIC_ARTIST_JPG: &[u8] =
     include_bytes!("../../assets/whats_new_v2_6_music_artist.jpg");
 
-pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 8;
+pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 10;
 pub const UPDATE_MODAL_PREVIEW_HITBOX_COUNT: usize = UPDATE_MODAL_PREVIEW_COUNT + 2;
 
 /// Render release notes alongside a single large interactive 1–3 preview gallery when the
@@ -73,42 +77,52 @@ fn render_notes_with_previews(
 
         let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_PREVIEW_COUNT] = [
             (
-                " Preview 1/8 · Linux OS Media Controls & Now Playing ",
+                " Preview 1/10 · Watch History Subtabs (All / Videos / Shorts) ",
+                "__whats_new_v2_8_8_history_subtabs__",
+                WHATS_NEW_V2_8_8_HISTORY_SUBTABS_PNG,
+            ),
+            (
+                " Preview 2/10 · GPU API & Safe Wayland Controls ",
+                "__whats_new_v2_8_8_gpu_api_wayland__",
+                WHATS_NEW_V2_8_8_GPU_API_WAYLAND_JPG,
+            ),
+            (
+                " Preview 3/10 · Linux OS Media Controls & Now Playing ",
                 "__whats_new_v2_8_7_os_media_controls__",
                 WHATS_NEW_V2_8_7_OS_MEDIA_CONTROLS_JPG,
             ),
             (
-                " Preview 2/8 · Timeline Hover Thumbnail Preview ",
+                " Preview 4/10 · Timeline Hover Thumbnail Preview ",
                 "__whats_new_v2_8_5_timeline_preview__",
                 WHATS_NEW_V2_8_5_TIMELINE_PREVIEW_JPG,
             ),
             (
-                " Preview 3/8 · In-Player Quality & Frame Rate Menu ",
+                " Preview 5/10 · In-Player Quality & Frame Rate Menu ",
                 "__whats_new_v2_8_5_mpv_quality_menu__",
                 WHATS_NEW_V2_8_5_MPV_QUALITY_MENU_PNG,
             ),
             (
-                " Preview 4/8 · Swift Mode (Instant-Start Preset) ",
+                " Preview 6/10 · Swift Mode (Instant-Start Preset) ",
                 "__whats_new_v2_8_5_swift_mode__",
                 WHATS_NEW_V2_8_5_SWIFT_MODE_JPG,
             ),
             (
-                " Preview 5/8 · Terminal Graphics & Konsole HD ",
+                " Preview 7/10 · Terminal Graphics & Konsole HD ",
                 "__whats_new_v2_7_2_terminal_graphics__",
                 WHATS_NEW_V2_7_2_TERMINAL_GRAPHICS_JPG,
             ),
             (
-                " Preview 6/8 · One-Click Proxy Setup ",
+                " Preview 8/10 · One-Click Proxy Setup ",
                 "__whats_new_v2_6_proxy_quick__",
                 WHATS_NEW_V2_6_PROXY_QUICK_JPG,
             ),
             (
-                " Preview 7/8 · Pro Manual Proxy Controls ",
+                " Preview 9/10 · Pro Manual Proxy Controls ",
                 "__whats_new_v2_6_proxy_manual__",
                 WHATS_NEW_V2_6_PROXY_MANUAL_JPG,
             ),
             (
-                " Preview 8/8 · Music Artist Pages & Filters ",
+                " Preview 10/10 · Music Artist Pages & Filters ",
                 "__whats_new_v2_6_music_artist__",
                 WHATS_NEW_V2_6_MUSIC_ARTIST_JPG,
             ),
@@ -179,8 +193,9 @@ fn render_notes_with_previews(
             if idx == 5 { "[6]" } else { " 6 " },
             if idx == 6 { "[7]" } else { " 7 " },
             if idx == 7 { "[8]" } else { " 8 " },
+            if idx == 8 { "[9]" } else { " 9 " },
+            if idx == 9 { "[10]" } else { " 10 " },
         ];
-        let gap: u16 = 1;
         let parts: [&str; UPDATE_MODAL_PREVIEW_HITBOX_COUNT] = [
             prev_lbl,
             num_lbls[0],
@@ -191,14 +206,21 @@ fn render_notes_with_previews(
             num_lbls[5],
             num_lbls[6],
             num_lbls[7],
+            num_lbls[8],
+            num_lbls[9],
             next_lbl,
         ];
         let last_part_idx = parts.len() - 1;
-        let total_w: u16 = parts
+        let labels_w: u16 = parts
             .iter()
             .map(|s| s.chars().count() as u16)
-            .sum::<u16>()
-            + gap * (last_part_idx as u16);
+            .sum::<u16>();
+        let gap: u16 = if labels_w + (last_part_idx as u16) <= pager_area.width {
+            1
+        } else {
+            0
+        };
+        let total_w: u16 = labels_w + gap * (last_part_idx as u16);
         let start_x = pager_area.x + pager_area.width.saturating_sub(total_w) / 2;
         let mut cx = start_x;
         let py = pager_area.y;
@@ -218,7 +240,7 @@ fn render_notes_with_previews(
                 Style::default().fg(Color::Rgb(150, 155, 175))
             };
             spans.push(Span::styled((*lbl).to_string(), style));
-            if i < last_part_idx {
+            if gap > 0 && i < last_part_idx {
                 spans.push(Span::raw(" "));
             }
         }
@@ -233,7 +255,7 @@ fn render_notes_with_previews(
             let hint_row = Rect::new(pager_area.x, py.saturating_add(1), pager_area.width, 1);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    "Press ← / → or click 1–7 to flip previews",
+                    format!("Press ← / → or click 1–{UPDATE_MODAL_PREVIEW_COUNT} to flip previews"),
                     Style::default().fg(Color::Rgb(130, 138, 160)),
                 )))
                 .alignment(Alignment::Center),
@@ -1084,18 +1106,20 @@ mod tests {
         assert!(shout_scrolled.contains("Ba77yogurt"));
         assert!(shout_scrolled.contains("Budget_Confection498"));
 
-        // Verify all 8 showcase slides and all 10 gallery pager hitboxes render cleanly.
+        // Verify all 10 showcase slides and all 12 gallery pager hitboxes render cleanly.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.8.7".to_string(), default_current_release_notes());
+        st.open_post_update_welcome("v2.8.8".to_string(), default_current_release_notes());
         for (idx, expected_title, expected_label) in [
-            (0, "Preview 1/8", "Linux OS Media Controls"),
-            (1, "Preview 2/8", "Timeline Hover"),
-            (2, "Preview 3/8", "In-Player Quality"),
-            (3, "Preview 4/8", "Swift Mode"),
-            (4, "Preview 5/8", "Terminal Graphics"),
-            (5, "Preview 6/8", "One-Click Proxy Setup"),
-            (6, "Preview 7/8", "Pro Manual Proxy Controls"),
-            (7, "Preview 8/8", "Music Artist Pages & Filters"),
+            (0, "Preview 1/10", "Watch History Subtabs"),
+            (1, "Preview 2/10", "GPU API & Safe Wayland"),
+            (2, "Preview 3/10", "Linux OS Media Controls"),
+            (3, "Preview 4/10", "Timeline Hover"),
+            (4, "Preview 5/10", "In-Player Quality"),
+            (5, "Preview 6/10", "Swift Mode"),
+            (6, "Preview 7/10", "Terminal Graphics"),
+            (7, "Preview 8/10", "One-Click Proxy Setup"),
+            (8, "Preview 9/10", "Pro Manual Proxy Controls"),
+            (9, "Preview 10/10", "Music Artist Pages & Filters"),
         ] {
             st.update_modal_preview_idx = idx;
             term.draw(|f| render_update_modal(f, &mut st)).unwrap();
@@ -1104,7 +1128,7 @@ mod tests {
             assert!(text.contains(expected_label), "missing {expected_label}");
             assert!(
                 st.update_modal_preview_hitboxes.iter().all(|h| h.is_some()),
-                "all 10 gallery pager hitboxes should be populated"
+                "all 12 gallery pager hitboxes should be populated"
             );
         }
 
@@ -1119,8 +1143,8 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mac_text.contains("Preview 1/8"));
-        assert!(mac_text.contains("Linux OS Media Controls"));
+        assert!(mac_text.contains("Preview 1/10"));
+        assert!(mac_text.contains("Watch History Subtabs"));
 
         // Verify externally managed channels show their native package-manager command and ModePicker dismissal opens queued update modal.
         let mut aur_info = info.clone();
@@ -1196,7 +1220,7 @@ mod tests {
                 st.update_modal_preview_idx = slide_idx;
                 term.draw(|f| render_update_modal(f, &mut st)).unwrap();
                 let buf = term.backend().buffer();
-                let expected = ["◀", "1", "2", "3", "4", "5", "6", "7", "8", "▶"];
+                let expected = ["◀", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "▶"];
                 for (hb_i, needle) in expected.iter().enumerate() {
                     let hb = st.update_modal_preview_hitboxes[hb_i]
                         .unwrap_or_else(|| panic!("missing hitbox {hb_i} at {tw}x{th}"));

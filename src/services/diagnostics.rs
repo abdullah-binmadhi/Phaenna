@@ -22,6 +22,205 @@ struct LogState {
 
 static LOGGER: OnceLock<Mutex<LogState>> = OnceLock::new();
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+static LAST_PLAYBACK: OnceLock<Mutex<Option<LastPlaybackSnapshot>>> = OnceLock::new();
+
+/// Privacy-safe structured telemetry for the most recent `mpv` playback attempt.
+#[derive(Debug, Clone)]
+pub struct LastPlaybackSnapshot {
+    pub session_id: u64,
+    pub launched_at: String,
+    pub source_kind: String,
+    pub mode: String,
+    pub vo: String,
+    pub gpu_api: String,
+    pub hwdec: String,
+    pub wayland_tier: String,
+    pub gpu_backend_pref: String,
+    pub key_flags: Vec<String>,
+    pub redacted_mpv_args: Vec<String>,
+    pub exited: bool,
+    pub exit_code: Option<i32>,
+    pub lifetime_ms: Option<u64>,
+    pub exit_reason: Option<String>,
+    pub fallback_transitions: Vec<String>,
+    pub pending_fallback_retry: bool,
+}
+
+/// Sanitize a single `mpv` CLI argument for diagnostic capture (strips media titles, URLs,
+/// local paths, cookies, proxies, and personal channel names while preserving technical flags).
+pub fn sanitize_mpv_arg_for_diagnostics(arg: &str, is_target: bool) -> String {
+    if is_target {
+        if arg.contains("youtube.com") || arg.contains("youtu.be") {
+            return "<youtube-watch-url>".to_string();
+        }
+        if arg.starts_with("http://") || arg.starts_with("https://") {
+            return "<direct-stream-url>".to_string();
+        }
+        return "<local-media-path>".to_string();
+    }
+    if arg.starts_with("--force-media-title=") {
+        return "--force-media-title=<redacted-title>".to_string();
+    }
+    if arg.starts_with("--http-proxy=") {
+        return "--http-proxy=<redacted-proxy>".to_string();
+    }
+    if arg.starts_with("--sub-file=") {
+        return "--sub-file=<redacted-sub-path>".to_string();
+    }
+    if arg.starts_with("--input-ipc-server=") {
+        return "--input-ipc-server=<ipc-socket>".to_string();
+    }
+    if arg.starts_with("--ytdl-raw-options-append=cookies=") {
+        return "--ytdl-raw-options-append=cookies=<redacted>".to_string();
+    }
+    if arg.starts_with("--ytdl-raw-options-append=proxy=") {
+        return "--ytdl-raw-options-append=proxy=<redacted-proxy>".to_string();
+    }
+    if let Some(opts_body) = arg.strip_prefix("--script-opts=") {
+        let cleaned_parts: Vec<String> = opts_body
+            .split(',')
+            .map(|part| {
+                if part.starts_with("phaenna_title=") {
+                    "phaenna_title=<redacted>".to_string()
+                } else if part.starts_with("phaenna_channel=") {
+                    "phaenna_channel=<redacted>".to_string()
+                } else {
+                    scrub_sensitive_text(part)
+                }
+            })
+            .collect();
+        return format!("--script-opts={}", cleaned_parts.join(","));
+    }
+    scrub_sensitive_text(arg)
+}
+
+/// Extract high-signal video/window/sync flags from a full `mpv` argv list.
+fn extract_key_mpv_flags(redacted_args: &[String]) -> Vec<String> {
+    const PREFIXES: [&str; 10] = [
+        "--force-window=",
+        "--vo=",
+        "--gpu-api=",
+        "--hwdec=",
+        "--target-colorspace-hint=",
+        "--swapchain-depth=",
+        "--wayland-content-type=",
+        "--video-sync=",
+        "--interpolation=",
+        "--load-scripts=",
+    ];
+    redacted_args
+        .iter()
+        .filter(|a| PREFIXES.iter().any(|p| a.starts_with(p)))
+        .cloned()
+        .collect()
+}
+
+/// Extract the final `Exiting... (...)` line from `mpv` output if present.
+pub fn extract_mpv_exit_reason(text: &str) -> Option<String> {
+    text.lines()
+        .rev()
+        .find_map(|line| {
+            let idx = line.find("Exiting... (")?;
+            Some(line[idx..].trim().to_string())
+        })
+}
+
+/// Record a freshly launched `mpv` session's redacted arguments and playback profile.
+/// Automatically preserves `fallback_transitions` across a pending Wayland fallback retry
+/// while clearing stale transitions on fresh user-initiated launches.
+#[allow(clippy::too_many_arguments)]
+pub fn record_playback_launch(
+    session_id: u64,
+    source_kind: &str,
+    mode: &str,
+    vo: &str,
+    gpu_api: &str,
+    hwdec: &str,
+    wayland_tier: &str,
+    gpu_backend_pref: &str,
+    raw_mpv_args: &[String],
+) {
+    let len = raw_mpv_args.len();
+    let redacted_mpv_args: Vec<String> = raw_mpv_args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| sanitize_mpv_arg_for_diagnostics(a, i + 1 == len))
+        .collect();
+    let key_flags = extract_key_mpv_flags(&redacted_mpv_args);
+
+    let lock = LAST_PLAYBACK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        let prev_transitions = guard
+            .as_ref()
+            .filter(|p| p.pending_fallback_retry)
+            .map(|p| p.fallback_transitions.clone())
+            .unwrap_or_default();
+        *guard = Some(LastPlaybackSnapshot {
+            session_id,
+            launched_at: utc_timestamp_log(),
+            source_kind: source_kind.to_string(),
+            mode: mode.to_string(),
+            vo: vo.to_string(),
+            gpu_api: gpu_api.to_string(),
+            hwdec: hwdec.to_string(),
+            wayland_tier: wayland_tier.to_string(),
+            gpu_backend_pref: gpu_backend_pref.to_string(),
+            key_flags,
+            redacted_mpv_args,
+            exited: false,
+            exit_code: None,
+            lifetime_ms: None,
+            exit_reason: None,
+            fallback_transitions: prev_transitions,
+            pending_fallback_retry: false,
+        });
+    }
+}
+
+/// Record a Wayland auto-recovery fallback transition for inclusion in bug reports.
+pub fn record_playback_fallback(transition: &str) {
+    let lock = LAST_PLAYBACK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(ref mut snap) = *guard {
+            if snap.fallback_transitions.len() < 8 {
+                snap.fallback_transitions.push(transition.to_string());
+            }
+            snap.pending_fallback_retry = true;
+        }
+    }
+}
+
+/// Record exit code, lifetime, and `Exiting... (...)` reason when `mpv` terminates,
+/// ignoring stale exits from superseded playback sessions.
+pub fn record_playback_exit(
+    session_id: u64,
+    exit_code: Option<i32>,
+    lifetime_ms: u64,
+    combined_output: &str,
+) {
+    let reason = extract_mpv_exit_reason(combined_output);
+    let lock = LAST_PLAYBACK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(ref mut snap) = *guard {
+            if snap.session_id == session_id {
+                snap.exited = true;
+                snap.exit_code = exit_code;
+                snap.lifetime_ms = Some(lifetime_ms);
+                if reason.is_some() {
+                    snap.exit_reason = reason;
+                }
+            }
+        }
+    }
+}
+
+/// Snapshot the most recent playback telemetry (if any playback occurred this session).
+pub fn snapshot_last_playback() -> Option<LastPlaybackSnapshot> {
+    LAST_PLAYBACK
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|g| g.clone())
+}
 
 #[derive(Debug, Clone)]
 pub struct BugReportExport {
@@ -504,8 +703,144 @@ fn redact_emails(line: &str) -> String {
     out
 }
 
-/// Automatically strip cookies, OAuth tokens, auth headers, proxy credentials,
-/// emails, sensitive CLI flags, and the user's home directory path from any text.
+fn redact_media_titles_and_params(line: &str) -> String {
+    let mut out = line.to_string();
+    // 1. Redact media titles & channel names in mpv flags / script-opts (including multi-word titles)
+    for key in ["force-media-title=", "phaenna_title=", "phaenna_channel="] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(key) {
+            let val_start = search_from + rel + key.len();
+            let rest = &out[val_start..];
+            let next_cli_flag = rest.find(" --");
+            let delim = if key == "force-media-title=" {
+                rest.find(['\r', '\n'])
+            } else {
+                rest.find(|c: char| matches!(c, ',' | '"' | '\'' | '\r' | '\n'))
+            };
+            let end_offset = match (next_cli_flag, delim) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => rest.len(),
+            };
+            let placeholder = if key == "force-media-title=" {
+                "<redacted-title>"
+            } else {
+                "<redacted>"
+            };
+            if end_offset > 0 && &rest[..end_offset] != placeholder {
+                out.replace_range(val_start..val_start + end_offset, placeholder);
+                search_from = val_start + placeholder.len();
+            } else {
+                search_from = val_start + end_offset;
+            }
+        }
+    }
+
+    // 2. Redact sensitive YouTube / CDN query parameters (PO tokens, signatures, API keys)
+    for prefix in ["?", "&", "%3F", "%26"] {
+        for param in ["pot=", "sig=", "lsig=", "visitor_data=", "key=", "token=", "s="] {
+            let needle = format!("{prefix}{param}");
+            let mut search_from = 0;
+            while let Some(rel) = out[search_from..].find(&needle) {
+                let val_start = search_from + rel + needle.len();
+                let rest = &out[val_start..];
+                let val_len = rest
+                    .find(|c: char| {
+                        matches!(
+                            c,
+                            '&' | '%' | ' ' | '"' | '\'' | ')' | ';' | ',' | '\r' | '\n'
+                        )
+                    })
+                    .unwrap_or(rest.len());
+                if val_len > 0 && &rest[..val_len] != "<redacted>" {
+                    out.replace_range(val_start..val_start + val_len, "<redacted>");
+                    search_from = val_start + "<redacted>".len();
+                } else {
+                    search_from = val_start + val_len;
+                }
+            }
+        }
+    }
+
+    // 3. Redact Hyprland instance signature if leaked into logs
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        let trimmed = sig.trim();
+        if trimmed.len() >= 8 {
+            out = out.replace(trimmed, "<redacted-hypr-sig>");
+        }
+    }
+    out
+}
+
+/// Redact non-loopback IPv4 literals while preserving loopback (`127.0.0.1`, `0.0.0.0`)
+/// and semantic/date versions (which only have 3 components or a leading `v`).
+fn redact_non_loopback_ips(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'.'
+                    || bytes[i - 1] == b'_');
+            if prev_ok {
+                let start = i;
+                let mut pos = i;
+                let mut octets = [0u16; 4];
+                let mut count = 0usize;
+                let mut valid = true;
+                while count < 4 {
+                    let num_start = pos;
+                    let mut val: u16 = 0;
+                    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                        val = val.saturating_mul(10).saturating_add((bytes[pos] - b'0') as u16);
+                        pos += 1;
+                    }
+                    let digits = pos - num_start;
+                    if digits == 0 || digits > 3 || val > 255 {
+                        valid = false;
+                        break;
+                    }
+                    octets[count] = val;
+                    count += 1;
+                    if count < 4 {
+                        if pos < bytes.len() && bytes[pos] == b'.' {
+                            pos += 1;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                let next_ok = pos == bytes.len()
+                    || !(bytes[pos].is_ascii_alphanumeric()
+                        || bytes[pos] == b'.'
+                        || bytes[pos] == b'_');
+                if valid && count == 4 && next_ok {
+                    let candidate = &line[start..pos];
+                    let is_loopback_or_zero = candidate == "127.0.0.1" || candidate == "0.0.0.0";
+                    if is_loopback_or_zero {
+                        out.push_str(candidate);
+                    } else {
+                        out.push_str("<redacted-ip>");
+                    }
+                    i = pos;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Automatically strip cookies, OAuth/PO tokens, auth headers, proxy credentials,
+/// emails, non-loopback IPs, media titles, Hyprland signatures, sensitive CLI flags,
+/// and the user's home directory path from any text.
 pub fn scrub_sensitive_text(input: &str) -> String {
     let home_scrubbed = scrub_home_dir(input);
     let mut lines = Vec::new();
@@ -520,8 +855,10 @@ pub fn scrub_sensitive_text(input: &str) -> String {
         let step4 = redact_kv_secrets(&step3);
         let step5 = redact_url_credentials(&step4);
         let step6 = redact_ip_query_params(&step5);
-        let step7 = redact_emails(&step6);
-        lines.push(step7);
+        let step7 = redact_media_titles_and_params(&step6);
+        let step8 = redact_non_loopback_ips(&step7);
+        let step9 = redact_emails(&step8);
+        lines.push(step9);
     }
     let mut joined = lines.join("\n");
     if input.ends_with('\n') {
@@ -547,6 +884,67 @@ fn read_tail_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
         }
     }
     Some(buf)
+}
+
+/// Read up to the first `max_lines` lines from a log file (bounded to 128 KB).
+pub fn read_log_head(path: &Path, max_lines: usize) -> Vec<String> {
+    use std::io::Read;
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    if file.take(128 * 1024).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    text.lines().take(max_lines).map(|s| s.to_string()).collect()
+}
+
+/// Normalize leading mpv (`[   1.602]`) or UTC (`[2026-12-26 18:21:46Z]`) timestamp prefixes
+/// so consecutive duplicate error lines can be collapsed cleanly into `<line> (xN)`.
+fn strip_leading_log_timestamp(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            let inside = rest[..close].trim();
+            let looks_like_mpv_secs = !inside.is_empty()
+                && inside
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.' || c == ' ');
+            let looks_like_utc = inside.ends_with('Z') && inside.contains('-') && inside.contains(':');
+            if looks_like_mpv_secs || looks_like_utc {
+                return rest[close + 1..].trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
+/// Collapse consecutive duplicate log messages (ignoring leading timestamps) into `<line> (xN)`.
+pub fn dedupe_consecutive_log_lines(lines: &[String]) -> Vec<String> {
+    let mut out: Vec<(String, String, usize)> = Vec::new();
+    for line in lines {
+        let key = strip_leading_log_timestamp(line).to_string();
+        if let Some(last) = out.last_mut() {
+            if last.1 == key {
+                last.2 += 1;
+                continue;
+            }
+        }
+        out.push((line.clone(), key, 1));
+    }
+    out.into_iter()
+        .map(|(first, _, count)| {
+            if count > 1 {
+                format!("{first} (x{count})")
+            } else {
+                first
+            }
+        })
+        .collect()
 }
 
 /// Read up to the last `max_lines` lines from a log file using bounded tail I/O
@@ -645,9 +1043,62 @@ fn build_bug_report_from_paths(
         }
     }
 
-    let app_tail = read_log_tail(app_log, 150);
+    let last_playback = snapshot_last_playback();
+    if let Some(ref snap) = last_playback {
+        let _ = writeln!(report);
+        let _ = writeln!(report, "=== Last Playback Snapshot ===");
+        let _ = writeln!(report, "Launched     : {}", snap.launched_at);
+        let _ = writeln!(
+            report,
+            "Source       : {} · Mode={} · VO={} · GPU-API={} · HWDEC={}",
+            snap.source_kind, snap.mode, snap.vo, snap.gpu_api, snap.hwdec
+        );
+        let _ = writeln!(
+            report,
+            "Wayland/GPU  : Tier={} · ConfigPref={}",
+            snap.wayland_tier, snap.gpu_backend_pref
+        );
+        if snap.exited {
+            let life = snap
+                .lifetime_ms
+                .map(|ms| format!("{:.2}s", ms as f64 / 1000.0))
+                .unwrap_or_else(|| "unknown".to_string());
+            let code = snap
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal/none".to_string());
+            let reason = snap.exit_reason.as_deref().unwrap_or("none");
+            let _ = writeln!(
+                report,
+                "Exit Status  : code={code} · lifetime={life} · reason={reason}"
+            );
+        } else {
+            let _ = writeln!(report, "Exit Status  : still running or no exit recorded yet");
+        }
+        if !snap.fallback_transitions.is_empty() {
+            let _ = writeln!(
+                report,
+                "Fallbacks    : {}",
+                snap.fallback_transitions.join(", ")
+            );
+        }
+        if !snap.key_flags.is_empty() {
+            let _ = writeln!(report, "Key Flags    : {}", snap.key_flags.join(" "));
+        }
+        let _ = writeln!(
+            report,
+            "Redacted Cmd : mpv {}",
+            snap.redacted_mpv_args.join(" ")
+        );
+    }
+
+    let app_tail = read_log_tail(app_log, 250);
     let _ = writeln!(report);
-    let _ = writeln!(report, "=== Recent App Log (phaenna.log, last {} lines) ===", app_tail.len());
+    let _ = writeln!(
+        report,
+        "=== Recent App Log (phaenna.log, last {} lines) ===",
+        app_tail.len()
+    );
     if app_tail.is_empty() {
         let _ = writeln!(report, "(no phaenna.log entries yet)");
     } else {
@@ -656,9 +1107,25 @@ fn build_bug_report_from_paths(
         }
     }
 
-    let mpv_tail = read_log_tail(mpv_log, 150);
+    let mpv_head = read_log_head(mpv_log, 60);
+    let mpv_tail = read_log_tail(mpv_log, 200);
     let _ = writeln!(report);
-    let _ = writeln!(report, "=== Recent Player Log (mpv-last.log, last {} lines) ===", mpv_tail.len());
+    if !mpv_head.is_empty() && mpv_tail.len() >= 200 {
+        let _ = writeln!(
+            report,
+            "=== Player Startup Log (mpv-last.log, first {} lines) ===",
+            mpv_head.len()
+        );
+        for l in &mpv_head {
+            let _ = writeln!(report, "{l}");
+        }
+        let _ = writeln!(report);
+    }
+    let _ = writeln!(
+        report,
+        "=== Recent Player Log (mpv-last.log, last {} lines) ===",
+        mpv_tail.len()
+    );
     if mpv_tail.is_empty() {
         let _ = writeln!(report, "(no mpv-last.log entries yet)");
     } else {
@@ -690,20 +1157,35 @@ fn build_bug_report_from_paths(
 
     let display_path = scrub_home_dir(&report_path.display().to_string());
 
-    // Build compact issue body prioritizing WARN/ERROR/PANIC lines, falling back to latest tail.
-    let mut highlight: Vec<String> = app_tail
+    // Build compact issue body prioritizing WARN/ERROR/PANIC + playback lifecycle events,
+    // collapsing consecutive duplicates so repetitive errors never crowd out root cause.
+    let raw_highlight: Vec<String> = app_tail
         .iter()
-        .chain(mpv_tail.iter())
         .filter(|l| {
             l.contains("[ERROR]")
                 || l.contains("[WARN]")
                 || l.contains("[PANIC]")
+                || l.contains("[PLAY]")
+                || l.contains("[MPV]")
                 || l.contains("error while loading shared libraries")
                 || l.contains("ERROR:")
                 || l.contains("Failed")
         })
+        .chain(mpv_tail.iter().filter(|l| {
+            l.contains("[e][")
+                || l.contains("[f][")
+                || l.contains("[ERROR]")
+                || l.contains("[WARN]")
+                || l.contains("ERROR:")
+                || l.contains("Failed")
+                || l.contains("Exiting... (")
+                || l.contains("CM Surface already exists")
+                || l.contains("VK_ERROR_SURFACE_LOST_KHR")
+                || l.contains("error while loading shared libraries")
+        }))
         .cloned()
         .collect();
+    let mut highlight = dedupe_consecutive_log_lines(&raw_highlight);
     if highlight.is_empty() {
         highlight = app_tail.iter().rev().take(20).rev().cloned().collect();
     }
@@ -725,12 +1207,48 @@ fn build_bug_report_from_paths(
             let _ = writeln!(summary_head, "\n**Playback:** {}", rt.trim());
         }
     }
+    if let Some(ref snap) = last_playback {
+        let _ = writeln!(summary_head);
+        let _ = writeln!(summary_head, "### Last Playback Attempt");
+        let _ = writeln!(summary_head, "```text");
+        if snap.exited {
+            let life = snap
+                .lifetime_ms
+                .map(|ms| format!("{:.2}s", ms as f64 / 1000.0))
+                .unwrap_or_else(|| "unknown".to_string());
+            let code = snap
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal/none".to_string());
+            let reason = snap.exit_reason.as_deref().unwrap_or("none");
+            let _ = writeln!(
+                summary_head,
+                "Status   : Exited (code={code}, lifetime={life}, reason={reason})"
+            );
+        } else {
+            let _ = writeln!(summary_head, "Status   : Active / Running");
+        }
+        let fb = if snap.fallback_transitions.is_empty() {
+            "none".to_string()
+        } else {
+            snap.fallback_transitions.join(", ")
+        };
+        let _ = writeln!(
+            summary_head,
+            "Source   : {} · Tier={} · GPU-Pref={} · Fallbacks={}",
+            snap.source_kind, snap.wayland_tier, snap.gpu_backend_pref, fb
+        );
+        if !snap.key_flags.is_empty() {
+            let _ = writeln!(summary_head, "Key Flags: {}", snap.key_flags.join(" "));
+        }
+        let _ = writeln!(summary_head, "```");
+    }
     let _ = writeln!(summary_head);
-    let _ = writeln!(summary_head, "### Recent Errors / Events");
+    let _ = writeln!(summary_head, "### Recent Timeline & Errors");
     let _ = writeln!(summary_head, "```text");
 
     let summary_foot = format!(
-        "```\n\n> Full privacy-scrubbed log saved to `{display_path}` — please drag and drop that file here. (Cookies, OAuth tokens, emails, proxy passwords, stream IPs, and your home path were automatically removed.)\n"
+        "```\n\n> Full privacy-scrubbed log saved to `{display_path}` — please drag and drop that file here. (Cookies, OAuth/PO tokens, emails, proxy passwords, IPs, media titles, and your home path were automatically removed.)\n"
     );
 
     let scrubbed_head = scrub_sensitive_text(&summary_head);
@@ -1038,5 +1556,132 @@ https://rr1.googlevideo.com/videoplayback?expire=1&ip=203.0.113.42&id=1
         assert!(dir.path().join("phaenna-bug-report-20261222-000003.txt").exists());
         assert!(dir.path().join("phaenna-bug-report-20261222-000012.txt").exists());
         assert!(keep_other.exists());
+    }
+
+    #[test]
+    fn test_scrub_v2_redacts_titles_po_tokens_and_ips_while_preserving_versions() {
+        let raw = "\
+mpv v0.42.0 yt-dlp 2026.12.12 kernel 6.12.5
+mpv --force-media-title=My Private Family Video 2026 --vo=gpu-next
+--script-opts=phaenna_title=Secret Multi Word Title,phaenna_channel=Private Channel Name,phaenna_perf=BAL
+https://rr1.googlevideo.com/videoplayback?expire=1&pot=PO_SECRET_999&sig=SIG_ABC&ip=198.51.100.77
+local bridge http://127.0.0.1:8080 connected from peer 203.0.113.9
+";
+        let scrubbed = scrub_sensitive_text(raw);
+        assert!(scrubbed.contains("mpv v0.42.0"));
+        assert!(scrubbed.contains("2026.12.12"));
+        assert!(scrubbed.contains("6.12.5"));
+        assert!(scrubbed.contains("127.0.0.1:8080"));
+        assert!(scrubbed.contains("--vo=gpu-next"));
+        assert!(!scrubbed.contains("My Private Family Video 2026"));
+        assert!(!scrubbed.contains("Secret Multi Word Title"));
+        assert!(!scrubbed.contains("Multi"));
+        assert!(!scrubbed.contains("Private Channel Name"));
+        assert!(!scrubbed.contains("Channel Name"));
+        assert!(!scrubbed.contains("PO_SECRET_999"));
+        assert!(!scrubbed.contains("SIG_ABC"));
+        assert!(!scrubbed.contains("198.51.100.77"));
+        assert!(!scrubbed.contains("203.0.113.9"));
+        assert!(scrubbed.contains("force-media-title=<redacted-title> --vo=gpu-next"));
+        assert!(scrubbed.contains("phaenna_title=<redacted>"));
+        assert!(scrubbed.contains("phaenna_channel=<redacted>"));
+        assert!(scrubbed.contains("phaenna_perf=BAL"));
+        assert!(scrubbed.contains("pot=<redacted>"));
+        assert!(scrubbed.contains("sig=<redacted>"));
+    }
+
+    #[test]
+    fn test_dedupe_consecutive_log_lines_and_playback_snapshot() {
+        let lines = vec![
+            "[   1.602][e][vo/gpu-next/libplacebo] Failed acquiring swapchain image: VK_ERROR_SURFACE_LOST_KHR".to_string(),
+            "[   1.602][e][vo/gpu-next/libplacebo] Failed acquiring swapchain image: VK_ERROR_SURFACE_LOST_KHR".to_string(),
+            "[   1.603][e][vo/gpu-next/libplacebo] Failed acquiring swapchain image: VK_ERROR_SURFACE_LOST_KHR".to_string(),
+            "[   1.636][e][vo/gpu-next/libplacebo] Failed acquiring swapchain image: VK_ERROR_SURFACE_LOST_KHR".to_string(),
+            "[   1.636][e][ffmpeg] NULL: Failed to parse temporal unit.".to_string(),
+        ];
+        let deduped = dedupe_consecutive_log_lines(&lines);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped[0].ends_with("(x4)"));
+        assert!(deduped[1].contains("Failed to parse temporal unit"));
+
+        let args = vec![
+            "--force-window=yes".to_string(),
+            "--vo=gpu-next".to_string(),
+            "--gpu-api=vulkan".to_string(),
+            "--target-colorspace-hint=no".to_string(),
+            "--force-media-title=Private Video".to_string(),
+            "--script-opts=phaenna_title=My Secret Video,phaenna_channel=Private Creator,phaenna_perf=BAL".to_string(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+        ];
+        record_playback_launch(
+            42,
+            "YouTube VOD (ytdl_hook)",
+            "Balanced",
+            "gpu-next",
+            "vulkan",
+            "auto-safe",
+            "SafeColorSurface",
+            "Auto",
+            &args,
+        );
+        record_playback_fallback("Standard->SafeColorSurface");
+        // Retried launch immediately after fallback preserves transition history
+        record_playback_launch(
+            43,
+            "YouTube VOD (ytdl_hook)",
+            "Balanced",
+            "gpu-next",
+            "vulkan",
+            "auto-safe",
+            "SafeColorSurface",
+            "Auto",
+            &args,
+        );
+        // Stale exit from an older session must NOT clobber session 43
+        record_playback_exit(42, Some(1), 500, "Exiting... (Fatal error)\n");
+        let mid_snap = snapshot_last_playback().expect("snapshot recorded");
+        assert!(!mid_snap.exited);
+
+        record_playback_exit(43, Some(0), 1_640, "line\nExiting... (Quit)\n");
+        let snap = snapshot_last_playback().expect("snapshot recorded");
+        assert!(snap.exited);
+        assert_eq!(snap.exit_code, Some(0));
+        assert_eq!(snap.lifetime_ms, Some(1_640));
+        assert_eq!(snap.exit_reason.as_deref(), Some("Exiting... (Quit)"));
+        assert_eq!(snap.fallback_transitions, vec!["Standard->SafeColorSurface"]);
+        assert!(snap
+            .redacted_mpv_args
+            .iter()
+            .any(|a| a == "--force-media-title=<redacted-title>"));
+        assert!(snap
+            .redacted_mpv_args
+            .iter()
+            .any(|a| a == "--script-opts=phaenna_title=<redacted>,phaenna_channel=<redacted>,phaenna_perf=BAL"));
+        assert!(snap
+            .redacted_mpv_args
+            .iter()
+            .any(|a| a == "<youtube-watch-url>"));
+        assert!(!snap
+            .redacted_mpv_args
+            .iter()
+            .any(|a| a.contains("Private Video")
+                || a.contains("My Secret Video")
+                || a.contains("Private Creator")
+                || a.contains("dQw4w9WgXcQ")));
+
+        // Fresh user-initiated launch clears previous fallback history
+        record_playback_launch(
+            44,
+            "YouTube VOD (ytdl_hook)",
+            "Balanced",
+            "gpu-next",
+            "vulkan",
+            "auto-safe",
+            "Standard",
+            "Auto",
+            &args,
+        );
+        let fresh = snapshot_last_playback().expect("fresh snapshot");
+        assert!(fresh.fallback_transitions.is_empty());
     }
 }

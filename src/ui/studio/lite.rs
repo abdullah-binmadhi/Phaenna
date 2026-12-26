@@ -85,16 +85,19 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
         return;
     }
 
+    let compact_v = inner.height <= 21;
+    let sec_h = if compact_v { 2 } else { 3 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // 0: Performance presets
-            Constraint::Length(5), // 1: Stretched symmetrical Thermal & Resource Budget
-            Constraint::Length(3), // 2: Resolution selector
-            Constraint::Length(3), // 3: Subtitles
-            Constraint::Length(3), // 4: Sound & EQ Presets
-            Constraint::Min(1),    // 5: Spacer
-            Constraint::Length(1), // 6: Footer hints
+            Constraint::Length(sec_h), // 0: Performance presets
+            Constraint::Length(5),     // 1: Stretched symmetrical Thermal & Resource Budget
+            Constraint::Length(sec_h), // 2: Resolution selector
+            Constraint::Length(sec_h), // 3: Subtitles
+            Constraint::Length(3),     // 4: Sound & EQ Presets
+            Constraint::Length(2),     // 5: Video Backend (GPU API / Safe Wayland)
+            Constraint::Min(0),        // 6: Spacer
+            Constraint::Length(1),     // 7: Footer hints
         ])
         .split(inner);
 
@@ -114,7 +117,7 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
     // 1. Performance Preset Row (Eco / Balanced / Quality)
     let preset_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)])
         .split(rows[0]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -235,7 +238,7 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
     // 3. Resolution Selector
     let res_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)])
         .split(rows[2]);
     let active_h = if state.live_playback.current_stream_height > 0 {
         state.live_playback.current_stream_height
@@ -322,7 +325,7 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
     // 4. Subtitles
     let sub_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)])
         .split(rows[3]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -394,24 +397,80 @@ pub fn render_lite_studio_modal(frame: &mut Frame, state: &mut AppState) {
         eq_rows[2],
     );
 
-    // 6. Footer
+    // 6. Video Backend (GPU API / Wayland Safety)
+    let gpu_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(rows[5]);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("[1/2/3] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+        Paragraph::new(Line::from(Span::styled(
+            "Video Backend (GPU API)",
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ))),
+        gpu_rows[0],
+    );
+    let gpu_pills: Vec<(String, Style, PlayOptionsHit)> =
+        crate::config::GpuBackendPreference::ALL
+            .iter()
+            .map(|pref| {
+                let active = state.config.gpu_backend == *pref;
+                let lbl = if gpu_rows[1].width >= 44 {
+                    pref.label()
+                } else {
+                    pref.short_label()
+                };
+                (
+                    format!("[{lbl}]"),
+                    pill_style(
+                        active,
+                        if *pref == crate::config::GpuBackendPreference::SafeWayland {
+                            amber
+                        } else {
+                            emerald
+                        },
+                    ),
+                    PlayOptionsHit::SetGpuBackend(*pref),
+                )
+            })
+            .collect();
+    render_inline_pills(frame, gpu_rows[1], None, &gpu_pills, &mut hits);
+
+    // 7. Footer (auto-fits width so [Esc] Close is never clipped)
+    let footer_spans = if rows[7].width >= 76 {
+        vec![
+            Span::styled("[0-3] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Mode · ", Style::default().fg(theme.text_dim)),
-            Span::styled("[Left/Right] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("[←/→] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Res · ", Style::default().fg(theme.text_dim)),
             Span::styled("[c] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Subs · ", Style::default().fg(theme.text_dim)),
             Span::styled("[e] ", Style::default().fg(cyan).add_modifier(Modifier::BOLD)),
             Span::styled("EQ · ", Style::default().fg(theme.text_dim)),
             Span::styled("[n] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("Night Audio · ", Style::default().fg(theme.text_dim)),
+            Span::styled("Night · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[G] ", Style::default().fg(amber).add_modifier(Modifier::BOLD)),
+            Span::styled("GPU · ", Style::default().fg(theme.text_dim)),
             Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Close", Style::default().fg(theme.text_dim)),
-        ]))
-        .alignment(Alignment::Center),
-        rows[6],
+        ]
+    } else {
+        vec![
+            Span::styled("[0-3] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Mode · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[←/→] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Res · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[c] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Subs · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[e] ", Style::default().fg(cyan).add_modifier(Modifier::BOLD)),
+            Span::styled("EQ · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[G] ", Style::default().fg(amber).add_modifier(Modifier::BOLD)),
+            Span::styled("GPU · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc]", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(footer_spans)).alignment(Alignment::Center),
+        rows[7],
     );
 
     state.live_playback.play_hitboxes = hits;

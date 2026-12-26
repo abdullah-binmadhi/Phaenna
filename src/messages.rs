@@ -205,6 +205,8 @@ pub enum AppMessage {
         start_pos: Option<f64>,
         force_from_start: bool,
         session_id: u64,
+        next_tier: crate::api::player::WaylandCompatTier,
+        hard_protocol_error: bool,
     },
     PipToggleFromPlayer {
         enabled: bool,

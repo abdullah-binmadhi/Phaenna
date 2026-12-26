@@ -31,6 +31,7 @@ pub enum HubActionId {
     InstallShaderPack,
     SubtitlesEnabled,
     OsMediaControls,
+    GpuBackend,
     SubtitlePreset,
     SubtitleCollisionGuard,
     AmbilightBorders,
@@ -232,6 +233,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
                 keywords: "mpris dbus media keys lock screen playerctl audio player desktop metadata",
                 badge: if cfg.os_media_controls { "[ ON ]".to_string() } else { "[ OFF ]".to_string() },
                 description: "Expose playback controls, track metadata, and cover art to your desktop environment, lock screen, and media keys.",
+            },
+            HubItem {
+                id: HubActionId::GpuBackend,
+                category: "PLAYBACK",
+                label: "Video Backend (GPU API)",
+                keywords: "gpu api backend vulkan opengl wayland hyprland crash window safe video",
+                badge: format!("[ {} ▾ ]", cfg.gpu_backend.label()),
+                description: "Choose Auto, Vulkan, OpenGL, or Safe Wayland if video windows close immediately on Linux/Hyprland.",
             },
             HubItem {
                 id: HubActionId::AutoFullscreen,
@@ -549,6 +558,14 @@ pub fn get_hub_items(state: &AppState) -> Vec<HubItem> {
             keywords: "mpris dbus media keys lock screen playerctl audio player desktop metadata",
             badge: if cfg.os_media_controls { "[ ON ]".to_string() } else { "[ OFF ]".to_string() },
             description: "Expose playback controls, track metadata, and cover art to your desktop environment, lock screen, and media keys.",
+        },
+        HubItem {
+            id: HubActionId::GpuBackend,
+            category: "▶ PLAYBACK & STREAMING",
+            label: "Video Backend (GPU API)",
+            keywords: "gpu api backend vulkan opengl wayland hyprland crash window safe video",
+            badge: format!("[ {} ▾ ]", cfg.gpu_backend.label()),
+            description: "Persistent mpv GPU API & Wayland compatibility profile (Auto, Vulkan, OpenGL, or Safe Wayland).",
         },
         HubItem {
             id: HubActionId::VideoShaders,
@@ -950,6 +967,24 @@ pub fn dropdown_options_for_action(
                 options: styles
                     .iter()
                     .map(|(_, l, d)| ((*l).to_string(), (*d).to_string()))
+                    .collect(),
+                active_idx: active,
+                cursor: active,
+            })
+        }
+        HubActionId::GpuBackend => {
+            use crate::config::GpuBackendPreference;
+            let backends = GpuBackendPreference::ALL;
+            let active = backends
+                .iter()
+                .position(|&b| b == cfg.gpu_backend)
+                .unwrap_or(0);
+            Some(SettingsDropdownState {
+                action: id,
+                title: "Video Backend (GPU API)".to_string(),
+                options: backends
+                    .iter()
+                    .map(|b| (b.label().to_string(), b.description().to_string()))
                     .collect(),
                 active_idx: active,
                 cursor: active,
@@ -1546,6 +1581,55 @@ mod tests {
                 .collect();
             assert!(wide_txt.contains("Popup & Studio Size"));
             assert!(wide_txt.contains(&format!("[ {} ▾ ]", prop.label())));
+        }
+    }
+
+    #[test]
+    fn test_gpu_backend_available_in_sprout_and_savage_settings_and_lite_studio() {
+        use crate::config::{GpuBackendPreference, UiMode};
+        use crate::state::PlayOptionsHit;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        for ui_mode in [UiMode::Lite, UiMode::Pro] {
+            let mut st = AppState::new(Config::default());
+            st.config.ui_mode = ui_mode;
+            st.settings_query = "wayland".to_string();
+            let hits = filtered_hub_items(&st);
+            assert!(
+                hits.iter().any(|it| it.id == HubActionId::GpuBackend),
+                "expected GpuBackend in Settings search for {ui_mode:?}"
+            );
+            let dd = dropdown_options_for_action(HubActionId::GpuBackend, &st)
+                .expect("GpuBackend dropdown");
+            assert_eq!(dd.options.len(), GpuBackendPreference::ALL.len());
+        }
+
+        // Verify Sprout Playback Presets modal renders Video Backend pills & hitboxes cleanly
+        for (w, h) in [(80, 24), (120, 36)] {
+            let mut st = AppState::new(Config::default());
+            st.config.ui_mode = UiMode::Lite;
+            st.config.gpu_backend = GpuBackendPreference::SafeWayland;
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| crate::ui::studio::lite::render_lite_studio_modal(f, &mut st))
+                .unwrap();
+            let txt: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(txt.contains("Video Backend (GPU API)"), "missing GPU section at {w}x{h}");
+            assert!(txt.contains("Safe Wayland") || txt.contains("Safe WL"));
+            assert!(txt.contains("[Esc]"), "footer should never clip [Esc] at {w}x{h}");
+            let gpu_hits = st
+                .live_playback
+                .play_hitboxes
+                .iter()
+                .filter(|(_, h)| matches!(h, PlayOptionsHit::SetGpuBackend(_)))
+                .count();
+            assert_eq!(gpu_hits, 4, "expected 4 GPU API pill hitboxes at {w}x{h}");
         }
     }
 }

@@ -3462,14 +3462,42 @@ async fn handle_app_message(
             start_pos,
             force_from_start,
             session_id,
+            next_tier,
+            hard_protocol_error,
         } => {
-            if state.active_session_id == session_id && !state.wayland_defer_window_map {
-                state.wayland_defer_window_map = true;
+            // If playback was visibly running for >= 3s and there was no hard Wayland protocol
+            // error, treat the exit as a normal user quit rather than re-opening the window.
+            let played_smoothly = !hard_protocol_error
+                && state.active_playback_pos >= 3.0
+                && start_pos.is_none_or(|sp| state.active_playback_pos >= sp + 3.0);
+            if state.active_session_id == session_id
+                && next_tier > state.wayland_compat_tier
+                && !played_smoothly
+            {
+                let prev_tier = state.wayland_compat_tier;
+                state.wayland_compat_tier = next_tier;
+                let transition = format!("{}->{}", prev_tier.label(), next_tier.label());
+                services::diagnostics::record_playback_fallback(&transition);
                 services::diagnostics::log_warn(
                     "MPV",
-                    "Wayland color-surface conflict detected — switching session to --force-window=yes",
+                    &format!(
+                        "Wayland color-surface conflict detected — escalating session tier {} -> {}",
+                        prev_tier.label(),
+                        next_tier.label()
+                    ),
                 );
-                state.show_toast("Wayland color-surface conflict — retrying with safe window mode");
+                let toast_msg = match next_tier {
+                    api::player::WaylandCompatTier::SafeColorSurface => {
+                        "Wayland color-surface conflict — retrying with safe window & colorspace mode"
+                    }
+                    api::player::WaylandCompatTier::OpenGlFallback => {
+                        "Wayland Vulkan surface lost — retrying with OpenGL backend"
+                    }
+                    api::player::WaylandCompatTier::Standard => {
+                        "Wayland color-surface conflict — retrying with safe mode"
+                    }
+                };
+                state.show_toast(toast_msg);
                 start_nonblocking_playback_with_live_opts(
                     &video,
                     start_pos,
@@ -6970,7 +6998,11 @@ async fn start_nonblocking_playback_with_live_opts(
         debug_logging: state.debug_mode,
         suppress_external_mpv_scripts: state.mpris_handle.is_some()
             && (force_audio_headless || api::player::detect_mpv_mpris_script()),
-        defer_window_map: state.wayland_defer_window_map,
+        wayland_compat_tier: state.wayland_compat_tier,
+        gpu_backend: state.config.gpu_backend,
+        disable_colorspace_hint: api::player::is_hyprland_session()
+            || state.wayland_compat_tier >= api::player::WaylandCompatTier::SafeColorSurface
+            || state.config.gpu_backend == crate::config::GpuBackendPreference::SafeWayland,
         auto_fullscreen: if force_audio_headless {
             false
         } else {
@@ -7026,13 +7058,55 @@ async fn start_nonblocking_playback_with_live_opts(
     match spawn_player(&opts) {
         Ok(Some(mut child)) => {
             let player_pid = child.id();
+            let launched_args = api::player::build_mpv_args(&opts);
+            let source_kind = if opts.audio_headless {
+                "Audio Headless"
+            } else if opts.local_file.is_some() {
+                "Local File"
+            } else if opts.is_live {
+                "YouTube Live"
+            } else if video.is_shorts() {
+                "YouTube Short"
+            } else if opts.direct_stream.is_some() {
+                "YouTube VOD (DirectStream)"
+            } else {
+                "YouTube VOD (ytdl_hook)"
+            };
+            let caps = services::platform::detect_player_capabilities();
+            let dev = services::platform::detect_device_profile();
+            let eff_gpu_api = launched_args
+                .iter()
+                .find_map(|a| a.strip_prefix("--gpu-api="))
+                .unwrap_or_else(|| caps.effective_gpu_api(dev));
+            let eff_vo = launched_args
+                .iter()
+                .find_map(|a| a.strip_prefix("--vo="))
+                .unwrap_or_else(|| caps.effective_vo());
+            let eff_hwdec = launched_args
+                .iter()
+                .find_map(|a| a.strip_prefix("--hwdec="))
+                .unwrap_or("auto");
+            services::diagnostics::record_playback_launch(
+                session_id,
+                source_kind,
+                opts.performance_mode.label(),
+                eff_vo,
+                eff_gpu_api,
+                eff_hwdec,
+                opts.wayland_compat_tier.label(),
+                opts.gpu_backend.label(),
+                &launched_args,
+            );
             services::diagnostics::log_info(
                 "PLAY",
                 &format!(
-                    "Launched mpv (pid={:?}, video_id={}, mode={}, audio_headless={}, debug={})",
+                    "Launched mpv (pid={:?}, source={}, mode={}, vo={}, gpu_api={}, tier={}, audio_headless={}, debug={})",
                     player_pid,
-                    opts.video_id,
+                    source_kind,
                     opts.performance_mode.label(),
+                    eff_vo,
+                    eff_gpu_api,
+                    opts.wayland_compat_tier.label(),
                     opts.audio_headless,
                     opts.debug_logging
                 ),
@@ -7152,10 +7226,16 @@ async fn start_nonblocking_playback_with_live_opts(
                     || std::env::var("XDG_SESSION_TYPE")
                         .is_ok_and(|v| v.eq_ignore_ascii_case("wayland")));
             let used_direct_stream = opts.direct_stream.is_some();
-            let used_force_window_immediate = is_wayland_session
+            let current_wayland_tier = opts.wayland_compat_tier;
+            let next_wayland_tier = if is_wayland_session
                 && !opts.audio_headless
                 && !opts.terminal_box.is_piped_terminal()
-                && !opts.defer_window_map;
+            {
+                current_wayland_tier.next_fallback_for(opts.gpu_backend)
+            } else {
+                None
+            };
+            let watch_log_file = opts.log_file.clone();
             let retry_video = video.clone();
             let retry_start = start_pos;
             let retry_force_from_start = force_from_start;
@@ -7164,6 +7244,7 @@ async fn start_nonblocking_playback_with_live_opts(
                 let (out_ring, err_ring) =
                     tokio::join!(read_pipe_ring(watch_stdout), read_pipe_ring(stderr_pipe));
                 if let Ok(status) = child.wait().await {
+                    let elapsed_ms = launch_started.elapsed().as_millis() as u64;
                     if let Some(pid) = watch_pid {
                         unregister_owned_player_process(pid);
                     }
@@ -7177,22 +7258,60 @@ async fn start_nonblocking_playback_with_live_opts(
                         }
                         combined.push_str(&String::from_utf8_lossy(&err_ring));
                     }
-                    if used_force_window_immediate
-                        && launch_started.elapsed().as_secs() < 15
-                        && api::player::is_wayland_color_surface_crash(&combined)
-                    {
-                        let _ = tx_watch
-                            .send(AppMessage::WaylandSurfaceCrashFallback {
-                                video: retry_video,
-                                start_pos: retry_start,
-                                force_from_start: retry_force_from_start,
-                                session_id,
-                            })
-                            .await;
-                    } else if used_direct_stream
-                        && status.code() == Some(2)
-                        && launch_started.elapsed().as_secs() < 12
-                    {
+                    // On early exits (< 15s), also inspect mpv-last.log so libplacebo/Vulkan
+                    // errors logged to file are never missed by crash classification or recovery.
+                    if elapsed_ms < 15_000 {
+                        if let Some(ref lp) = watch_log_file {
+                            let tail = services::diagnostics::read_log_tail(lp, 60);
+                            if !tail.is_empty() {
+                                if !combined.is_empty() && !combined.ends_with('\n') {
+                                    combined.push('\n');
+                                }
+                                combined.push_str(&tail.join("\n"));
+                            }
+                        }
+                    }
+                    services::diagnostics::record_playback_exit(
+                        session_id,
+                        status.code(),
+                        elapsed_ms,
+                        &combined,
+                    );
+                    let exit_reason = services::diagnostics::extract_mpv_exit_reason(&combined)
+                        .unwrap_or_else(|| "none".to_string());
+                    services::diagnostics::log_info(
+                        "MPV",
+                        &format!(
+                            "mpv exited (code={:?}, lifetime={:.2}s, tier={}, reason={})",
+                            status.code(),
+                            elapsed_ms as f64 / 1000.0,
+                            current_wayland_tier.label(),
+                            exit_reason
+                        ),
+                    );
+                    if let Some(next_tier) = next_wayland_tier {
+                        if elapsed_ms < 15_000
+                            && api::player::is_wayland_color_surface_crash_with_elapsed(
+                                &combined,
+                                Some(elapsed_ms),
+                            )
+                        {
+                            let hard_protocol_error =
+                                api::player::is_hard_wayland_protocol_error(&combined);
+                            let _ = tx_watch
+                                .send(AppMessage::WaylandSurfaceCrashFallback {
+                                    video: retry_video,
+                                    start_pos: retry_start,
+                                    force_from_start: retry_force_from_start,
+                                    session_id,
+                                    next_tier,
+                                    hard_protocol_error,
+                                })
+                                .await;
+                            return;
+                        }
+                    }
+                    if used_direct_stream && status.code() == Some(2) && elapsed_ms < 12_000 {
                         let _ = tx_watch
                             .send(AppMessage::DirectStreamPlaybackFailed {
                                 video: retry_video,
@@ -10900,6 +11019,21 @@ async fn apply_settings_dropdown_pick(
                 state.show_toast(format!("Thumbnail Style: {}", st.label()));
             }
         }
+        HubActionId::GpuBackend => {
+            if let Some(&pref) = crate::config::GpuBackendPreference::ALL.get(pick_idx) {
+                state.config.gpu_backend = pref;
+                state.wayland_compat_tier = api::player::WaylandCompatTier::Standard;
+                let _ = state.config.save();
+                services::diagnostics::log_info(
+                    "SETTINGS",
+                    &format!("GPU API preference set to {}", pref.label()),
+                );
+                state.show_toast(format!(
+                    "Video Backend (GPU API): {} (applies on next video)",
+                    pref.label()
+                ));
+            }
+        }
         HubActionId::TerminalGraphics => {
             let protos = crate::config::TerminalGraphicsProtocol::all();
             if let Some(&proto) = protos.get(pick_idx) {
@@ -11216,6 +11350,19 @@ async fn execute_hub_action(
                 state.config.thumbnail_style.label()
             ));
         }
+        HubActionId::GpuBackend => {
+            state.config.gpu_backend = state.config.gpu_backend.next();
+            state.wayland_compat_tier = api::player::WaylandCompatTier::Standard;
+            let _ = state.config.save();
+            services::diagnostics::log_info(
+                "SETTINGS",
+                &format!("GPU API preference set to {}", state.config.gpu_backend.label()),
+            );
+            state.show_toast(format!(
+                "Video Backend (GPU API): {} (applies on next video)",
+                state.config.gpu_backend.label()
+            ));
+        }
         HubActionId::TerminalGraphics => {
             state.config.terminal_graphics_protocol =
                 state.config.terminal_graphics_protocol.next();
@@ -11324,10 +11471,12 @@ async fn execute_hub_action(
 
 fn spawn_bug_report_export(state: &mut AppState, tx: &mpsc::Sender<AppMessage>) {
     let runtime_summary = format!(
-        "Mode: {} · Quality: {:?} · Decode: {:?} · SponsorBlock: {:?} · Proxy: {} · Debug: {}",
+        "Mode: {} · Quality: {:?} · Decode: {:?} · GPU API: {} · Wayland Tier: {} · SponsorBlock: {:?} · Proxy: {} · Debug: {}",
         state.config.performance_mode.label(),
         state.config.quality,
         state.config.effective_mastering().hwdec,
+        state.config.gpu_backend.label(),
+        state.wayland_compat_tier.label(),
         state.config.sponsorblock_mode,
         if state.config.proxy.enabled { "ON" } else { "OFF" },
         if state.debug_mode { "ON" } else { "OFF" },
@@ -13290,6 +13439,19 @@ async fn apply_play_options_hit(
                     .position(|&m| m == cur)
                     .unwrap_or(0);
             }
+        }
+        PlayOptionsHit::SetGpuBackend(pref) => {
+            state.config.gpu_backend = pref;
+            state.wayland_compat_tier = api::player::WaylandCompatTier::Standard;
+            let _ = state.config.save();
+            services::diagnostics::log_info(
+                "STUDIO",
+                &format!("GPU API preference set to {}", pref.label()),
+            );
+            state.show_toast(format!(
+                "GPU API: {} (applies on next video launch)",
+                pref.label()
+            ));
         }
         PlayOptionsHit::CloseHwdecDropdown => {
             state.studio.hwdec_dropdown_open = false;
@@ -17535,6 +17697,19 @@ async fn handle_mouse_event(
                         }
                     }
                 }
+                if active_cat == Category::History && !state.history_filter_hitboxes.is_empty() {
+                    if let Some(&(_, flt)) = state.history_filter_hitboxes.iter().find(|(r, _)| {
+                        r.width > 0
+                            && r.height > 0
+                            && mouse.column >= r.x
+                            && mouse.column < r.x + r.width
+                            && mouse.row >= r.y
+                            && mouse.row < r.y + r.height
+                    }) {
+                        state.set_history_filter(flt);
+                        return true;
+                    }
+                }
                 if active_cat == Category::Recommended && !state.home_chip_hitboxes.is_empty() {
                     if let Some(&(_, chip_idx)) = state.home_chip_hitboxes.iter().find(|(r, _)| {
                         r.width > 0
@@ -18718,6 +18893,16 @@ async fn handle_key_event(
             let next = (state.active_playlist_idx + 1) % len;
             select_watch_later_playlist(next, state, tx, client);
         }
+        KeyCode::Char('<') if active_cat == Category::History => {
+            let prev = state.history_filter.prev();
+            state.set_history_filter(prev);
+            state.show_toast(format!("History: {}", prev.label()));
+        }
+        KeyCode::Char('>') if active_cat == Category::History => {
+            let next = state.history_filter.next();
+            state.set_history_filter(next);
+            state.show_toast(format!("History: {}", next.label()));
+        }
         KeyCode::Char('<')
             if active_cat == Category::Recommended && state.home_topic_chips.len() > 1 =>
         {
@@ -19284,6 +19469,18 @@ async fn handle_overlay_key(
                         )
                         .await;
                     }
+                    KeyCode::Char('0') => {
+                        apply_play_options_hit(
+                            PlayOptionsHit::SetPerformanceMode(PerformanceMode::Swift),
+                            0,
+                            dummy,
+                            state,
+                            pool,
+                            tx,
+                            client,
+                        )
+                        .await;
+                    }
                     KeyCode::Char('1') => {
                         apply_play_options_hit(
                             PlayOptionsHit::SetPerformanceMode(PerformanceMode::Efficient),
@@ -19371,6 +19568,19 @@ async fn handle_overlay_key(
                     KeyCode::Char('n') | KeyCode::Char('N') => {
                         apply_play_options_hit(
                             PlayOptionsHit::ToggleLoudnorm,
+                            0,
+                            dummy,
+                            state,
+                            pool,
+                            tx,
+                            client,
+                        )
+                        .await;
+                    }
+                    KeyCode::Char('g') | KeyCode::Char('G') => {
+                        let next_gpu = state.config.gpu_backend.next();
+                        apply_play_options_hit(
+                            PlayOptionsHit::SetGpuBackend(next_gpu),
                             0,
                             dummy,
                             state,
@@ -19819,6 +20029,19 @@ async fn handle_overlay_key(
                 };
                 apply_play_options_hit(
                     hit,
+                    0,
+                    ratatui::layout::Rect::default(),
+                    state,
+                    pool,
+                    tx,
+                    client,
+                )
+                .await;
+            }
+            KeyCode::Char('G') => {
+                let next_gpu = state.config.gpu_backend.next();
+                apply_play_options_hit(
+                    PlayOptionsHit::SetGpuBackend(next_gpu),
                     0,
                     ratatui::layout::Rect::default(),
                     state,
@@ -21149,6 +21372,7 @@ async fn handle_overlay_key(
                     KeyCode::Char('7') if count >= 7 => Some(6),
                     KeyCode::Char('8') if count >= 8 => Some(7),
                     KeyCode::Char('9') if count >= 9 => Some(8),
+                    KeyCode::Char('0') if count >= 10 => Some(9),
                     KeyCode::Left => Some((state.update_modal_preview_idx + count - 1) % count),
                     KeyCode::Right => Some((state.update_modal_preview_idx + 1) % count),
                     _ => None,

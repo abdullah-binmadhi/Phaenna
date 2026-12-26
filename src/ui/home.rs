@@ -5,7 +5,7 @@ use crate::config::GridCardSize;
 use crate::db::cache::{format_duration_secs, VideoItem};
 use crate::state::{
     centered_rect, occluded_by_modal, ActiveOverlay, AppState, Category, ContentFilter,
-    ShortsSource, SortOrder,
+    HistoryFilter, ShortsSource, SortOrder,
 };
 use crate::ui::components::cover::render_thumbnail_cover;
 use ratatui::{
@@ -413,6 +413,7 @@ pub fn effective_grid_area_with_chips(
     has_home_chips: bool,
 ) -> Rect {
     let reserve_bar = (active_cat == Category::Shorts
+        || active_cat == Category::History
         || (active_cat == Category::Recommended && has_home_chips))
         && grid_area.height >= 4;
     if reserve_bar {
@@ -489,6 +490,74 @@ fn render_shorts_filter_bar(frame: &mut Frame, bar_area: Rect, state: &AppState)
     ]);
     frame.render_widget(
         Paragraph::new(line),
+        Rect::new(bar_area.x + 1, bar_area.y, bar_area.width.saturating_sub(2), 1),
+    );
+}
+
+fn render_history_filter_bar(frame: &mut Frame, bar_area: Rect, state: &mut AppState) {
+    state.history_filter_hitboxes.clear();
+    if bar_area.width < 12 || bar_area.height == 0 {
+        return;
+    }
+    let theme = *state.base_theme();
+    let (all_len, vid_len, short_len) = state.history_subtab_counts();
+    let max_x = bar_area.x.saturating_add(bar_area.width.saturating_sub(1));
+    let mut cur_x = bar_area.x.saturating_add(1);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+
+    let prefix = " History: ";
+    let prefix_w = prefix.chars().count() as u16;
+    if cur_x + prefix_w < max_x {
+        spans.push(Span::styled(prefix, Style::default().fg(theme.text_dim)));
+        cur_x += prefix_w;
+    }
+
+    for (idx, flt) in HistoryFilter::ALL.into_iter().enumerate() {
+        let count = match flt {
+            HistoryFilter::All => all_len,
+            HistoryFilter::Videos => vid_len,
+            HistoryFilter::Shorts => short_len,
+        };
+        let active = state.history_filter == flt;
+        let pill = if active {
+            format!(" * {} ({count}) ", flt.label())
+        } else {
+            format!("   {} ({count}) ", flt.label())
+        };
+        let w = crate::ui::bidi::display_width(&pill) as u16;
+        if cur_x + w > max_x {
+            break;
+        }
+        let st = if active {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_dim)
+        };
+        state
+            .history_filter_hitboxes
+            .push((Rect::new(cur_x, bar_area.y, w, 1), flt));
+        spans.push(Span::styled(pill, st));
+        cur_x += w;
+        if idx + 1 < 3 && cur_x + 1 < max_x {
+            spans.push(Span::raw(" "));
+            cur_x += 1;
+        }
+    }
+
+    let hint = "   ·  [<]/[>] Switch  ·  [n] Load More  ·  [Enter/Space] Watch";
+    let short_hint = "   ·  [<]/[>] Switch";
+    let hint_w = hint.chars().count() as u16;
+    let short_hint_w = short_hint.chars().count() as u16;
+    if cur_x + hint_w <= max_x {
+        spans.push(Span::styled(hint, Style::default().fg(theme.text_dim)));
+    } else if cur_x + short_hint_w <= max_x {
+        spans.push(Span::styled(short_hint, Style::default().fg(theme.text_dim)));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
         Rect::new(bar_area.x + 1, bar_area.y, bar_area.width.saturating_sub(2), 1),
     );
 }
@@ -617,6 +686,7 @@ pub fn render_home_screen(frame: &mut Frame, state: &mut AppState, modal_rect: O
 
     if active_cat == Category::ContinueWatching && !state.continue_watching_grid_mode {
         state.home_chip_hitboxes.clear();
+        state.history_filter_hitboxes.clear();
         state.subs_live_strip_hitboxes.clear();
         state.playlist_chip_hitboxes.clear();
         render_continue_watching_deck(frame, grid_area, state, modal_rect);
@@ -626,9 +696,18 @@ pub fn render_home_screen(frame: &mut Frame, state: &mut AppState, modal_rect: O
             effective_grid_area_with_chips(grid_area, active_cat, has_home_chips);
         state.subs_live_strip_hitboxes.clear();
         state.playlist_chip_hitboxes.clear();
+        state.history_filter_hitboxes.clear();
         if active_cat == Category::Shorts && grid_area.height >= 4 {
             state.home_chip_hitboxes.clear();
             render_shorts_filter_bar(
+                frame,
+                Rect::new(grid_area.x, grid_area.y, grid_area.width, 1),
+                state,
+            );
+        } else if active_cat == Category::History && grid_area.height >= 4 {
+            state.home_chip_hitboxes.clear();
+            state.subs_live_focus = false;
+            render_history_filter_bar(
                 frame,
                 Rect::new(grid_area.x, grid_area.y, grid_area.width, 1),
                 state,
@@ -944,6 +1023,8 @@ fn render_hero_stage(
         .map(|(c, _)| {
             if *c == Category::Shorts {
                 format!("SHORTS · {}", state.shorts_source.label().to_uppercase())
+            } else if *c == Category::History && state.history_filter != HistoryFilter::All {
+                format!("HISTORY · {}", state.history_filter.label().to_uppercase())
             } else {
                 c.label().to_uppercase()
             }
@@ -1771,8 +1852,22 @@ fn render_video_grid(
     state.grid_scroll_rows[state.active_category] = scroll_row;
 
     if videos.is_empty() {
+        let active_cat = state
+            .categories
+            .get(state.active_category)
+            .map(|(c, _)| *c);
+        let empty_msg = if active_cat == Some(Category::History)
+            && state.history_filter != HistoryFilter::All
+        {
+            format!(
+                "\nNo {} in your loaded Watch History yet.\nPress [n] to load older history or [<]/[>] to switch subtab.",
+                state.history_filter.label()
+            )
+        } else {
+            "No videos match current filter.".to_string()
+        };
         frame.render_widget(
-            Paragraph::new("No videos match current filter.")
+            Paragraph::new(empty_msg)
                 .alignment(Alignment::Center)
                 .style(Style::default().fg(base_theme.text_dim)),
             area,
@@ -2459,5 +2554,74 @@ mod tests {
         assert!(all_text.contains("Algorithm Suggested (1)"));
         assert!(all_text.contains("Subscribed (1)"));
         assert!(all_text.contains("Quick Physics Fact"));
+    }
+
+    #[test]
+    fn test_history_subtabs_bar_renders_counts_and_hitboxes() {
+        let mut st = AppState::new(Config::default());
+        let hist_idx = st
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::History)
+            .expect("History category");
+        st.active_category = hist_idx;
+        st.categories[hist_idx].1 = vec![
+            VideoItem {
+                id: "hist_vid_01".to_string(),
+                title: "Deep Rust Systems Talk".to_string(),
+                uploader: Some("RustConf".to_string()),
+                duration: Some(2400),
+                ..Default::default()
+            },
+            VideoItem {
+                id: "hist_sh_01".to_string(),
+                title: "60s Compiler Tip".to_string(),
+                uploader: Some("DevShorts".to_string()),
+                duration: Some(42),
+                is_short_flag: true,
+                ..Default::default()
+            },
+        ];
+
+        let area = Rect::new(0, 0, 140, 40);
+        let [_, _, grid_area, _] = home_layout(area);
+        let eff = effective_grid_area(grid_area, Category::History);
+        assert_eq!(eff.y, grid_area.y + 1);
+
+        let backend = TestBackend::new(140, 40);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_home_screen(f, &mut st, None)).unwrap();
+
+        assert_eq!(st.history_filter_hitboxes.len(), 3);
+        assert_eq!(st.history_filter_hitboxes[0].1, HistoryFilter::All);
+        assert_eq!(st.history_filter_hitboxes[1].1, HistoryFilter::Videos);
+        assert_eq!(st.history_filter_hitboxes[2].1, HistoryFilter::Shorts);
+
+        let all_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(all_text.contains("All (2)"));
+        assert!(all_text.contains("Videos (1)"));
+        assert!(all_text.contains("Shorts (1)"));
+
+        // Switching to Shorts hides regular video and shows Shorts badge
+        st.set_history_filter(HistoryFilter::Shorts);
+        term.draw(|f| render_home_screen(f, &mut st, None)).unwrap();
+        let shorts_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(shorts_text.contains("HISTORY · SHORTS"));
+        assert!(shorts_text.contains("60s Compiler Tip"));
+        assert!(!shorts_text.contains("Deep Rust Systems Talk"));
     }
 }

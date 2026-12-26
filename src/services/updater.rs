@@ -194,6 +194,9 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] v2.8.8 — Watch History Subtabs (All · Videos · Shorts): Subdivide your Watch History into All, Videos, and Shorts with live item counts, just like the YouTube app and website, while keeping your full history sync untouched. How to use: Open History [4] and click All, Videos, or Shorts — or press [<] / [>] to switch subtabs.",
+    "[FIXED] v2.8.8 — Hyprland & Wayland 3-Tier Playback Recovery + Persistent GPU API Selector: Fixed the issue on Hyprland (and Wayland desktops running mpv 0.42 + Vulkan) where videos could still close right after opening on a Vulkan swapchain surface error. Phaenna now proactively disables conflicting Wayland colorspace hints on Hyprland, inspects early exits alongside mpv logs, escalates smoothly across Safe Color Surface and OpenGL fallback tiers, and adds a persistent GPU API selector (Auto · Vulkan · OpenGL · Safe Wayland) that stays saved across updates. How to use: Automatic by default, or change anytime in Settings [s] -> Video Backend (GPU API) or Playback Studio / Presets [p] (works in both Sprout and Savage modes; press [G] to cycle).",
+    "[IMPROVED] v2.8.8 — Richer, Privacy-Safe Bug Reports & Diagnostics: Exported bug reports and phaenna doctor now capture your OS/distro, Wayland compositor version, GPU/VO stack, whether a local mpv.conf is present (without reading its contents), last playback exit telemetry with redacted mpv flags, startup + tail player logs, and deduplicated error timelines — while automatically stripping cookies, OAuth/PO tokens, auth headers, emails, proxy credentials, non-loopback IPs, media titles, Hyprland signatures, and your home path. How to use: Open Settings [s] -> Report a Bug / Export Logs or run phaenna report / phaenna doctor.",
     "[FIXED] v2.8.7 — Hyprland & Wayland Color-Surface Crash Auto-Recovery: Fixed an issue on Hyprland (and other Wayland desktops running mpv 0.42 + Vulkan) where videos could open briefly and close on the first frame due to a duplicate Wayland color-management surface error. Phaenna keeps instant Y2K loading art by default, reliably catches instant startup crashes without race conditions or false triggers on normal quits, retries cleanly in safe window mode for the rest of your session, and extends Hyprland PiP/Fullscreen window detection (with zombie-process checks) so Auto-PiP and Auto-Fullscreen stay rock-solid even on slower streams.",
     "[NEW] v2.8.7 — Native Linux OS Media Controls, Lock-Screen Widget & System Mixer Name: Phaenna now registers directly with your Linux desktop's media player system (MPRIS) and labels its audio stream cleanly as Phaenna in PipeWire and PulseAudio. See live song/video titles, artist or channel names, and album art on your desktop bar and lock screen, and control Play, Pause, Next, Previous, Volume/Mute, and Seek from keyboard media keys, Bluetooth headphones, or playerctl — with smart video-vs-music key protection, clean instant D-Bus toggle/shutdown, and a built-in guard against duplicate mpv-mpris widgets. How to use: Works automatically on Linux! Toggle OS Media Controls (MPRIS) anytime in Settings [s].",
     "[NEW] v2.8.6 — Always-On Debug Logs & One-Click Bug Reports: Phaenna now records lightweight rotating logs in the background (app events, crash info, and your last mpv session) with zero setup needed. How to use: Open Settings [s] -> Report a Bug / Export Logs, click [ Report Issue ] in Playback Studio [p] -> Stream Health [6], or run phaenna report / phaenna logs in your terminal (add --debug for extra detail).",
@@ -225,14 +228,14 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
 /// Names here are permanent and never removed across future releases.
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str, &str)] = &[
     (
+        "@Dospoint0",
+        "v2.8.2, v2.8.3, v2.8.7 & v2.8.8",
+        "Four-time contributor! Reported the playback repro (Issue #13) behind v2.8.2 & v2.8.3, diagnosed & submitted PR #15 for Wayland color-surface handling (v2.8.7), and in v2.8.8 suggested Watch History Subtabs (Issue #17) and submitted the Hyprland VK_ERROR_SURFACE_LOST_KHR report (Issue #16) that powered 3-tier Wayland recovery, the Playback Studio GPU API selector, and upgraded privacy-safe diagnostics!",
+    ),
+    (
         "TheFlowingDuckling",
         "v2.8.7",
         "Suggested native Linux OS media player integration so Phaenna registers with desktop media widgets, lock screens, hardware media keys, and system audio mixers with live track metadata and cover art!",
-    ),
-    (
-        "@Dospoint0",
-        "v2.8.2, v2.8.3 & v2.8.7",
-        "Reported and recorded the exact playback repro (Issue #13) that caught both the Arch installer library-mismatch risk (v2.8.2) and the premature 0:00 SponsorBlock intro-skip bug closing mpv before videos finished loading (v2.8.3), and diagnosed & submitted PR #15 for the Hyprland mpv 0.42 + Vulkan Wayland color-surface crash (v2.8.7)!",
     ),
     (
         "@DrozdMensch",
@@ -1788,32 +1791,38 @@ Automated build for commit `abcdef1`: chore: release";
             ]
         );
 
-        // Verify v2.8.7 notes prepend on top of existing v2.8.6–v2.6.0 notes and repeat shoutouts exist.
+        // Verify v2.8.8 notes prepend on top of existing v2.8.7–v2.6.0 notes and repeat shoutouts exist.
         let current_notes = default_current_release_notes();
-        assert!(current_notes.len() >= 23);
-        assert!(current_notes[0].contains("v2.8.7") && current_notes[0].contains("Color-Surface"));
+        assert!(current_notes.len() >= 26);
+        assert!(current_notes[0].contains("v2.8.8") && current_notes[0].contains("Watch History Subtabs"));
         assert!(!current_notes[0].contains('`'));
-        assert!(current_notes[1].contains("v2.8.7") && current_notes[1].contains("OS Media Controls"));
+        assert!(current_notes[1].contains("v2.8.8") && current_notes[1].contains("GPU API"));
         assert!(!current_notes[1].contains('`'));
-        assert!(current_notes[2].contains("v2.8.6") && current_notes[2].contains("Debug Logs"));
+        assert!(current_notes[2].contains("v2.8.8") && current_notes[2].contains("Privacy-Safe Bug Reports"));
         assert!(!current_notes[2].contains('`'));
-        assert!(current_notes[3].contains("v2.8.6") && current_notes[3].contains("Bug Reports Folder"));
+        assert!(current_notes[3].contains("v2.8.7") && current_notes[3].contains("Color-Surface"));
         assert!(!current_notes[3].contains('`'));
-        assert!(current_notes[4].contains("v2.8.5") && current_notes[4].contains("Timeline Hover Previews"));
+        assert!(current_notes[4].contains("v2.8.7") && current_notes[4].contains("OS Media Controls"));
         assert!(!current_notes[4].contains('`'));
-        assert!(current_notes[5].contains("v2.8.5") && current_notes[5].contains("Swift Mode"));
+        assert!(current_notes[5].contains("v2.8.6") && current_notes[5].contains("Debug Logs"));
         assert!(!current_notes[5].contains('`'));
-        assert!(current_notes[6].contains("v2.8.5") && current_notes[6].contains("Quality & Frame Rate") && current_notes[6].contains("4K"));
+        assert!(current_notes[6].contains("v2.8.6") && current_notes[6].contains("Bug Reports Folder"));
         assert!(!current_notes[6].contains('`'));
-        assert!(current_notes[7].contains("v2.8.3") && current_notes[7].contains("SponsorBlock"));
+        assert!(current_notes[7].contains("v2.8.5") && current_notes[7].contains("Timeline Hover Previews"));
         assert!(!current_notes[7].contains('`'));
-        assert!(current_notes[8].contains("v2.8.2") && current_notes[8].contains("pacman -Syu"));
+        assert!(current_notes[8].contains("v2.8.5") && current_notes[8].contains("Swift Mode"));
         assert!(!current_notes[8].contains('`'));
-        assert!(current_notes[9].contains("v2.8.0") && current_notes[9].contains("Instant Relaunch"));
-        assert!(current_notes[10].contains("v2.8.0") && current_notes[10].contains("AUR"));
-        assert!(current_notes[11].contains("v2.8.0") && current_notes[11].contains("Which Update Method Should I Pick?"));
+        assert!(current_notes[9].contains("v2.8.5") && current_notes[9].contains("Quality & Frame Rate") && current_notes[9].contains("4K"));
+        assert!(!current_notes[9].contains('`'));
+        assert!(current_notes[10].contains("v2.8.3") && current_notes[10].contains("SponsorBlock"));
+        assert!(!current_notes[10].contains('`'));
+        assert!(current_notes[11].contains("v2.8.2") && current_notes[11].contains("pacman -Syu"));
         assert!(!current_notes[11].contains('`'));
-        assert!(current_notes[12].contains("v2.8.0") && current_notes[12].contains("SHA256"));
+        assert!(current_notes[12].contains("v2.8.0") && current_notes[12].contains("Instant Relaunch"));
+        assert!(current_notes[13].contains("v2.8.0") && current_notes[13].contains("AUR"));
+        assert!(current_notes[14].contains("v2.8.0") && current_notes[14].contains("Which Update Method Should I Pick?"));
+        assert!(!current_notes[14].contains('`'));
+        assert!(current_notes[15].contains("v2.8.0") && current_notes[15].contains("SHA256"));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.2") && n.contains("Konsole")));
         assert!(current_notes.iter().any(|n| n.contains("v2.7.1")));
         assert!(current_notes.iter().any(|n| n.contains("Built-In Proxy & Tunnel")));
@@ -1822,7 +1831,7 @@ Automated build for commit `abcdef1`: chore: release";
             .any(|(name, ver, _)| *name == "TheFlowingDuckling" && ver.contains("v2.8.7")));
         assert!(COMMUNITY_SHOUTOUTS
             .iter()
-            .any(|(name, ver, _)| *name == "@Dospoint0" && ver.contains("v2.8.3") && ver.contains("v2.8.7")));
+            .any(|(name, ver, _)| *name == "@Dospoint0" && ver.contains("v2.8.3") && ver.contains("v2.8.7") && ver.contains("v2.8.8")));
         assert!(COMMUNITY_SHOUTOUTS
             .iter()
             .any(|(name, ver, _)| *name == "@DrozdMensch" && ver.contains("v2.8.0")));

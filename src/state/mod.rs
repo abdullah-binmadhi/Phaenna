@@ -1432,6 +1432,51 @@ impl ShortsSource {
     }
 }
 
+/// Subtab filter inside the Watch History tab (mirroring YouTube's All / Videos / Shorts pills).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryFilter {
+    #[default]
+    All,
+    Videos,
+    Shorts,
+}
+
+impl HistoryFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Videos, Self::Shorts];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Videos => "Videos",
+            Self::Shorts => "Shorts",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Videos,
+            Self::Videos => Self::Shorts,
+            Self::Shorts => Self::All,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::All => Self::Shorts,
+            Self::Videos => Self::All,
+            Self::Shorts => Self::Videos,
+        }
+    }
+
+    pub fn matches(self, video: &VideoItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Videos => !video.is_shorts(),
+            Self::Shorts => video.is_shorts(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentFilter {
     All,
@@ -2124,6 +2169,8 @@ pub struct AppState {
     pub shorts_source: ShortsSource,
     pub shorts_suggested: Vec<VideoItem>,
     pub shorts_subscribed: Vec<VideoItem>,
+    pub history_filter: HistoryFilter,
+    pub history_filter_hitboxes: Vec<(Rect, HistoryFilter)>,
     pub home_channel_hitboxes: Vec<(Rect, VideoItem)>,
 
     // User library fast-lookup caches
@@ -2314,9 +2361,9 @@ pub struct AppState {
 
     pub remote_handle: Option<RemoteServerHandle>,
     pub mpris_handle: Option<crate::services::mpris::MprisHandle>,
-    /// Session-latched fallback for Wayland compositors hitting `CM Surface already exists`
-    /// (`--force-window=immediate` -> `--force-window=yes`) while preserving mid-stream loading art.
-    pub wayland_defer_window_map: bool,
+    /// Session-latched fallback tier for Wayland compositors hitting `CM Surface already exists`
+    /// or early `VK_ERROR_SURFACE_LOST_KHR` (`Standard` -> `SafeColorSurface` -> `OpenGlFallback`).
+    pub wayland_compat_tier: crate::api::player::WaylandCompatTier,
     pub cast_devices: Vec<CastDevice>,
     pub cast_cursor: usize,
     pub proxy_modal: ProxyModalState,
@@ -2437,6 +2484,8 @@ impl AppState {
             shorts_source: ShortsSource::Suggested,
             shorts_suggested: Vec::new(),
             shorts_subscribed: Vec::new(),
+            history_filter: HistoryFilter::All,
+            history_filter_hitboxes: Vec::new(),
             home_channel_hitboxes: Vec::new(),
 
             watched_ids: HashSet::new(),
@@ -2627,7 +2676,7 @@ impl AppState {
 
             remote_handle: None,
             mpris_handle: None,
-            wayland_defer_window_map: false,
+            wayland_compat_tier: crate::api::player::WaylandCompatTier::Standard,
             cast_devices: Vec::new(),
             cast_cursor: 0,
             proxy_modal: ProxyModalState::default(),
@@ -3373,6 +3422,38 @@ impl AppState {
         live
     }
 
+    /// Returns `(all, videos, shorts)` counts for the raw Watch History shelf.
+    pub fn history_subtab_counts(&self) -> (usize, usize, usize) {
+        let Some((_, list)) = self
+            .categories
+            .iter()
+            .find(|(c, _)| *c == Category::History)
+        else {
+            return (0, 0, 0);
+        };
+        let total = list.len();
+        let shorts = list.iter().filter(|v| v.is_shorts()).count();
+        let videos = total.saturating_sub(shorts);
+        (total, videos, shorts)
+    }
+
+    /// Switch the Watch History subtab and reset cursor/scroll cleanly so selection stays in bounds.
+    pub fn set_history_filter(&mut self, filter: HistoryFilter) {
+        self.history_filter = filter;
+        if let Some(hist_idx) = self
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::History)
+        {
+            if hist_idx < self.category_cursors.len() {
+                self.category_cursors[hist_idx] = 0;
+            }
+            if hist_idx < self.grid_scroll_rows.len() {
+                self.grid_scroll_rows[hist_idx] = 0;
+            }
+        }
+    }
+
     pub fn current_filtered_videos(&self) -> Vec<VideoItem> {
         let (cat, raw_list) = if self.active_category < self.categories.len() {
             (self.categories[self.active_category].0, &self.categories[self.active_category].1)
@@ -3403,6 +3484,9 @@ impl AppState {
                 }
                 if cat == Category::Shorts {
                     return true;
+                }
+                if cat == Category::History && self.history_filter != HistoryFilter::All {
+                    return self.history_filter.matches(v);
                 }
                 match self.content_filter {
                     ContentFilter::All => true,
@@ -5041,6 +5125,7 @@ pub enum PlayOptionsHit {
     ApplyHwdecMode(crate::config::HwdecMode),
     ToggleHwdecGuide,
     CloseHwdecGuide,
+    SetGpuBackend(crate::config::GpuBackendPreference),
     PickSubLang(String),
     SubLangDropdownNoop,
     SetSubFont(&'static str),
@@ -6310,5 +6395,58 @@ mod tests {
         });
         assert_eq!(lc.messages.len(), 1);
         assert_eq!(lc.messages[0].id, "srv-1");
+    }
+
+    #[test]
+    fn test_history_subtabs_filter_counts_and_cursor_reset() {
+        let mut st = AppState::new(Config::default());
+        let hist_idx = st
+            .categories
+            .iter()
+            .position(|(c, _)| *c == Category::History)
+            .expect("History category");
+        st.active_category = hist_idx;
+        st.categories[hist_idx].1 = vec![
+            VideoItem {
+                id: "vid_regular_1".into(),
+                title: "Regular Video".into(),
+                duration: Some(900),
+                ..Default::default()
+            },
+            VideoItem {
+                id: "vid_short_flag".into(),
+                title: "Short via flag".into(),
+                is_short_flag: true,
+                duration: Some(45),
+                ..Default::default()
+            },
+            VideoItem {
+                id: "vid_short_url".into(),
+                title: "Short via URL".into(),
+                webpage_url: Some("https://www.youtube.com/shorts/vid_short_url".into()),
+                duration: Some(30),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(st.history_subtab_counts(), (3, 1, 2));
+        assert_eq!(st.current_filtered_videos().len(), 3);
+
+        st.category_cursors[hist_idx] = 2;
+        st.set_history_filter(HistoryFilter::Videos);
+        assert_eq!(st.category_cursors[hist_idx], 0);
+        let vids = st.current_filtered_videos();
+        assert_eq!(vids.len(), 1);
+        assert_eq!(vids[0].id, "vid_regular_1");
+
+        st.set_history_filter(HistoryFilter::Shorts);
+        // Explicit History subtab stays consistent even when global ContentFilter::Longform is active
+        st.content_filter = ContentFilter::Longform;
+        let shorts = st.current_filtered_videos();
+        assert_eq!(shorts.len(), 2);
+        assert!(shorts.iter().all(|v| v.is_shorts()));
+
+        // Underlying raw History list stays untouched for SQLite persistence
+        assert_eq!(st.categories[hist_idx].1.len(), 3);
     }
 }

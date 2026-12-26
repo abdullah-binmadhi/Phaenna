@@ -199,7 +199,7 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
             Constraint::Length(1), // 2: Mode pills (Eco / Balanced / Quality / Custom)
             Constraint::Length(1), // 3: Profiles Dropdown trigger
             Constraint::Length(1), // 4: Decode Recipe Dropdown + [ ! ] Guide button
-            Constraint::Length(1), // 5: Spacer
+            Constraint::Length(1), // 5: GPU Backend / Wayland Safety pills
             Constraint::Length(4), // 6: Stretched symmetrical Resource & Thermal Budget
             Constraint::Length(1), // 7: Spacer
             Constraint::Min(5),    // 8: Picture Enhancement (Shaders)
@@ -409,6 +409,46 @@ fn render_quality_and_mode_pane(frame: &mut Frame, area: Rect, state: &mut AppSt
         rows[4],
         Some((" Decode:  ", Style::default().fg(theme.text_dim))),
         &dec_pills,
+        hits,
+    );
+
+    // 5: GPU Backend / Wayland Safety pills (persistent in config.toml)
+    let gpu_pills: Vec<(String, Style, PlayOptionsHit)> =
+        crate::config::GpuBackendPreference::ALL
+            .iter()
+            .map(|pref| {
+                let active = state.config.gpu_backend == *pref;
+                let lbl = if rows[5].width >= 56 {
+                    pref.label()
+                } else {
+                    pref.short_label()
+                };
+                (
+                    if active {
+                        format!("[{lbl}]")
+                    } else {
+                        format!(" {lbl} ")
+                    },
+                    if active {
+                        Style::default()
+                            .fg(if *pref == crate::config::GpuBackendPreference::SafeWayland {
+                                amber
+                            } else {
+                                emerald
+                            })
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text_dim)
+                    },
+                    PlayOptionsHit::SetGpuBackend(*pref),
+                )
+            })
+            .collect();
+    render_inline_pills(
+        frame,
+        rows[5],
+        Some((" GPU API: ", Style::default().fg(theme.text_dim))),
+        &gpu_pills,
         hits,
     );
 

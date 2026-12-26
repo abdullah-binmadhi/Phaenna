@@ -98,6 +98,189 @@ pub fn trim_version_line(raw: &str) -> String {
     s.to_string()
 }
 
+/// Privacy-safe OS / distro / kernel summary (no hostnames or usernames).
+pub fn detect_os_summary() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|txt| {
+                txt.lines().find_map(|l| {
+                    l.strip_prefix("PRETTY_NAME=")
+                        .map(|v| v.trim().trim_matches('"').to_string())
+                })
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Linux".to_string());
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match kernel {
+            Some(k) => format!("{distro} (kernel {k}, {})", std::env::consts::ARCH),
+            None => format!("{distro} ({})", std::env::consts::ARCH),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ver = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        match ver {
+            Some(v) => format!("macOS {v} ({})", std::env::consts::ARCH),
+            None => format!("macOS ({})", std::env::consts::ARCH),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        format!("Windows ({})", std::env::consts::ARCH)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
+    }
+}
+
+/// Privacy-safe display server & compositor summary (never includes socket paths or signatures).
+pub fn detect_display_summary() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let session = if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
+        {
+            "Wayland"
+        } else if std::env::var_os("DISPLAY").is_some() {
+            "X11"
+        } else {
+            "Headless/TTY"
+        };
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let compositor = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            || desktop
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains("hyprland"))
+        {
+            let ver = std::process::Command::new("hyprctl")
+                .arg("version")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    s.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(|l| {
+                            let clean = l.split(" built from ").next().unwrap_or(l).trim();
+                            clip_detail(clean, 48)
+                        })
+                });
+            match ver {
+                Some(v) if v.to_ascii_lowercase().starts_with("hyprland") => v,
+                Some(v) => format!("Hyprland ({v})"),
+                None => "Hyprland".to_string(),
+            }
+        } else if std::env::var_os("SWAYSOCK").is_some() {
+            let ver = std::process::Command::new("sway")
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .next()
+                        .map(|l| clip_detail(l.trim(), 48))
+                });
+            ver.unwrap_or_else(|| "Sway".to_string())
+        } else {
+            desktop.clone().unwrap_or_else(|| "unknown".to_string())
+        };
+        match desktop {
+            Some(d) if !compositor.to_ascii_lowercase().contains(&d.to_ascii_lowercase()) => {
+                format!("{session} · {compositor} (desktop={d})")
+            }
+            _ => format!("{session} · {compositor}"),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Quartz / Metal".to_string()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows DWM / D3D11".to_string()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        "unknown".to_string()
+    }
+}
+
+/// Check whether the user has a local `mpv.conf` (counts active lines only; NEVER reads contents).
+pub fn detect_user_mpv_conf_status() -> String {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(mpv_home) = std::env::var("MPV_HOME") {
+        let trimmed = mpv_home.trim();
+        if !trimmed.is_empty() {
+            candidates.push(std::path::PathBuf::from(trimmed).join("mpv.conf"));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            candidates.push(std::path::PathBuf::from(trimmed).join("mpv").join("mpv.conf"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                std::path::PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("mpv")
+                    .join("mpv.conf"),
+            );
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            candidates.push(std::path::PathBuf::from(trimmed).join("mpv").join("mpv.conf"));
+        }
+    }
+
+    for path in candidates {
+        if path.is_file() {
+            let active_lines = std::fs::read_to_string(&path)
+                .map(|txt| {
+                    txt.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .count()
+                })
+                .unwrap_or(0);
+            return format!("present ({active_lines} active lines)");
+        }
+    }
+    "none".to_string()
+}
+
 /// Side-effect-free terminal graphics protocol classification from environment variables.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_graphics_protocol(
@@ -210,6 +393,11 @@ pub fn collect_doctor_report() -> String {
 
     let install_channel = crate::services::updater::detect_install_channel();
     let exe_path = crate::services::updater::current_executable_display_path();
+    let os_summary = detect_os_summary();
+    let display_summary = detect_display_summary();
+    let dev = crate::services::platform::detect_device_profile();
+    let caps = crate::services::platform::detect_player_capabilities();
+    let mpv_conf_status = detect_user_mpv_conf_status();
 
     let mut out = String::new();
     let _ = writeln!(
@@ -218,8 +406,18 @@ pub fn collect_doctor_report() -> String {
         crate::services::updater::short_version(),
         env!("PHAENNA_GIT_SHA")
     );
+    let _ = writeln!(out, "  OS       : {os_summary}");
+    let _ = writeln!(out, "  Display  : {display_summary}");
+    let _ = writeln!(
+        out,
+        "  GPU/VO   : {} · vo={} · gpu-api={} · cs-hint={}",
+        dev.inspector_header(),
+        caps.effective_vo(),
+        caps.effective_gpu_api(dev),
+        if caps.has_target_colorspace_hint { "yes" } else { "no" }
+    );
     let _ = writeln!(out, "  Install  : {} ({})", install_channel.label(), exe_path);
-    let _ = writeln!(out, "  mpv      : {mpv_ver}");
+    let _ = writeln!(out, "  mpv      : {mpv_ver} · user mpv.conf: {mpv_conf_status}");
     let _ = writeln!(out, "  yt-dlp   : {ytdlp_ver}");
     let _ = writeln!(out, "  deno     : {deno_ver}");
     let _ = writeln!(out, "  ffmpeg   : {ffmpeg_ver}");
