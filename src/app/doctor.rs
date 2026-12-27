@@ -442,11 +442,18 @@ pub fn collect_doctor_report() -> String {
         match popup_browser {
             Some(b) => format!("READY ({b} Popup + Cookie Import + OAuth PKCE)"),
             None => {
-                "READY (Cookie Import + OAuth PKCE; install Firefox or Chromium for Popup)"
+                "READY (Cookie Import + OAuth PKCE; install Chrome, Firefox, Brave, or Zen for Popup)"
                     .to_string()
             }
         }
     );
+    if let Some(advice) = crate::services::auth::detect_safe_chromium_cleanup_advice() {
+        let _ = writeln!(
+            out,
+            "  Cleanup  : Chromium (~600 MB) is no longer needed (using {}). Run: {}",
+            advice.replacement_engine, advice.uninstall_command
+        );
+    }
     let _ = writeln!(out, "  Config   : {cfg_path}");
     let _ = writeln!(out, "  Database : {db_path_str}");
     let _ = writeln!(out, "  Logs     : {logs_dir_str}");

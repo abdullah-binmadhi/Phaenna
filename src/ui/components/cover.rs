@@ -309,6 +309,7 @@ pub fn stylize_thumbnail(
 
 /// Render an embedded static preview image (e.g., What's New UI screenshots) at crisp Full HD,
 /// centered and aspect-accurate inside `area`, bypassing the user's retro thumbnail setting.
+#[allow(dead_code)]
 pub fn render_embedded_image_preview(
     frame: &mut Frame,
     area: Rect,

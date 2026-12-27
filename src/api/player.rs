@@ -603,6 +603,80 @@ pub fn resolve_hud_font_family() -> &'static str {
         .as_str()
 }
 
+/// Resolve a crisp serif font (for Death Note, Baroque Requiem, and editorial watercolor plates).
+pub fn resolve_serif_font_family() -> &'static str {
+    static SERIF_FONT: OnceLock<String> = OnceLock::new();
+    SERIF_FONT
+        .get_or_init(|| {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                "Georgia".to_string()
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                for candidate in [
+                    "Noto Serif",
+                    "Liberation Serif",
+                    "DejaVu Serif",
+                    "Georgia",
+                ] {
+                    if let Ok(out) = std::process::Command::new("fc-match")
+                        .args(["--format=%{family}", &format!("{candidate}:lang=und")])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let matched = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if matched.eq_ignore_ascii_case(candidate) {
+                                return candidate.to_string();
+                            }
+                        }
+                    }
+                }
+                "Noto Serif".to_string()
+            }
+        })
+        .as_str()
+}
+
+/// Resolve a crisp monospace font (for Serial Experiments Lain NAVI/Wired & Detective L telemetry).
+pub fn resolve_mono_font_family() -> &'static str {
+    static MONO_FONT: OnceLock<String> = OnceLock::new();
+    MONO_FONT
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                "Menlo".to_string()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "Consolas".to_string()
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                for candidate in [
+                    "JetBrains Mono",
+                    "Noto Sans Mono",
+                    "Liberation Mono",
+                    "DejaVu Sans Mono",
+                ] {
+                    if let Ok(out) = std::process::Command::new("fc-match")
+                        .args(["--format=%{family}", &format!("{candidate}:lang=und")])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let matched = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if matched.eq_ignore_ascii_case(candidate) {
+                                return candidate.to_string();
+                            }
+                        }
+                    }
+                }
+                "Noto Sans Mono".to_string()
+            }
+        })
+        .as_str()
+}
+
 /// Concise preset labels shared between initial `--script-opts` and live IPC `SyncHudPresets`.
 pub struct HudPresetLabels {
     pub pic_preset: String,
@@ -1125,7 +1199,7 @@ end)
 "#;
 
 const PHAENNA_LOADER_LUA: &str = r##"-- Phaenna Unified Player Overlay Engine:
---   1. Solus-Style Y2K Anime Loading Card & Buffering Overlay
+--   1. Fine-Art Gallery Plate Loading Card & Living-Atmosphere Buffering Overlay
 --   2. Floating Borderless Picture-in-Picture Controller ([p] toggle, [P] cycle corner/size)
 --   3. Multi-Color Curated Bento Info HUD ([i] 6s toggle, [I] 1Hz pin, [F1] raw stats)
 local ov = mp.create_osd_overlay("ass-events")
@@ -1141,7 +1215,7 @@ local channel = mp.get_opt("phaenna_channel") or ""
 local qual = mp.get_opt("phaenna_quality") or "HD"
 local meta = mp.get_opt("phaenna_meta") or "PHAENNA STUDIO"
 local card_dir = mp.get_opt("phaenna_card_dir") or ""
-local card_count = math.max(1, tonumber(mp.get_opt("phaenna_card_count") or "11") or 11)
+local card_count = math.max(1, tonumber(mp.get_opt("phaenna_card_count") or "19") or 19)
 local card_idx = (tonumber(mp.get_opt("phaenna_card_idx") or "0") or 0) % card_count
 local pip_active = (mp.get_opt("phaenna_auto_pip") or "0") == "1"
 
@@ -1150,63 +1224,252 @@ local function esc_ass(s)
     return tostring(s):gsub("[{}]", ""):gsub("[\r\n]+", " ")
 end
 
+local hud_font = esc_ass(mp.get_opt("phaenna_hud_font") or "Noto Sans")
+local hud_fn = "\\fn" .. hud_font
+
 title = esc_ass(title)
 channel = esc_ass(channel)
 qual = esc_ass(qual)
 meta = esc_ass(meta)
 
-local function wrap_two_lines(str, max_col)
-    if #str <= max_col then return str, "" end
-    local cut = max_col
-    for i = max_col, math.max(12, max_col - 14), -1 do
-        if string.sub(str, i, i) == " " then
-            cut = i
+-- =============================================================================
+-- 1. 19-Screen Bespoke Anime Exhibition Loader & Buffering Engine
+--    Every plate has its own full-screen spatial composition, variable BGRA
+--    dimensions & frame silhouette, anime-authentic font family (Sans/Serif/Mono),
+--    bespoke background lore geometry, custom progress bar, and animated motifs.
+--    Keybind legend intentionally omitted for pure uninterrupted cinema craft.
+--    All state & dispatchers live inside `L` to stay well below Lua's 200-local cap.
+-- =============================================================================
+local L = {
+    overlay_id = 61,
+    phase = 0.0,
+    anim_t = 0.0,
+    cache_pct = nil,
+    cache_speed = 0,
+    cache_dur = 0,
+    is_loading = true,
+    is_initial_boot = true,
+    timer = nil,
+    overlay_shown = false,
+    shown_card = -1,
+    shown_x = -1,
+    shown_y = -1,
+    shown_w = -1,
+    shown_h = -1,
+    fonts = {
+        sans  = "\\fn" .. esc_ass(mp.get_opt("phaenna_hud_font") or "Noto Sans"),
+        serif = "\\fn" .. esc_ass(mp.get_opt("phaenna_serif_font") or "Noto Serif"),
+        mono  = "\\fn" .. esc_ass(mp.get_opt("phaenna_mono_font") or "JetBrains Mono"),
+    },
+    themes = {
+        -- 1 (idx 0): Juuzou Suzuya (Black Hair Sumi Ink) · Tokyo Ghoul:re
+        {
+            tag = "XIII // SUMI STITCH", kicker = "TOKYO GHOUL :RE",
+            boot_hdr = "NOW LOADING...", buf_hdr = "STITCHING STREAM...",
+            col = "&H481DE1&", col2 = "&HF4F0EE&", bg = "&H0C0A0D&", sub = "&H92829A&",
+            font = "sans", layout = "left_art", bg_style = "slash_xiii", bar_style = "stitch_thread", mote_style = "crimson_x",
+            pw = 480, ph = 540, ax = 64, ay = 90,
+        },
+        -- 2 (idx 1): Illumi Zoldyck (Falling Upside-Down) · Hunter x Hunter
+        {
+            tag = "ZOLDYCK // TEAL ABYSS", kicker = "HUNTER X HUNTER",
+            boot_hdr = "DESCENDING...", buf_hdr = "BUFFERING STREAM...",
+            col = "&HBFD42D&", col2 = "&HF1FBCC&", bg = "&H100E08&", sub = "&H8CA6A2&",
+            font = "sans", layout = "right_art", bg_style = "vertical_abyss", bar_style = "jade_current", mote_style = "falling_abyss",
+            pw = 480, ph = 560, ax = 736, ay = 80,
+        },
+        -- 3 (idx 2): Juuzou Suzuya (Painterly Impasto) · Tokyo Ghoul:re
+        {
+            tag = "CRIMSON IMPASTO", kicker = "ISHIDA PALETTE  ·  III",
+            boot_hdr = "NOW LOADING...", buf_hdr = "BUFFERING STREAM...",
+            col = "&H8571FB&", col2 = "&HE1D5CB&", bg = "&H0E0B10&", sub = "&H9E8A98&",
+            font = "serif", layout = "right_art", bg_style = "watercolor_cloud", bar_style = "brush_wash", mote_style = "petal_drift",
+            pw = 500, ph = 560, ax = 720, ay = 80,
+        },
+        -- 4 (idx 3): Illumi Zoldyck (Black Turtleneck Ink) · Hunter x Hunter
+        {
+            tag = "PORCELAIN INK", kicker = "EDITION IV  ·  MONOCHROME",
+            boot_hdr = "NOW LOADING...", buf_hdr = "BUFFERING STREAM...",
+            col = "&HE1D5CB&", col2 = "&HB8A394&", bg = "&H0F0C0B&", sub = "&H8C8A88&",
+            font = "serif", layout = "left_art", bg_style = "swiss_monograph", bar_style = "swiss_rule", mote_style = "still_veil",
+            pw = 470, ph = 550, ax = 72, ay = 85,
+        },
+        -- 5 (idx 4): Ken Kaneki (Monochrome Hatching) · Tokyo Ghoul
+        {
+            tag = "1000 - 7 // INK SPLATTER", kicker = "TOKYO GHOUL ARCHIVE",
+            boot_hdr = "NOW LOADING...", buf_hdr = "RECOVERING STREAM...",
+            col = "&HF2F0F0&", col2 = "&H481DE1&", bg = "&H0C0A0A&", sub = "&H8E8C8E&",
+            font = "sans", layout = "left_art", bg_style = "manga_1000_7", bar_style = "manga_ink", mote_style = "ash_higanbana",
+            pw = 490, ph = 530, ax = 62, ay = 95,
+        },
+        -- 6 (idx 5): Nagi Seishiro (Glowing Eyes) · Blue Lock
+        {
+            tag = "EGOIST // PHOSPHOR GAZE", kicker = "BLUE LOCK  ·  FLOW STATE",
+            boot_hdr = "AWAKENING STREAM...", buf_hdr = "SYNCING FLOW...",
+            col = "&HFAA560&", col2 = "&HFFF9F0&", bg = "&H120B08&", sub = "&H948C82&",
+            font = "sans", layout = "left_art", bg_style = "bluelock_grid", bar_style = "ego_blocks", mote_style = "ego_sparks",
+            pw = 490, ph = 510, ax = 62, ay = 105,
+        },
+        -- 7 (idx 6): Feitan Portor (Straitjacket Corridor) · Hunter x Hunter
+        {
+            tag = "REEL 07 // SEPIA CORRIDOR", kicker = "PHANTOM TROUPE  ·  NO. 02",
+            boot_hdr = "LOADING REEL...", buf_hdr = "BUFFERING REEL...",
+            col = "&H8FC2D6&", col2 = "&H608B9E&", bg = "&H090D0F&", sub = "&H8A98A0&",
+            font = "mono", layout = "left_art", bg_style = "corridor_shafts", bar_style = "film_sprockets", mote_style = "corridor_dust",
+            pw = 610, ph = 430, ax = 48, ay = 145,
+        },
+        -- 8 (idx 7): Hisoka Morow (Moonlit Tower) · Hunter x Hunter
+        {
+            tag = "ARCANA IV // THE MAGICIAN", kicker = "MOONLIT TOWER  ·  NO. 04",
+            boot_hdr = "DEALING STREAM...", buf_hdr = "BUFFERING STREAM...",
+            col = "&HFAA560&", col2 = "&HF979E8&", bg = "&H150C08&", sub = "&H9E9088&",
+            font = "serif", layout = "right_art", bg_style = "arcana_diamond", bar_style = "bungee_ribbon", mote_style = "arcana_diamonds",
+            pw = 600, ph = 400, ax = 632, ay = 160,
+        },
+        -- 9 (idx 8): Illumi Zoldyck (Silver Needles) · Hunter x Hunter
+        {
+            tag = "MANIPULATION // NEEDLE ARRAY", kicker = "NEN SPECIMEN  ·  IX",
+            boot_hdr = "CALIBRATING...", buf_hdr = "BUFFERING STREAM...",
+            col = "&HFCB4A5&", col2 = "&HF0E8E2&", bg = "&H110B0A&", sub = "&H988E8C&",
+            font = "mono", layout = "left_art", bg_style = "needle_web", bar_style = "needle_rail", mote_style = "needle_pings",
+            pw = 480, ph = 550, ax = 66, ay = 85,
+        },
+        -- 10 (idx 9): Chrollo Lucilfer (Obsidian Throne) · Hunter x Hunter
+        {
+            tag = "GILDED REQUIEM", kicker = "BANDIT'S SECRET  ·  YORKNEW",
+            boot_hdr = "PREPARING REQUIEM...", buf_hdr = "BUFFERING REQUIEM...",
+            col = "&H0B9EF5&", col2 = "&H9EE0FD&", bg = "&H070C10&", sub = "&H8698A8&",
+            font = "serif", layout = "center_top", bg_style = "cathedral_requiem", bar_style = "gilded_filigree", mote_style = "cathedral_embers",
+            pw = 660, ph = 390, ax = 310, ay = 42,
+        },
+        -- 11 (idx 10): Feitan Portor (Crimson Grimoire) · Hunter x Hunter
+        {
+            tag = "PAIN PACKER // RISING SUN", kicker = "CRIMSON GRIMOIRE  ·  XI",
+            boot_hdr = "IGNITING STREAM...", buf_hdr = "BUFFERING STREAM...",
+            col = "&H4444EF&", col2 = "&H0B9EF5&", bg = "&H090911&", sub = "&H8E8298&",
+            font = "serif", layout = "right_art", bg_style = "rising_sun", bar_style = "ember_furnace", mote_style = "furnace_embers",
+            pw = 480, ph = 550, ax = 736, ay = 85,
+        },
+        -- 12 (idx 11): Feitan Portor (Noir Charcoal Sketch) · Hunter x Hunter
+        {
+            tag = "METEOR CITY // PHANTOM NOIR", kicker = "SPIDER NO. 02  ·  XII",
+            boot_hdr = "NOW LOADING...", buf_hdr = "BUFFERING STREAM...",
+            col = "&HB8A394&", col2 = "&HF9F5F1&", bg = "&H0F0D0C&", sub = "&H928E8C&",
+            font = "sans", layout = "left_art", bg_style = "alley_slats", bar_style = "charcoal_slash", mote_style = "slanted_ash",
+            pw = 480, ph = 540, ax = 64, ay = 90,
+        },
+        -- 13 (idx 12): Juuzou Suzuya (Young Jump Watercolor) · Tokyo Ghoul:re
+        {
+            tag = "SCARLET WASH", kicker = "EXHIBITION PLATE  ·  XIII",
+            boot_hdr = "NOW LOADING...", buf_hdr = "BUFFERING STREAM...",
+            col = "&H5E3FF4&", col2 = "&HC9A9B8&", bg = "&H0D0A10&", sub = "&H9C889A&",
+            font = "serif", layout = "left_art", bg_style = "watercolor_cloud", bar_style = "brush_wash", mote_style = "petal_drift",
+            pw = 500, ph = 560, ax = 62, ay = 80,
+        },
+        -- 14 (idx 13): Ken Kaneki / Haise (Obsidian Threads) · Tokyo Ghoul
+        {
+            tag = "OBSIDIAN THREADS", kicker = "VOID STUDY  ·  XIV",
+            boot_hdr = "NOW LOADING...", buf_hdr = "BUFFERING STREAM...",
+            col = "&HFCFAF8&", col2 = "&HB8A394&", bg = "&H070505&", sub = "&H8E8C8C&",
+            font = "sans", layout = "center_top", bg_style = "void_threads", bar_style = "spider_thread", mote_style = "thread_shimmer",
+            pw = 680, ph = 400, ax = 300, ay = 38,
+        },
+        -- 15 (idx 14): Misa Amane & Rem (Gothic Arch & Scythe) · Death Note
+        {
+            tag = "SECOND KIRA // SHINIGAMI", kicker = "DEATH NOTE  ·  RULE IV",
+            boot_hdr = "NOW LOADING...", buf_hdr = "BUFFERING STREAM...",
+            col = "&H83B4D4&", col2 = "&H3C12BE&", bg = "&H0B090A&", sub = "&H8E9AA6&",
+            font = "serif", layout = "left_art", bg_style = "gothic_cathedral", bar_style = "gothic_quill", mote_style = "candle_ash",
+            pw = 490, ph = 580, ax = 66, ay = 70,
+        },
+        -- 16 (idx 15): L Lawliet (Indigo Watercolor Detective) · Death Note
+        {
+            tag = "CASE FILE // KIRA INVESTIGATION", kicker = "DETECTIVE L  ·  XVI",
+            boot_hdr = "ANALYZING STREAM...", buf_hdr = "RECALCULATING...",
+            col = "&HB8967C&", col2 = "&HFCFAF8&", bg = "&H0F0A08&", sub = "&H9C8C7E&",
+            font = "serif", layout = "right_art", bg_style = "l_monitor", bar_style = "l_probability", mote_style = "l_mist",
+            pw = 480, ph = 560, ax = 736, ay = 80,
+        },
+        -- 17 (idx 16): Lain Iwakura (Fisheye Wired Rig) · Serial Experiments Lain
+        {
+            tag = "LAYER 01 // WEIRD", kicker = "PRESENT DAY  ·  PRESENT TIME",
+            boot_hdr = "CONNECTING TO THE WIRED...", buf_hdr = "SYNCING WIRED LAYER...",
+            col = "&H60A8E8&", col2 = "&HCCE6F5&", bg = "&H070A0D&", sub = "&H8298B0&",
+            font = "mono", layout = "left_art", bg_style = "navi_powerlines", bar_style = "navi_blocks", mote_style = "crt_scanbeam",
+            pw = 580, ph = 450, ax = 50, ay = 135,
+        },
+        -- 18 (idx 17): Lain Iwakura (Ethereal Pastel Gouache) · Serial Experiments Lain
+        {
+            tag = "CLOSE THE WORLD", kicker = "OPEN THE NEXT  ·  XVIII",
+            boot_hdr = "NOW LOADING...", buf_hdr = "DRIFTING STREAM...",
+            col = "&H98A9C9&", col2 = "&HD8E4ED&", bg = "&H0E1012&", sub = "&H969CA4&",
+            font = "serif", layout = "right_art", bg_style = "lain_dream", bar_style = "sunlight_filament", mote_style = "sunlit_dust",
+            pw = 480, ph = 560, ax = 736, ay = 80,
+        },
+        -- 19 (idx 18): Lain Iwakura (Cyber CRT Chromatic Shadow) · Serial Experiments Lain
+        {
+            tag = "PROTOCOL 07 // LAYER: WIRED", kicker = "WIRED GHOST  ·  XIX",
+            boot_hdr = "LINKING WIRED...", buf_hdr = "RESYNCING SIGNAL...",
+            col = "&HEED322&", col2 = "&H5E3FF4&", bg = "&H100706&", sub = "&H9C927E&",
+            font = "mono", layout = "left_art", bg_style = "wired_protocol", bar_style = "wired_signal", mote_style = "vhs_glitch",
+            pw = 500, ph = 500, ax = 62, ay = 110, chromatic = true,
+        },
+    },
+    motes = {
+        { x = 76,   y = 610, spd = 16, sway = 9,  sz = 2.4, ph = 0.2 },
+        { x = 158,  y = 145, spd = 12, sway = 7,  sz = 2.0, ph = 1.7 },
+        { x = 320,  y = 540, spd = 15, sway = 8,  sz = 2.1, ph = 2.4 },
+        { x = 516,  y = 480, spd = 18, sway = 11, sz = 2.6, ph = 2.9 },
+        { x = 588,  y = 210, spd = 13, sway = 8,  sz = 1.9, ph = 4.1 },
+        { x = 714,  y = 120, spd = 14, sway = 10, sz = 2.2, ph = 0.9 },
+        { x = 860,  y = 620, spd = 17, sway = 12, sz = 2.5, ph = 3.4 },
+        { x = 1015, y = 160, spd = 11, sway = 8,  sz = 2.1, ph = 5.0 },
+        { x = 1138, y = 310, spd = 19, sway = 10, sz = 2.7, ph = 2.2 },
+        { x = 1208, y = 520, spd = 15, sway = 9,  sz = 2.3, ph = 4.6 },
+    },
+}
+
+function L.utf8_char_offsets(str)
+    local offs = {}
+    local i = 1
+    local n = #str
+    while i <= n do
+        local b = string.byte(str, i)
+        if b < 0x80 or b >= 0xC0 then
+            offs[#offs + 1] = i
+        end
+        i = i + 1
+    end
+    return offs
+end
+
+function L.utf8_truncate(str, max_chars)
+    local offs = L.utf8_char_offsets(str)
+    if #offs <= max_chars then return str end
+    local keep = math.max(1, max_chars - 3)
+    local end_byte = (offs[keep + 1] or (#str + 1)) - 1
+    return string.sub(str, 1, end_byte) .. "..."
+end
+
+function L.utf8_wrap_two_lines(str, max_chars)
+    local offs = L.utf8_char_offsets(str)
+    if #offs <= max_chars then return str, "" end
+    local cut_c = max_chars
+    local min_c = math.max(10, max_chars - 12)
+    for c = max_chars, min_c, -1 do
+        if string.byte(str, offs[c]) == 32 then
+            cut_c = c
             break
         end
     end
-    local l1 = string.sub(str, 1, cut):gsub("%s+$", "")
-    local l2 = string.sub(str, cut + 1):gsub("^%s+", "")
-    if #l2 > max_col then l2 = string.sub(l2, 1, max_col - 3) .. "..." end
+    local cut_byte = (offs[cut_c + 1] or (#str + 1)) - 1
+    local l1 = string.sub(str, 1, cut_byte):gsub("%s+$", "")
+    local l2 = string.sub(str, cut_byte + 1):gsub("^%s+", "")
+    l2 = L.utf8_truncate(l2, max_chars)
     return l1, l2
 end
 
-local title_l1, title_l2 = wrap_two_lines(title, 38)
-
--- =============================================================================
--- 1. Unique Y2K Anime Portrait Loader & Mid-Stream Buffering Overlay
---    Uses mpv `overlay-add` (bitmap above ASS) for the crisp left 460x460 Y2K
---    portrait and `ass-events` for the unified CRT frame, status & live bar.
---    No rectangular fallback box — every stall rotates to a unique anime card!
--- =============================================================================
-local y2k_themes = {
-    { tag = "CRT PHOSPHOR",  col = "&H87E76E&" },
-    { tag = "CYBER AUDIO",   col = "&HFAA560&" },
-    { tag = "INK SKETCH",    col = "&HEBE7E5&" },
-    { tag = "MIDNIGHT DECK", col = "&HFCB4A5&" },
-    { tag = "MINT STAR",     col = "&HACEF86&" },
-    { tag = "NEON CAT",      col = "&HF88C81&" },
-    { tag = "HALFTONE STAR", col = "&HE1D5CB&" },
-    { tag = "CYBER VIOLET",  col = "&HFC84C0&" },
-    { tag = "CYAN HALO",     col = "&HD4EA5E&" },
-    { tag = "ICE MATRIX",    col = "&HFDC593&" },
-    { tag = "TEAL SIGNAL",   col = "&HBFD42D&" },
-}
-
-local OVERLAY_ID = 61
-local phase = 0.0
-local cache_pct = nil
-local cache_speed = 0
-local cache_dur = 0
-local is_loading = true
-local is_initial_boot = true
-local timer = nil
-local overlay_shown = false
-local shown_card = -1
-local shown_x = -1
-local shown_y = -1
-local shown_sz = -1
-
-local function fmt_speed(bps)
+function L.fmt_speed(bps)
     if not bps or bps <= 0 then return "" end
     if bps >= 1048576 then
         return string.format("%.1f MB/s", bps / 1048576.0)
@@ -1216,27 +1479,26 @@ local function fmt_speed(bps)
     return string.format("%d B/s", math.floor(bps))
 end
 
-local function file_exists(p)
+function L.file_exists(p)
     if not p or p == "" then return false end
     local f = io.open(p, "rb")
     if f then f:close(); return true end
     return false
 end
 
-local function portrait_path_for(idx)
+function L.portrait_path_for(idx)
     if card_dir == "" then return nil end
-    local p = string.format("%s/y2k_%d.bgra", card_dir, idx % card_count)
-    if file_exists(p) then return p end
+    local p = string.format("%s/plate_%d.bgra", card_dir, idx % card_count)
+    if L.file_exists(p) then return p end
     return nil
 end
 
-local function advance_unique_card()
-    -- Step by 3 (coprime to 11) so mid-stream buffer stalls rotate through
-    -- fresh cards without colliding with sequential deck order.
+function L.advance_unique_card()
+    -- Step by 3 (coprime to 19) so mid-stream stalls rotate across distinct worlds.
     local stride = (card_count > 3 and (card_count % 3 ~= 0)) and 3 or 1
     for step = 1, card_count do
         local candidate = (card_idx + step * stride) % card_count
-        if portrait_path_for(candidate) then
+        if L.portrait_path_for(candidate) then
             card_idx = candidate
             return
         end
@@ -1244,20 +1506,662 @@ local function advance_unique_card()
     card_idx = (card_idx + 1) % card_count
 end
 
-local function clear_bitmap_overlay()
-    if overlay_shown then
-        mp.command_native({ name = "overlay-remove", id = OVERLAY_ID })
-        overlay_shown = false
-        shown_card = -1
-        shown_x = -1
-        shown_y = -1
-        shown_sz = -1
+function L.clear_bitmap_overlay()
+    if L.overlay_shown then
+        mp.command_native({ name = "overlay-remove", id = L.overlay_id })
+        L.overlay_shown = false
+        L.shown_card = -1
+        L.shown_x = -1
+        L.shown_y = -1
+        L.shown_w = -1
+        L.shown_h = -1
     end
 end
 
-local function render_loader()
-    if not is_loading then
-        clear_bitmap_overlay()
+function L.ass_alpha_hex(opacity)
+    local clamped = math.max(0.0, math.min(1.0, opacity))
+    local a = math.floor((1.0 - clamped) * 255.0 + 0.5)
+    return string.format("&H%02X&", a)
+end
+
+function L.diamond_path(cx, cy, r)
+    return string.format(
+        "m %d %d l %d %d l %d %d l %d %d",
+        cx, cy - r, cx + r, cy, cx, cy + r, cx - r, cy
+    )
+end
+
+function L.cross_x_path(cx, cy, r, t)
+    local a = math.max(1, r)
+    local b = math.max(1, t)
+    return string.format(
+        "m %d %d l %d %d l %d %d l %d %d m %d %d l %d %d l %d %d l %d %d",
+        cx - a, cy - a + b, cx - a + b, cy - a, cx + a, cy + a - b, cx + a - b, cy + a,
+        cx + a - b, cy - a, cx + a, cy - a + b, cx - a + b, cy + a, cx - a, cy + a - b
+    )
+end
+
+-- =============================================================================
+-- Bespoke Full-Screen Background Worlds (pure ASS vector geometry, zero emojis)
+-- =============================================================================
+function L.draw_background(push, th, osd_w, osd_h, px, py, ps)
+    local st = th.bg_style
+    local breath = 0.13 + 0.04 * math.sin(L.anim_t * 1.35)
+    local aura_a = L.ass_alpha_hex(breath)
+
+    -- Base harmonized obsidian canvas
+    push(string.format(
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H03&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+        th.bg, osd_w, osd_w, osd_h, osd_h
+    ))
+
+    -- Soft ambient stage glow localized behind each plate's unique coordinates
+    push(string.format(
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a%s\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+        math.max(16, ps(38)), th.col, aura_a,
+        px(th.ax + 24), py(th.ay + 24),
+        px(th.ax + th.pw - 24), py(th.ay + 24),
+        px(th.ax + th.pw - 24), py(th.ay + th.ph - 24),
+        px(th.ax + 24), py(th.ay + th.ph - 24)
+    ))
+
+    if st == "slash_xiii" then
+        -- Juuzou Sumi: dramatic diagonal ink-slash beam + oversized faint XIII watermark
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H181418&\\1a&H38&\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+            px(340), px(590), px(250), py(720), px(0), py(720)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HB4&\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+            th.col, px(590), px(593), px(253), py(720), px(250), py(720)
+        ))
+        push(string.format(
+            "{\\an9\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\fsp8\\1c%s\\1a&HE4&}XIII",
+            px(1230), py(70), L.fonts.sans, math.max(48, ps(168)), th.col
+        ))
+        -- Razor crop marks in opposite corners
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H40&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(24), py(24), px(64), py(24), px(64), py(26), px(24), py(26)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H40&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(1216), py(694), px(1256), py(694), px(1256), py(696), px(1216), py(696)
+        ))
+
+    elseif st == "vertical_abyss" then
+        -- Illumi Falling: slender vertical teal plumb filaments descending from top edge
+        for _, vx in ipairs({ 696, 738, 976, 1214, 1244 }) do
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HC2&\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+                th.col, px(vx), px(vx) + 1, px(vx) + 1, py(720), px(vx), py(720)
+            ))
+        end
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H86&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(54), py(190), px(56), py(190), px(56), py(510), px(54), py(510)
+        ))
+
+    elseif st == "watercolor_cloud" then
+        -- Juuzou Impasto / Young Jump: floating blurred pastel/scarlet pigment washes
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a&HE6&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            math.max(24, ps(54)), th.col, px(90), py(70), px(480), py(120), px(420), py(420), px(60), py(360)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a&HE8&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            math.max(24, ps(54)), th.col2, px(760), py(320), px(1200), py(280), px(1220), py(660), px(810), py(620)
+        ))
+        if th.layout == "left_art" then
+            -- Vertical editorial hairline & subtle Roman XIII stamp
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HB8&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+                th.col, px(584), py(140), px(585), py(140), px(585), py(580), px(584), py(580)
+            ))
+        end
+
+    elseif st == "swiss_monograph" then
+        -- Illumi Turtleneck: pure Swiss exhibition margin + single architectural silver divider
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HD4&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(34), py(34), px(1246), py(34), px(1246), py(686), px(34), py(686)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H9E&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(574), py(96), px(575), py(96), px(575), py(624), px(574), py(624)
+        ))
+
+    elseif st == "manga_1000_7" then
+        -- Kaneki Hatching: stark manga panel gutters + haunting 1000 - 7 watermark
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HFFFFFF&\\1a&HC8&\\p1}m 0 %d l %d %d l %d %d l 0 %d{\\p0}",
+            py(54), osd_w, py(54), osd_w, py(55), py(55)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HFFFFFF&\\1a&HC8&\\p1}m 0 %d l %d %d l %d %d l 0 %d{\\p0}",
+            py(666), osd_w, py(666), osd_w, py(667), py(667)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HFFFFFF&\\1a&HD2&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            px(572), py(54), px(573), py(54), px(573), py(666), px(572), py(666)
+        ))
+        push(string.format(
+            "{\\an9\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\1c&HFFFFFF&\\1a&HEE&}1000 - 7",
+            px(1236), py(68), L.fonts.sans, math.max(40, ps(126))
+        ))
+
+    elseif st == "bluelock_grid" then
+        -- Nagi Blue Lock: diagonal stadium floodlight shaft + subtle hexagonal arena lines
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a&HE2&\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+            math.max(18, ps(36)), th.col, px(920), px(1240), px(820), py(720), px(540), py(720)
+        ))
+        -- Subtle geometric Blue Lock hex ring on far-right arena
+        local hcx, hcy, hr = px(1080), py(210), ps(150)
+        local hpts = {}
+        for k = 0, 5 do
+            local ang = k * math.pi / 3.0 + math.pi / 6.0
+            hpts[#hpts + 1] = string.format("%s %d %d", k == 0 and "m" or "l",
+                math.floor(hcx + math.cos(ang) * hr), math.floor(hcy + math.sin(ang) * hr))
+        end
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HD2&\\p1}%s{\\p0}",
+            th.col, table.concat(hpts, " ")
+        ))
+        local hr2 = ps(104)
+        local hpts2 = {}
+        for k = 0, 5 do
+            local ang = k * math.pi / 3.0 + math.pi / 6.0
+            hpts2[#hpts2 + 1] = string.format("%s %d %d", k == 0 and "m" or "l",
+                math.floor(hcx + math.cos(ang) * hr2), math.floor(hcy + math.sin(ang) * hr2))
+        end
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HDE&\\p1}%s{\\p0}",
+            th.col2, table.concat(hpts2, " ")
+        ))
+
+    elseif st == "corridor_shafts" then
+        -- Feitan Corridor: slanted antique-ochre hallway light shafts
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a&HE6&\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+            math.max(14, ps(30)), th.col, px(840), px(980), px(740), py(720), px(620), py(720)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a&HEC&\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+            math.max(14, ps(30)), th.col, px(1080), px(1170), px(960), py(720), px(880), py(720)
+        ))
+
+    elseif st == "arcana_diamond" then
+        -- Hisoka Tower: giant translucent playing-card Diamond watermark + dual cerulean/magenta mist
+        local dcx, dcy, drx, dry = px(310), py(360), ps(170), ps(235)
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1c%s\\1a&HF0&\\3c%s\\3a&HD6&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col2, th.col,
+            dcx, dcy - dry, dcx + drx, dcy, dcx, dcy + dry, dcx - drx, dcy
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a&HE6&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            math.max(20, ps(46)), th.col2, px(40), py(420), px(420), py(420), px(420), py(690), px(40), py(690)
+        ))
+
+    elseif st == "needle_web" then
+        -- Illumi Needles: crisp hairline Nen manipulation array lines + pinned coordinate nodes
+        local nodes = { { 616, 128 }, { 1196, 152 }, { 1168, 578 }, { 642, 608 } }
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HD8&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(nodes[1][1]), py(nodes[1][2]), px(nodes[2][1]), py(nodes[2][2]),
+            px(nodes[3][1]), py(nodes[3][2]), px(nodes[4][1]), py(nodes[4][2])
+        ))
+        for i = 1, #nodes do
+            local n = nodes[i]
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H60&\\p1}%s{\\p0}",
+                th.col2, L.diamond_path(px(n[1]), py(n[2]), math.max(2, ps(4)))
+            ))
+        end
+
+    elseif st == "cathedral_requiem" then
+        -- Chrollo Throne: symmetrical gothic cathedral arch ribs flanking the centered oil painting
+        for _, side in ipairs({ 0, 1 }) do
+            local x0 = side == 0 and px(44) or px(1024)
+            local x1 = side == 0 and px(256) or px(1236)
+            local xm = math.floor((x0 + x1) / 2)
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HCC&\\p1}m %d %d l %d %d b %d %d %d %d %d %d b %d %d %d %d %d %d l %d %d{\\p0}",
+                th.col,
+                x0, py(660), x0, py(210),
+                x0, py(120), xm - ps(28), py(76), xm, py(58),
+                xm + ps(28), py(76), x1, py(120), x1, py(210),
+                x1, py(660)
+            ))
+        end
+        -- Subtle outer cathedral rule
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HDA&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(28), py(28), px(1252), py(28), px(1252), py(692), px(28), py(692)
+        ))
+
+    elseif st == "rising_sun" then
+        -- Feitan Crimson Grimoire: smoldering Solar Eclipse / Rising Sun ring behind left HUD
+        local scx, scy, sr = px(310), py(320), ps(168)
+        local cpts = {}
+        for k = 0, 31 do
+            local ang = k * (math.pi * 2.0 / 32.0)
+            cpts[#cpts + 1] = string.format("%s %d %d", k == 0 and "m" or "l",
+                math.floor(scx + math.cos(ang) * sr), math.floor(scy + math.sin(ang) * sr))
+        end
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord%d\\shad0\\blur%d\\1a&HFF&\\3c%s\\3a&HB6&\\p1}%s{\\p0}",
+            math.max(2, ps(4)), math.max(8, ps(16)), th.col2, table.concat(cpts, " ")
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HB8&\\p1}%s{\\p0}",
+            th.col, table.concat(cpts, " ")
+        ))
+
+    elseif st == "alley_slats" then
+        -- Feitan Noir: bold diagonal charcoal shadow slats echoing Meteor City fence lines
+        for i = 0, 5 do
+            local sx = 540 + i * 135
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H1B1918&\\1a&H48&\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+                px(sx), px(sx + 48), px(sx - 180), py(720), px(sx - 228), py(720)
+            ))
+        end
+
+    elseif st == "void_threads" then
+        -- Kaneki Obsidian Threads: sweeping white parabolic threads continuing across full 1280x720 void!
+        local arcs = {
+            { 60,  310, 60  },
+            { 140, 415, 140 },
+            { 225, 515, 225 },
+            { 315, 610, 315 },
+        }
+        for i = 1, #arcs do
+            local a = arcs[i]
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c&HFFFFFF&\\3a&HBA&\\p1}m 0 %d b %d %d %d %d %d %d{\\p0}",
+                py(a[1]), px(420), py(a[2]), px(860), py(a[2]), osd_w, py(a[3])
+            ))
+        end
+        for _, vx in ipairs({ 64, 118, 186, 248, 1032, 1094, 1162, 1216 }) do
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HFFFFFF&\\1a&HC8&\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+                px(vx), px(vx) + 1, px(vx) + 1, osd_h, px(vx), osd_h
+            ))
+        end
+
+    elseif st == "gothic_cathedral" then
+        -- Misa & Rem (Death Note): Gothic pointed spire tracery + bottom flickering candlelight wash
+        local c_pulse = 0.14 + 0.04 * math.sin(L.anim_t * 3.1)
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c&H6EB4E8&\\1a%s\\p1}m 0 %d l %d %d l %d %d l 0 %d{\\p0}",
+            math.max(24, ps(54)), L.ass_alpha_hex(c_pulse),
+            py(625), osd_w, py(625), osd_w, osd_h, osd_h
+        ))
+        -- Subtle gothic lancet arch tracery ghosting on the right cathedral wall
+        local gx0, gx1 = px(720), px(1200)
+        local gxm = math.floor((gx0 + gx1) / 2)
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HD8&\\p1}m %d %d l %d %d b %d %d %d %d %d %d b %d %d %d %d %d %d l %d %d{\\p0}",
+            th.col,
+            gx0, py(690), gx0, py(260),
+            gx0, py(140), gxm - ps(55), py(70), gxm, py(44),
+            gxm + ps(55), py(70), gx1, py(140), gx1, py(260),
+            gx1, py(690)
+        ))
+        -- Slender minimalist gothic cross finial above right spire
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HA4&\\p1}m %d %d l %d %d l %d %d l %d %d m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col,
+            gxm - 1, py(18), gxm + 1, py(18), gxm + 1, py(46), gxm - 1, py(46),
+            gxm - ps(10), py(27), gxm + ps(10), py(27), gxm + ps(10), py(29), gxm - ps(10), py(29)
+        ))
+
+    elseif st == "l_monitor" then
+        -- L Lawliet (Death Note): iconic giant translucent Death Note serif 'L' on the dark monitor!
+        push(string.format(
+            "{\\an5\\pos(%d,%d)%s\\bord0\\shad0\\blur%d\\fs%d\\1c&HFFFFFF&\\1a&HE4&}L",
+            px(345), py(355), L.fonts.serif, math.max(2, ps(4)), math.max(90, ps(330))
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HD4&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(54), py(56), px(660), py(56), px(660), py(57), px(54), py(57)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HD4&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(54), py(664), px(660), py(664), px(660), py(665), px(54), py(665)
+        ))
+
+    elseif st == "navi_powerlines" then
+        -- Lain Fisheye (1998 NAVI): sagging suburban powerline wires stretching across canvas
+        local wires = { { 78, 118, 92 }, { 96, 140, 112 }, { 606, 646, 616 }, { 624, 668, 636 } }
+        for i = 1, #wires do
+            local w = wires[i]
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c%s\\3a&HCE&\\p1}m 0 %d b %d %d %d %d %d %d{\\p0}",
+                th.col, py(w[1]), px(420), py(w[2]), px(860), py(w[2]), osd_w, py(w[3])
+            ))
+        end
+        -- Subtle top-right Copland OS / NAVI layer coordinate stamp
+        push(string.format(
+            "{\\an9\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\1c%s\\1a&H86&}COPLAND OS // NAVI-01",
+            px(1236), py(28), L.fonts.mono, math.max(9, ps(12)), th.col
+        ))
+
+    elseif st == "lain_dream" then
+        -- Lain Pastel: sunlit warm-ivory dream mist + delicate custom-drawn X hairpin vector
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a&HE6&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            math.max(26, ps(56)), th.col2, px(120), py(80), px(640), py(80), px(640), py(440), px(120), py(440)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H84&\\p1}%s{\\p0}",
+            th.col, L.cross_x_path(px(624), py(196), ps(16), math.max(1, ps(2)))
+        ))
+
+    elseif st == "wired_protocol" then
+        -- Lain Protocol 7: subtle VHS scanline rails + cyan/crimson top/bottom packet rule
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HB4&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(44), py(42), px(1236), py(42), px(1236), py(43), px(44), py(43)
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H94&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col2, px(44), py(676), px(1236), py(676), px(1236), py(677), px(44), py(677)
+        ))
+        -- Custom crimson X-hairpin emblem in upper-right Wired header margin
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H34&\\p1}%s{\\p0}",
+            th.col2, L.cross_x_path(px(1214), py(76), ps(14), math.max(2, ps(3)))
+        ))
+    end
+end
+
+-- =============================================================================
+-- Bespoke Story-Accurate Animated Motes
+-- =============================================================================
+function L.draw_motes(push, th, osd_w, px, py, ps)
+    local st = th.mote_style
+    if st == "still_veil" then
+        -- Illumi Monograph: eerily calm slow breathing light veil
+        local op = 0.04 + 0.025 * math.sin(L.anim_t * 0.8)
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a%s\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+            math.max(16, ps(34)), th.col, L.ass_alpha_hex(op),
+            px(566), px(584), px(584), py(720), px(566), py(720)
+        ))
+        return
+    elseif st == "crt_scanbeam" then
+        -- Lain NAVI: slow CRT horizontal refresh scan beam + subtle static specks
+        local beam_y = py(40 + ((L.anim_t * 58) % 640))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a&HE8&\\p1}m 0 %d l %d %d l %d %d l 0 %d{\\p0}",
+            math.max(4, ps(8)), th.col, beam_y, osd_w, beam_y, osd_w, beam_y + ps(14), beam_y + ps(14)
+        ))
+    elseif st == "vhs_glitch" then
+        -- Lain Protocol 7: subtle flickering horizontal VHS tracking hairlines
+        local gy1 = py(90 + math.floor((L.anim_t * 97) % 520))
+        local gy2 = py(140 + math.floor((L.anim_t * 151) % 480))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HC4&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col, px(580), gy1, px(1240), gy1, px(1240), gy1 + 1, px(580), gy1 + 1
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&HBA&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}",
+            th.col2, px(640), gy2, px(1120), gy2, px(1120), gy2 + 1, px(640), gy2 + 1
+        ))
+    elseif st == "thread_shimmer" then
+        -- Kaneki Threads: gentle shimmering pulse along flanking vertical threads
+        local op = 0.14 + 0.10 * math.sin(L.anim_t * 2.2)
+        for _, vx in ipairs({ 118, 1162 }) do
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord0\\shad0\\blur1\\1c&HFFFFFF&\\1a%s\\p1}m %d 0 l %d 0 l %d %d l %d %d{\\p0}",
+                L.ass_alpha_hex(op), px(vx), px(vx) + 1, px(vx) + 1, py(720), px(vx), py(720)
+            ))
+        end
+        return
+    end
+
+    local downward = (st == "falling_abyss" or st == "petal_drift" or st == "slanted_ash")
+    for i = 1, #L.motes do
+        local m = L.motes[i]
+        local spd = (st == "ego_sparks" or st == "furnace_embers") and (m.spd * 1.45) or m.spd
+        local travel = downward and ((m.y + L.anim_t * spd) % 640) or ((m.y - L.anim_t * spd) % 640)
+        local my_virt = 40 + travel
+        local mx_virt = m.x + math.sin(L.anim_t * 0.85 + m.ph) * m.sway
+        if st == "slanted_ash" then
+            mx_virt = (m.x - travel * 0.25) % 1240
+        end
+        local edge_fade = math.min((my_virt - 40) / 85.0, (680 - my_virt) / 85.0)
+        local twinkle = 0.22 + 0.24 * (0.5 + 0.5 * math.sin(L.anim_t * 2.1 + m.ph * 1.7))
+        local m_op = math.max(0.0, math.min(1.0, edge_fade)) * twinkle
+        if m_op > 0.03 then
+            local mr = math.max(1, ps(m.sz))
+            local mcol = (i % 3 == 0 and th.col2) or th.col
+            if st == "crimson_x" and i % 2 == 0 then
+                push(string.format(
+                    "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a%s\\p1}%s{\\p0}",
+                    th.col, L.ass_alpha_hex(m_op * 1.15),
+                    L.cross_x_path(px(mx_virt), py(my_virt), math.max(2, ps(4)), 1)
+                ))
+            elseif st == "arcana_diamonds" then
+                push(string.format(
+                    "{\\an7\\pos(0,0)\\bord0\\shad0\\blur1\\1c%s\\1a%s\\p1}%s{\\p0}",
+                    mcol, L.ass_alpha_hex(m_op * 1.1),
+                    L.diamond_path(px(mx_virt), py(my_virt), math.max(2, ps(m.sz * 1.6)))
+                ))
+            else
+                push(string.format(
+                    "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c%s\\1a%s\\p1}%s{\\p0}",
+                    math.max(1, ps(2)), mcol, L.ass_alpha_hex(m_op),
+                    L.diamond_path(px(mx_virt), py(my_virt), mr)
+                ))
+            end
+        end
+    end
+end
+
+-- =============================================================================
+-- Bespoke Character Progress Bar Engine (18 tailored gauges)
+-- =============================================================================
+function L.draw_bar(push, th, bar_x, bar_y, bar_w, is_det, pct, fn, ps)
+    local st = th.bar_style
+    local eased = 0.5 - 0.5 * math.cos(L.phase * math.pi * 2.0)
+    local frac = is_det and math.max(0.03, math.min(1.0, pct / 100.0)) or eased
+
+    if st == "stitch_thread" then
+        -- Juuzou Sumi: taut crimson surgical thread + marching X cross-stitches
+        local cy = bar_y + ps(10)
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H382E34&\\p1}m 0 0 l %d 0 l %d 2 l 0 2{\\p0}",
+            bar_x, cy, bar_w, bar_w
+        ))
+        local fill_w = is_det and math.floor(bar_w * frac) or math.floor(bar_w * 0.34)
+        local start_x = is_det and bar_x or (bar_x + math.floor(eased * (bar_w - fill_w)))
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 2 l 0 2{\\p0}",
+            start_x, cy, th.col, fill_w, fill_w
+        ))
+        local step = math.max(14, ps(22))
+        for sx = start_x + ps(8), start_x + fill_w - ps(6), step do
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}%s{\\p0}",
+                th.col, L.cross_x_path(sx, cy + 1, math.max(3, ps(5)), 1)
+            ))
+        end
+
+    elseif st == "spider_thread" or st == "swiss_rule" or st == "sunlight_filament" then
+        -- Ultra-minimalist hairline thread / architectural silver rule / dissolving sunlight
+        local cy = bar_y + ps(10)
+        local track_h = math.max(1, ps(2))
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\1a&HC4&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+            bar_x, cy, th.col, bar_w, bar_w, track_h, track_h
+        ))
+        local head_x = bar_x + math.floor(bar_w * frac)
+        if is_det then
+            local fw = math.max(4, head_x - bar_x)
+            push(string.format(
+                "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+                bar_x, cy, th.col, fw, fw, track_h, track_h
+            ))
+        else
+            local seg_w = math.floor(bar_w * 0.24)
+            local sx = bar_x + math.floor(eased * (bar_w - seg_w))
+            head_x = sx + seg_w
+            push(string.format(
+                "{\\an7\\pos(%d,%d)\\bord0\\shad0\\blur%d\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+                sx, cy, math.max(1, ps(2)), th.col, seg_w, seg_w, track_h, track_h
+            ))
+        end
+        if st == "swiss_rule" then
+            -- Precision vertical vernier tick cursor
+            push(string.format(
+                "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&HFFFFFF&\\p1}m 0 0 l 2 0 l 2 %d l 0 %d{\\p0}",
+                head_x, cy - ps(6), ps(14), ps(14)
+            ))
+        else
+            -- Luminous gliding filament bead
+            push(string.format(
+                "{\\an7\\pos(0,0)\\bord0\\shad0\\blur%d\\1c&HFFFFFF&\\p1}%s{\\p0}",
+                math.max(2, ps(4)), L.diamond_path(head_x, cy + 1, math.max(3, ps(5)))
+            ))
+        end
+
+    elseif st == "needle_rail" then
+        -- Illumi Needles: silver needle shaft + metallic pearl head bead
+        local cy = bar_y + ps(10)
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\1a&HB8&\\p1}m 0 0 l %d 0 l %d 1 l 0 1{\\p0}",
+            bar_x, cy, th.col, bar_w, bar_w
+        ))
+        local head_x = bar_x + math.floor(bar_w * (is_det and frac or (0.12 + eased * 0.78)))
+        local fw = math.max(4, head_x - bar_x)
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 2 l 0 2{\\p0}",
+            bar_x, cy, th.col2, fw, fw
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord1\\shad0\\1c%s\\3c%s\\p1}%s{\\p0}",
+            th.col2, th.col, L.diamond_path(head_x, cy + 1, math.max(4, ps(7)))
+        ))
+
+    elseif st == "navi_blocks" or st == "film_sprockets" or st == "ego_blocks" or st == "charcoal_slash" then
+        -- Segmented block meters (1998 NAVI CRT, 35mm film frames, Blue Lock / Noir slanted blocks)
+        local n = (st == "navi_blocks") and 18 or 16
+        local gap = math.max(3, ps(5))
+        local bh = (st == "navi_blocks") and ps(18) or ps(16)
+        local bw = math.max(6, math.floor((bar_w - gap * (n - 1)) / n))
+        local slant = (st == "ego_blocks" or st == "charcoal_slash") and ps(6) or 0
+        local lit_end = is_det and math.max(1, math.floor(n * frac + 0.5)) or math.max(1, math.floor(eased * (n - 4)) + 4)
+        local lit_start = is_det and 1 or math.max(1, lit_end - 4)
+
+        for k = 1, n do
+            local bx = bar_x + (k - 1) * (bw + gap)
+            local is_lit = (k >= lit_start and k <= lit_end)
+            local is_head = (k == lit_end)
+            local col = is_head and (th.col2 or th.col) or (is_lit and th.col or "&H262220&")
+            local op = is_lit and "&H00&" or "&H78&"
+            local path = string.format(
+                "m %d 0 l %d 0 l %d %d l 0 %d",
+                slant, bw + slant, bw, bh, bh
+            )
+            push(string.format(
+                "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\1a%s\\p1}%s{\\p0}",
+                bx, bar_y + ps(2), col, op, path
+            ))
+            if is_head and (st == "ego_blocks" or st == "navi_blocks") then
+                push(string.format(
+                    "{\\an7\\pos(%d,%d)\\bord0\\shad0\\blur%d\\1c%s\\1a&H50&\\p1}%s{\\p0}",
+                    bx, bar_y + ps(2), math.max(2, ps(5)), th.col2, path
+                ))
+            end
+        end
+
+    elseif st == "gilded_filigree" or st == "gothic_quill" then
+        -- Chrollo Baroque Requiem & Misa/Rem Death Note: symmetrical finial-flanked ceremonial bar
+        local cy = bar_y + ps(10)
+        local h = math.max(4, ps(6))
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c&H161210&\\3c%s\\3a&H64&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+            bar_x + ps(12), cy - math.floor(h / 2), th.col, bar_w - ps(24), bar_w - ps(24), h, h
+        ))
+        -- Left & right gothic diamond finials
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}%s{\\p0}",
+            th.col, L.diamond_path(bar_x + ps(4), cy, math.max(3, ps(5)))
+        ))
+        push(string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}%s{\\p0}",
+            th.col, L.diamond_path(bar_x + bar_w - ps(4), cy, math.max(3, ps(5)))
+        ))
+        local inner_w = bar_w - ps(28)
+        local fw = is_det and math.max(8, math.floor(inner_w * frac)) or math.max(20, math.floor(inner_w * 0.28))
+        local fx = is_det and (bar_x + ps(14)) or (bar_x + ps(14) + math.floor(eased * (inner_w - fw)))
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+            fx, cy - math.floor(h / 2) + 1, th.col, fw, fw, math.max(2, h - 2), math.max(2, h - 2)
+        ))
+        local tip_w = math.min(fw, math.max(3, ps(8)))
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\blur%d\\1c&HFFF8E8&\\1a&H34&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+            fx + fw - tip_w, cy - math.floor(h / 2), math.max(2, ps(5)), tip_w, tip_w, h, h
+        ))
+
+    else
+        -- Continuous studio gauges: brush_wash, manga_ink, jade_current, bungee_ribbon,
+        -- ember_furnace, l_probability, wired_signal
+        local h = (st == "brush_wash" or st == "l_probability") and ps(8) or ps(14)
+        local y0 = bar_y + ps(10) - math.floor(h / 2)
+        local track_bord = (st == "brush_wash") and 0 or 1
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord%d\\shad0\\1c&H161414&\\3c%s\\3a&H7A&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+            bar_x, y0, track_bord, th.col, bar_w, bar_w, h, h
+        ))
+        local pad = track_bord == 1 and 2 or 0
+        local tw = bar_w - pad * 2
+        local th_h = math.max(3, h - pad * 2)
+        local fw = is_det and math.max(10, math.floor(tw * frac)) or math.max(24, math.floor(tw * 0.30))
+        local fx = is_det and (bar_x + pad) or (bar_x + pad + math.floor(eased * (tw - fw)))
+        local blur_fill = (st == "brush_wash") and math.max(1, ps(2)) or 0
+        local main_col = (st == "l_probability") and th.col2 or th.col
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\blur%d\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+            fx, y0 + pad, blur_fill, main_col, fw, fw, th_h, th_h
+        ))
+        -- Bespoke tip treatment per character
+        local tip_col = (st == "bungee_ribbon" or st == "ember_furnace" or st == "wired_signal" or st == "manga_ink")
+            and th.col2 or "&HFFFFFF&"
+        local tip_w = math.max(4, ps(12))
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\blur%d\\1c%s\\1a&H28&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+            fx + math.max(0, fw - tip_w), y0 + pad, math.max(2, ps(5)), tip_col, tip_w, tip_w, th_h, th_h
+        ))
+        if st == "wired_signal" then
+            -- Sharp crimson glitch ticks along the cyan oscilloscope track
+            for _, tf in ipairs({ 0.22, 0.51, 0.78 }) do
+                local tx = bar_x + math.floor(bar_w * tf)
+                push(string.format(
+                    "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l 2 0 l 2 %d l 0 %d{\\p0}",
+                    tx, y0 - ps(3), th.col2, h + ps(6), h + ps(6)
+                ))
+            end
+        elseif st == "manga_ink" then
+            for _, tf in ipairs({ 0.25, 0.50, 0.75 }) do
+                local tx = bar_x + math.floor(bar_w * tf)
+                push(string.format(
+                    "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H0A0A0C&\\p1}m 0 0 l 2 0 l 2 %d l 0 %d{\\p0}",
+                    tx, y0, h, h
+                ))
+            end
+        end
+    end
+end
+
+function L.render_loader()
+    if not L.is_loading then
+        L.clear_bitmap_overlay()
         ov:remove()
         return
     end
@@ -1278,185 +2182,259 @@ local function render_loader()
     local function py(y) return math.floor(oy + y * sc) end
     local function ps(v) return math.max(1, math.floor(v * sc)) end
 
-    local th = y2k_themes[(card_idx % #y2k_themes) + 1]
+    local th = L.themes[(card_idx % #L.themes) + 1]
+    local fn = L.fonts[th.font] or L.fonts.sans
 
-    -- Show or reposition left 460x460 Y2K anime portrait via GPU overlay-add
-    local p_path = portrait_path_for(card_idx)
-    local art_x = px(84)
-    local art_y = py(130)
-    local art_sz = math.max(32, ps(460))
+    -- Show or reposition bespoke variable-dimension premultiplied-alpha plate via GPU overlay-add
+    local p_path = L.portrait_path_for(card_idx)
+    local art_x = px(th.ax)
+    local art_y = py(th.ay)
+    local art_w = math.max(32, ps(th.pw))
+    local art_h = math.max(32, ps(th.ph))
     if p_path then
-        if (not overlay_shown) or shown_card ~= card_idx or shown_x ~= art_x or shown_y ~= art_y or shown_sz ~= art_sz then
+        if (not L.overlay_shown) or L.shown_card ~= card_idx or L.shown_x ~= art_x or L.shown_y ~= art_y or L.shown_w ~= art_w or L.shown_h ~= art_h then
             mp.command_native({
                 name = "overlay-add",
-                id = OVERLAY_ID,
+                id = L.overlay_id,
                 x = art_x,
                 y = art_y,
                 file = p_path,
                 offset = 0,
                 fmt = "bgra",
-                w = 460,
-                h = 460,
-                stride = 460 * 4,
-                dw = art_sz,
-                dh = art_sz,
+                w = th.pw,
+                h = th.ph,
+                stride = th.pw * 4,
+                dw = art_w,
+                dh = art_h,
             })
-            overlay_shown = true
-            shown_card = card_idx
-            shown_x = art_x
-            shown_y = art_y
-            shown_sz = art_sz
+            L.overlay_shown = true
+            L.shown_card = card_idx
+            L.shown_x = art_x
+            L.shown_y = art_y
+            L.shown_w = art_w
+            L.shown_h = art_h
         end
     else
-        clear_bitmap_overlay()
+        L.clear_bitmap_overlay()
     end
 
-    phase = (phase + 0.05) % 1.0
+    L.phase = (L.phase + 0.026) % 1.0
+    L.anim_t = L.anim_t + 0.06
 
-    local bar_x = px(594)
-    local bar_y = py(392)
-    local bar_w = math.max(40, ps(580))
-    local bar_h = math.max(6, ps(22))
-    local pad = math.max(2, ps(3))
-    local track_w = bar_w - pad * 2
-    local track_h = bar_h - pad * 2
+    local lines = {}
+    local function push(s) lines[#lines + 1] = s end
 
-    local fill_off = 0
-    local fill_w = math.max(12, math.floor(track_w * 0.28))
-    local spd_txt = fmt_speed(cache_speed)
-    local spd_sfx = (spd_txt ~= "") and ("  ·  " .. spd_txt) or ""
-    local dur_txt = (cache_dur and cache_dur > 0.1) and string.format("  ·  %.1fs cached", cache_dur) or ""
-    local status_line = (is_initial_boot and "Connecting HD Stream" or "Re-buffering Stream") .. spd_sfx .. dur_txt .. "..."
+    -- 1. Bespoke Full-Screen Background World + Story-Accurate Animated Motes
+    L.draw_background(push, th, osd_w, osd_h, px, py, ps)
+    L.draw_motes(push, th, osd_w, px, py, ps)
 
-    if cache_pct and cache_pct > 0 and cache_pct < 100 then
-        fill_off = 0
-        fill_w = math.max(12, math.floor(track_w * (cache_pct / 100.0)))
-        status_line = string.format("Buffering %d%%%s%s", math.floor(cache_pct), spd_sfx, dur_txt)
+    -- 2. Prepare In-World Headline, Telemetry & Clean Typography (ZERO keybinds!)
+    local is_det = (L.cache_pct and L.cache_pct > 0 and L.cache_pct < 100)
+    local pct_int = is_det and math.floor(L.cache_pct) or 0
+    local headline = L.is_initial_boot and th.boot_hdr or th.buf_hdr
+    local spd_txt = L.fmt_speed(L.cache_speed)
+    local dur_txt = (L.cache_dur and L.cache_dur > 0.1) and string.format("%.1fs cached", L.cache_dur) or ""
+
+    local parts = {}
+    if th.bar_style == "l_probability" then
+        parts[#parts + 1] = is_det and string.format("PROBABILITY: %d%%", pct_int) or "ANALYZING STREAM"
+    elseif th.bar_style == "navi_blocks" or th.bar_style == "wired_signal" then
+        parts[#parts + 1] = is_det and string.format("[%d%%]", pct_int) or "[SYNCING]"
     else
-        local pulse_w = math.max(20, math.floor(track_w * 0.30))
-        fill_off = math.floor(phase * (track_w - pulse_w))
-        fill_w = pulse_w
+        parts[#parts + 1] = is_det and string.format("Buffering %d%%", pct_int) or (L.is_initial_boot and "Connecting HD Stream" or "Re-buffering Stream")
+    end
+    if spd_txt ~= "" then parts[#parts + 1] = spd_txt end
+    if dur_txt ~= "" then parts[#parts + 1] = dur_txt end
+    local telemetry = table.concat(parts, "   /   ")
+    if th.bar_style == "l_probability" or th.bar_style == "navi_blocks" then
+        local blink = (math.floor(L.anim_t * 2.2) % 2 == 0) and "_" or " "
+        telemetry = "> " .. telemetry .. blink
     end
 
-    local headline = is_initial_boot and "NOW LOADING..." or "BUFFERING STREAM..."
-    local sub_info = ((channel ~= "") and (channel .. "  ·  ") or "") .. qual .. "  ·  " .. meta
-    if #sub_info > 54 then sub_info = string.sub(sub_info, 1, 51) .. "..." end
+    local sub_info = L.utf8_truncate(((channel ~= "") and (channel .. "  ·  ") or "") .. qual .. "  ·  " .. meta, 54)
 
-    local bx0, by0 = px(24), py(24)
-    local bx1, by1 = px(1256), py(696)
-    local cl = ps(26)
-    local ct = math.max(2, ps(3))
-    local hud_x = px(594)
-    local title_y2 = py(328)
-    local card_badge = string.format("CARD %02d/%02d", (card_idx % card_count) + 1, card_count)
+    -- 3. Layout-Aware Typography & Bespoke Progress Bar
+    if th.layout == "center_top" then
+        -- Imperial Centered Altar (Chrollo) & Void Threads (Kaneki)
+        local cx = px(640)
+        local base_y = py(454)
+        local bar_w = ps(560)
+        local bar_x = cx - math.floor(bar_w / 2)
 
-    local ass = string.format(
-        -- Full-viewport CRT obsidian canvas
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H140E0B&\\1a&H0A&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
-        -- Thin CRT inner frame
-        "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c&H3D3630&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
-        -- Four neon corner brackets
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
-        -- Top badge bar + card theme tag + sequence indicator
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&H100E0C&}PHAENNA // STUDIO\n" ..
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}%s   {\\1c&HA69A8E&}%s\n" ..
-        -- Main Status Headline
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HFAF4F0&}%s\n" ..
-        -- Channel + Quality + Playback Profile
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}%s\n" ..
-        -- Wrapped Video Title
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HFAF4F0&}%s\n" ..
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HFAF4F0&}%s\n" ..
-        -- Progress bar track outline + animated neon fill
-        "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c&H1C1814&\\3c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
-        -- Live Buffering Speed / Progress Text
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HC8B8A4&}%s\n" ..
-        -- Bottom divider + Phaenna Player Keybindings Legend
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H3D3630&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}PHAENNA PLAYER KEYS:\n" ..
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HFAF4F0&}K / SPACE  Play-Pause     J / L  -10s / +10s     I  Info HUD\n" ..
-        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HA69A8E&}P  PiP Float          Shift+P  Corner          F  Fullscreen",
-        osd_w, osd_w, osd_h, osd_h,
-        bx0, by0, bx1, by0, bx1, by1, bx0, by1,
-        th.col, bx0, by0, bx0 + cl, by0, bx0 + cl, by0 + ct, bx0 + ct, by0 + ct, bx0 + ct, by0 + cl, bx0, by0 + cl,
-        th.col, bx1 - cl, by0, bx1, by0, bx1, by0 + cl, bx1 - ct, by0 + cl, bx1 - ct, by0 + ct, bx1 - cl, by0 + ct,
-        th.col, bx0, by1 - cl, bx0 + ct, by1 - cl, bx0 + ct, by1 - ct, bx0 + cl, by1 - ct, bx0 + cl, by1, bx0, by1,
-        th.col, bx1 - ct, by1 - cl, bx1, by1 - cl, bx1, by1, bx1 - cl, by1, bx1 - cl, by1 - ct, bx1 - ct, by1 - ct,
-        hud_x, py(146), th.col, ps(270), ps(270), ps(34), ps(34),
-        hud_x + ps(14), py(152), math.max(11, ps(20)),
-        hud_x + ps(288), py(154), math.max(10, ps(17)), th.col, th.tag, card_badge,
-        hud_x, py(198), math.max(16, ps(36)), headline,
-        hud_x, py(252), math.max(10, ps(18)), th.col, sub_info,
-        hud_x, py(288), math.max(12, ps(24)), title_l1,
-        hud_x, title_y2, math.max(12, ps(24)), title_l2,
-        bar_x, bar_y, th.col, bar_w, bar_w, bar_h, bar_h,
-        bar_x + pad + fill_off, bar_y + pad, th.col, fill_w, fill_w, track_h, track_h,
-        hud_x, py(426), math.max(10, ps(18)), status_line,
-        hud_x, py(486), bar_w, bar_w, math.max(1, ps(2)), math.max(1, ps(2)),
-        hud_x, py(504), math.max(10, ps(16)), th.col,
-        hud_x, py(530), math.max(9, ps(16)),
-        hud_x, py(556), math.max(9, ps(16))
-    )
-    ov.data = ass
+        -- Kicker + Exhibition Tag
+        push(string.format(
+            "{\\an8\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\fsp3\\1c%s}%s   {\\1c%s}%s",
+            cx, base_y, fn, math.max(10, ps(14)), th.col, th.tag, th.sub, th.kicker
+        ))
+        -- Soft glow + crisp centered headline
+        local hfs = math.max(18, ps(38))
+        push(string.format(
+            "{\\an8\\pos(%d,%d)%s\\bord0\\shad0\\blur%d\\fs%d\\b1\\fsp3\\1c%s\\1a&HB8&}%s",
+            cx, base_y + ps(26), fn, math.max(2, ps(6)), hfs, th.col, headline
+        ))
+        push(string.format(
+            "{\\an8\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\fsp3\\1c&HFAF6F2&}%s",
+            cx, base_y + ps(26), fn, hfs, headline
+        ))
+        -- Clean single-line centered video title + channel/quality
+        local single_title = L.utf8_truncate(title, 56)
+        push(string.format(
+            "{\\an8\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\1c&HE6DFD8&}%s",
+            cx, base_y + ps(78), fn, math.max(11, ps(20)), single_title
+        ))
+        push(string.format(
+            "{\\an8\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\1c%s}%s",
+            cx, base_y + ps(108), fn, math.max(10, ps(14)), th.col, sub_info
+        ))
+        -- Bespoke centered progress gauge
+        L.draw_bar(push, th, bar_x, base_y + ps(140), bar_w, is_det, L.cache_pct or 0, fn, ps)
+        -- Quiet centered telemetry
+        push(string.format(
+            "{\\an8\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\1c%s}%s",
+            cx, base_y + ps(174), L.fonts.mono, math.max(9, ps(13)), th.sub, telemetry
+        ))
+    else
+        -- Side-by-Side Editorial (Left Stage OR Mirrored Right Stage), vertically centered!
+        local hud_x, hud_virt_w
+        if th.layout == "right_art" then
+            hud_x = px(78)
+            hud_virt_w = math.max(460, th.ax - 122)
+        else
+            local start_virt = th.ax + th.pw + 46
+            hud_x = px(start_virt)
+            hud_virt_w = math.max(460, 1214 - start_virt)
+        end
+        local hud_w = ps(hud_virt_w)
+        local title_cols = (th.font == "mono" or hud_virt_w <= 540) and 30 or 38
+        local tl1, tl2 = L.utf8_wrap_two_lines(title, title_cols)
+
+        local top_y = py(214)
+
+        -- Kicker + Bespoke Accent Rule + Exhibition Tag (zero generic pill cloning!)
+        push(string.format(
+            "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+            hud_x, top_y + ps(6), th.col, ps(24), ps(24), math.max(2, ps(2)), math.max(2, ps(2))
+        ))
+        push(string.format(
+            "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\fsp2\\1c%s}%s   {\\b0\\1c%s}%s",
+            hud_x + ps(34), top_y, L.fonts.mono, math.max(9, ps(13)), th.col, th.tag, th.sub, th.kicker
+        ))
+
+        -- Headline (with authentic ASS RGB chromatic split on Lain Protocol 7!)
+        local hfs = math.max(18, ps(th.font == "mono" and 34 or 44))
+        local head_y = top_y + ps(36)
+        if th.chromatic then
+            local off = math.max(2, ps(3))
+            push(string.format(
+                "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\1c%s\\1a&H48&}%s",
+                hud_x - off, head_y, fn, hfs, th.col2, headline
+            ))
+            push(string.format(
+                "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\1c%s\\1a&H48&}%s",
+                hud_x + off, head_y, fn, hfs, th.col, headline
+            ))
+            push(string.format(
+                "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\1c&HFFFFFF&}%s",
+                hud_x, head_y, fn, hfs, headline
+            ))
+        else
+            push(string.format(
+                "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\blur%d\\fs%d\\b1\\1c%s\\1a&HBC&}%s",
+                hud_x, head_y, fn, math.max(2, ps(6)), hfs, th.col, headline
+            ))
+            push(string.format(
+                "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\1c&HFAF6F2&}%s",
+                hud_x, head_y, fn, hfs, headline
+            ))
+        end
+
+        -- Channel · Quality · Profile Subtitle
+        push(string.format(
+            "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\1c%s}%s",
+            hud_x, top_y + ps(98), fn, math.max(10, ps(16)), th.col, sub_info
+        ))
+
+        -- Wrapped 2-Line Video Title (UTF-8 & font-width aware)
+        local tfs = math.max(12, ps(23))
+        push(string.format(
+            "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\b1\\1c&HF2ECE6&}%s",
+            hud_x, top_y + ps(136), fn, tfs, tl1
+        ))
+        if tl2 ~= "" then
+            push(string.format(
+                "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\1c&HDAD3CC&}%s",
+                hud_x, top_y + ps(168), fn, tfs, tl2
+            ))
+        end
+
+        -- Bespoke Character Progress Bar
+        local bar_y = top_y + ps(224)
+        L.draw_bar(push, th, hud_x, bar_y, hud_w, is_det, L.cache_pct or 0, fn, ps)
+
+        -- Clean Quiet Telemetry Whisper (zero keybinds below!)
+        local tele_fn = (th.bar_style == "l_probability" or th.bar_style == "navi_blocks" or th.bar_style == "wired_signal")
+            and L.fonts.mono or fn
+        push(string.format(
+            "{\\an7\\pos(%d,%d)%s\\bord0\\shad0\\fs%d\\1c%s}%s",
+            hud_x, bar_y + ps(34), tele_fn, math.max(10, ps(14)), th.sub, telemetry
+        ))
+    end
+
+    ov.data = table.concat(lines, "\n")
     ov:update()
 end
 
-local function start_anim()
-    if not timer then
-        timer = mp.add_periodic_timer(0.06, render_loader)
+function L.start_anim()
+    if not L.timer then
+        L.timer = mp.add_periodic_timer(0.06, L.render_loader)
     end
-    render_loader()
+    L.render_loader()
 end
 
-local function stop_anim()
-    is_loading = false
-    is_initial_boot = false
-    if timer then
-        timer:kill()
-        timer = nil
+function L.stop_anim()
+    L.is_loading = false
+    L.is_initial_boot = false
+    if L.timer then
+        L.timer:kill()
+        L.timer = nil
     end
-    clear_bitmap_overlay()
+    L.clear_bitmap_overlay()
     ov:remove()
 end
 
 mp.register_event("playback-restart", function()
     local pfc = mp.get_property_bool("paused-for-cache", false)
-    if not pfc then stop_anim() end
+    if not pfc then L.stop_anim() end
 end)
 
 mp.observe_property("paused-for-cache", "bool", function(_, val)
     if val then
-        if not is_loading then
-            is_initial_boot = false
-            advance_unique_card()
-            is_loading = true
-            phase = 0.0
-            start_anim()
+        if not L.is_loading then
+            L.is_initial_boot = false
+            L.advance_unique_card()
+            L.is_loading = true
+            L.phase = 0.0
+            L.start_anim()
         end
     else
         local t = mp.get_property_number("time-pos", 0)
-        if t and t > 0.02 then stop_anim() end
+        if t and t > 0.02 then L.stop_anim() end
     end
 end)
 
 mp.observe_property("time-pos", "number", function(_, val)
     if val and val > 0.04 and not mp.get_property_bool("paused-for-cache", false) then
-        stop_anim()
+        L.stop_anim()
     end
 end)
 
 mp.observe_property("osd-dimensions", "native", function()
-    if is_loading then render_loader() end
+    if L.is_loading then L.render_loader() end
 end)
 
-mp.observe_property("cache-buffering-state", "number", function(_, val) cache_pct = val end)
-mp.observe_property("cache-speed", "number", function(_, val) cache_speed = val or 0 end)
-mp.observe_property("demuxer-cache-duration", "number", function(_, val) cache_dur = val or 0 end)
+mp.observe_property("cache-buffering-state", "number", function(_, val) L.cache_pct = val end)
+mp.observe_property("cache-speed", "number", function(_, val) L.cache_speed = val or 0 end)
+mp.observe_property("demuxer-cache-duration", "number", function(_, val) L.cache_dur = val or 0 end)
 
 -- =============================================================================
 -- 2. Picture-in-Picture (PiP) & Fullscreen Controller ([p] / [P] / [f])
@@ -1556,8 +2534,6 @@ local hud_profile_lbl = mp.get_opt("phaenna_profile_lbl") or ""
 local hud_ui_mode = mp.get_opt("phaenna_ui_mode") or "savage"
 local hud_sub_lbl = mp.get_opt("phaenna_sub_lbl") or "Off"
 local hud_decode_lbl = mp.get_opt("phaenna_decode_lbl") or "Auto Optimal"
-local hud_font = esc_ass(mp.get_opt("phaenna_hud_font") or "Noto Sans")
-local hud_fn = "\\fn" .. hud_font
 local host_ram_gb = tonumber(mp.get_opt("phaenna_ram_gb") or "8") or 8
 local hud_pic_bypass = false
 local device_lbl = esc_ass(mp.get_opt("phaenna_device") or "Host Auto")
@@ -4591,7 +5567,7 @@ mp.add_forced_key_binding(";", "phaenna-chat-compose", function() open_chat_comp
 mp.add_forced_key_binding("\\", "phaenna-chat-compose-bsl", function() open_chat_compose(nil) end)
 mp.add_forced_key_binding("'", "phaenna-chat-toggle-replies", chat_toggle_replies)
 
-start_anim()
+L.start_anim()
 "##;
 
 fn player_support_dir() -> PathBuf {
@@ -4879,11 +5855,11 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
                 script_opt_parts.push(format!("phaenna_card_dir={}", sanitize_script_opt(dir)));
                 script_opt_parts.push(format!(
                     "phaenna_card_count={}",
-                    crate::services::loading_art::Y2K_ART_COUNT
+                    crate::services::loading_art::LOADING_ART_COUNT
                 ));
                 script_opt_parts.push(format!(
                     "phaenna_card_idx={}",
-                    opts.loading_variant_idx % crate::services::loading_art::Y2K_ART_COUNT
+                    opts.loading_variant_idx % crate::services::loading_art::LOADING_ART_COUNT
                 ));
             }
             script_opt_parts.push(format!("phaenna_auto_pip={}", if opts.auto_pip { "1" } else { "0" }));
@@ -4931,6 +5907,14 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
             script_opt_parts.push(format!(
                 "phaenna_hud_font={}",
                 sanitize_script_opt(resolve_hud_font_family())
+            ));
+            script_opt_parts.push(format!(
+                "phaenna_serif_font={}",
+                sanitize_script_opt(resolve_serif_font_family())
+            ));
+            script_opt_parts.push(format!(
+                "phaenna_mono_font={}",
+                sanitize_script_opt(resolve_mono_font_family())
             ));
             script_opt_parts.push(format!(
                 "phaenna_pic_preset={}",

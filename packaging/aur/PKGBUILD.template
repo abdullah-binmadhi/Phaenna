@@ -11,7 +11,7 @@ optdepends=(
   'kitty: GPU-accelerated terminal with crisp HD thumbnails'
   'ghostty: GPU-accelerated terminal with crisp HD thumbnails'
   'libva-utils: hardware video decode profile probing'
-  'chromium: popup browser for Google Sign-In'
+  'chromium: optional popup browser for Google Sign-In if no Chrome/Firefox/Brave/Zen browser is installed'
 )
 provides=('phaenna')
 conflicts=('phaenna' 'phaenna-git')

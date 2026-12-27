@@ -5,6 +5,7 @@
 //! 3. **RestartRequired**: Confirms upgrade & prompts `[Enter]` clean exit / `[Esc]` continue.
 //! 4. **PostUpdateWelcome**: Greets the user after updating (and accessible anytime from Settings).
 
+use crate::services::auth::{cached_chromium_cleanup_status, ChromiumCleanupStatus};
 use crate::services::updater::{
     default_current_release_notes, short_sha, simplify_release_notes, COMMUNITY_SHOUTOUTS,
 };
@@ -22,290 +23,310 @@ const CYAN: Color = Color::Rgb(56, 189, 248);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const CORAL: Color = Color::Rgb(248, 113, 113);
 
-const WHATS_NEW_V2_8_9_ARABIC_LYRICS_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_8_9_arabic_lyrics.jpg");
-const WHATS_NEW_V2_8_9_MUSIC_ADD_PLAYLIST_PNG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_8_9_music_add_playlist.png");
-const WHATS_NEW_V2_8_8_HISTORY_SUBTABS_PNG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_8_8_history_subtabs.png");
-const WHATS_NEW_V2_8_8_GPU_API_WAYLAND_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_8_8_gpu_api_wayland.jpg");
-const WHATS_NEW_V2_8_7_OS_MEDIA_CONTROLS_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_8_7_os_media_controls.jpg");
-const WHATS_NEW_V2_8_5_TIMELINE_PREVIEW_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_8_5_timeline_preview.jpg");
-const WHATS_NEW_V2_8_5_MPV_QUALITY_MENU_PNG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_8_5_mpv_quality_menu.png");
-const WHATS_NEW_V2_8_5_SWIFT_MODE_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_8_5_swift_mode.jpg");
-const WHATS_NEW_V2_7_2_TERMINAL_GRAPHICS_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_7_2_terminal_graphics.jpg");
-const WHATS_NEW_V2_6_PROXY_QUICK_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_6_proxy_quick.jpg");
-const WHATS_NEW_V2_6_PROXY_MANUAL_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_6_proxy_manual.jpg");
-const WHATS_NEW_V2_6_MUSIC_ARTIST_JPG: &[u8] =
-    include_bytes!("../../assets/whats_new_v2_6_music_artist.jpg");
+/// Render the command row with a right-aligned clickable `[c] Copy` / `[Copied]` pill.
+fn render_copyable_command_row(
+    frame: &mut Frame,
+    row: Rect,
+    prefix: &str,
+    command: &str,
+    copied: bool,
+    pill_color: Color,
+    copy_hitbox: &mut Option<Rect>,
+) {
+    let pill_label = if copied { " [Copied] " } else { " [c] Copy " };
+    let pill_w = pill_label.chars().count() as u16;
+    let cmd_max_w = row.width.saturating_sub(pill_w.saturating_add(1));
 
-pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 12;
-pub const UPDATE_MODAL_PREVIEW_HITBOX_COUNT: usize = UPDATE_MODAL_PREVIEW_COUNT + 2;
+    let mut cmd_text = command.to_string();
+    let avail_cmd_chars = (cmd_max_w as usize).saturating_sub(prefix.chars().count());
+    if cmd_text.chars().count() > avail_cmd_chars && avail_cmd_chars > 1 {
+        cmd_text = format!(
+            "{}…",
+            cmd_text
+                .chars()
+                .take(avail_cmd_chars.saturating_sub(1))
+                .collect::<String>()
+        );
+    }
 
-/// Render release notes alongside a single large interactive 1–3 preview gallery when the
-/// modal is wide enough; gracefully falls back to full-width notes on compact terminals.
-fn render_notes_with_previews(
+    if cmd_max_w > 0 {
+        let cmd_rect = Rect::new(row.x, row.y, cmd_max_w, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    prefix.to_string(),
+                    Style::default().fg(pill_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    cmd_text,
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            cmd_rect,
+        );
+    }
+
+    let pill_x = row.right().saturating_sub(pill_w);
+    let actual_pill_w = pill_w.min(row.right().saturating_sub(pill_x));
+    if actual_pill_w > 0 {
+        let pill_rect = Rect::new(pill_x, row.y, actual_pill_w, 1);
+        *copy_hitbox = Some(pill_rect);
+        let pill_style = if copied {
+            Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(pill_color).add_modifier(Modifier::BOLD)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(pill_label, pill_style))),
+            pill_rect,
+        );
+    }
+}
+
+/// Render the Chromium cleanup / zero-Chromium status callout box with OS-verified command & `[c] Copy`.
+/// Caller guarantees `area.height >= 5`.
+fn render_chromium_cleanup_callout(
+    frame: &mut Frame,
+    area: Rect,
+    status: &ChromiumCleanupStatus,
+    copied: bool,
+    copy_hitbox: &mut Option<Rect>,
+) {
+    let (title_str, border_color) = match status {
+        ChromiumCleanupStatus::CanRemove(_) => (
+            if area.width >= 58 {
+                " OPTIONAL ~600 MB CLEANUP (Chromium Detected) "
+            } else {
+                " OPTIONAL ~600 MB CLEANUP "
+            },
+            AMBER,
+        ),
+        ChromiumCleanupStatus::AlreadyClean { .. } => (
+            if area.width >= 58 {
+                " ZERO-CHROMIUM READY (Chromium Already Removed) "
+            } else {
+                " ZERO-CHROMIUM READY "
+            },
+            EMERALD,
+        ),
+        ChromiumCleanupStatus::OnlyBrowserKeep => (
+            if area.width >= 58 {
+                " CHROMIUM KEPT FOR SIGN-IN (Only Detected Browser) "
+            } else {
+                " CHROMIUM KEPT FOR SIGN-IN "
+            },
+            CYAN,
+        ),
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title_str,
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(Color::Reset));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let row0 = Rect::new(inner.x, inner.y, inner.width, 1);
+    let row1 = (inner.height >= 2).then(|| Rect::new(inner.x, inner.y.saturating_add(1), inner.width, 1));
+    let row2 = (inner.height >= 3).then(|| Rect::new(inner.x, inner.y.saturating_add(2), inner.width, 1));
+
+    match status {
+        ChromiumCleanupStatus::CanRemove(advice) => {
+            let backup_line = if inner.width >= 54 {
+                Line::from(vec![
+                    Span::styled("Sign-In uses ", Style::default().fg(Color::Rgb(175, 182, 200))),
+                    Span::styled(
+                        advice.replacement_engine.clone(),
+                        Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " · Saved vault logins stay intact",
+                        Style::default().fg(Color::Rgb(175, 182, 200)),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("Sign-In: ", Style::default().fg(Color::Rgb(175, 182, 200))),
+                    Span::styled(
+                        advice.replacement_engine.clone(),
+                        Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " · Vault stays signed in",
+                        Style::default().fg(Color::Rgb(175, 182, 200)),
+                    ),
+                ])
+            };
+            frame.render_widget(Paragraph::new(backup_line), row0);
+
+            if let Some(r1) = row1 {
+                let note = if inner.width >= 53 {
+                    "Skip this if you use Chromium as your daily browser"
+                } else {
+                    "Skip if you use Chromium daily"
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        note,
+                        Style::default().fg(Color::Rgb(150, 158, 178)),
+                    ))),
+                    r1,
+                );
+            }
+
+            if let Some(r2) = row2 {
+                render_copyable_command_row(
+                    frame,
+                    r2,
+                    "$ ",
+                    &advice.uninstall_command,
+                    copied,
+                    AMBER,
+                    copy_hitbox,
+                );
+            }
+        }
+        ChromiumCleanupStatus::AlreadyClean {
+            active_engine,
+            os_reference_command,
+        } => {
+            let status_line = if inner.width >= 56 {
+                Line::from(vec![
+                    Span::styled("Sign-In uses ", Style::default().fg(Color::Rgb(175, 182, 200))),
+                    Span::styled(
+                        active_engine.clone(),
+                        Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " · Saved vault logins stay intact",
+                        Style::default().fg(Color::Rgb(175, 182, 200)),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("Sign-In: ", Style::default().fg(Color::Rgb(175, 182, 200))),
+                    Span::styled(
+                        active_engine.clone(),
+                        Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " · No cleanup needed",
+                        Style::default().fg(Color::Rgb(175, 182, 200)),
+                    ),
+                ])
+            };
+            frame.render_widget(Paragraph::new(status_line), row0);
+
+            if let Some(r1) = row1 {
+                let note = if inner.width >= 56 {
+                    "Chromium is not installed on this machine (nothing to delete)"
+                } else {
+                    "Chromium is not installed here"
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        note,
+                        Style::default().fg(Color::Rgb(150, 158, 178)),
+                    ))),
+                    r1,
+                );
+            }
+
+            if let Some(r2) = row2 {
+                if let Some(cmd) = os_reference_command {
+                    let prefix = if inner.width >= 56 {
+                        "OS Uninstall Cmd: $ "
+                    } else {
+                        "$ "
+                    };
+                    render_copyable_command_row(
+                        frame,
+                        r2,
+                        prefix,
+                        cmd,
+                        copied,
+                        EMERALD,
+                        copy_hitbox,
+                    );
+                }
+            }
+        }
+        ChromiumCleanupStatus::OnlyBrowserKeep => {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "Chromium is currently your only auto-popup browser on this machine.",
+                    Style::default().fg(Color::Rgb(190, 200, 220)),
+                ))),
+                row0,
+            );
+            if let Some(r1) = row1 {
+                let note = if inner.width >= 60 {
+                    "Install Firefox, Chrome, Brave, or Zen first before removing it."
+                } else {
+                    "Install Firefox/Chrome/Brave before removing it."
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        note,
+                        Style::default().fg(Color::Rgb(150, 158, 178)),
+                    ))),
+                    r1,
+                );
+            }
+            if let Some(r2) = row2 {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "Saved logins stay safe inside Phaenna's vault either way.",
+                        Style::default().fg(EMERALD),
+                    ))),
+                    r2,
+                );
+            }
+        }
+    }
+}
+
+fn render_notes_column_with_optional_cleanup(
     frame: &mut Frame,
     area: Rect,
     notes_lines: Vec<Line<'static>>,
     scroll: u16,
-    accent: Color,
-    state: &mut AppState,
+    cleanup_status: Option<&ChromiumCleanupStatus>,
+    cleanup_copied: bool,
+    copy_hitbox: &mut Option<Rect>,
 ) {
-    state.update_modal_preview_hitboxes = [None; UPDATE_MODAL_PREVIEW_HITBOX_COUNT];
-
-    if area.width >= 88 && area.height >= 14 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(50),
-                Constraint::Length(1),
-                Constraint::Percentage(50),
-            ])
-            .split(area);
-
-        frame.render_widget(
-            Paragraph::new(notes_lines)
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0)),
-            cols[0],
-        );
-
-        let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_PREVIEW_COUNT] = [
-            (
-                " Preview 1/12 · Connected Arabic Lyrics (HarfBuzz) ",
-                "__whats_new_v2_8_9_arabic_lyrics__",
-                WHATS_NEW_V2_8_9_ARABIC_LYRICS_JPG,
-            ),
-            (
-                " Preview 2/12 · Music Right-Click Add to Playlist ",
-                "__whats_new_v2_8_9_music_add_playlist__",
-                WHATS_NEW_V2_8_9_MUSIC_ADD_PLAYLIST_PNG,
-            ),
-            (
-                " Preview 3/12 · Watch History Subtabs (All / Videos / Shorts) ",
-                "__whats_new_v2_8_8_history_subtabs__",
-                WHATS_NEW_V2_8_8_HISTORY_SUBTABS_PNG,
-            ),
-            (
-                " Preview 4/12 · GPU API & Safe Wayland Controls ",
-                "__whats_new_v2_8_8_gpu_api_wayland__",
-                WHATS_NEW_V2_8_8_GPU_API_WAYLAND_JPG,
-            ),
-            (
-                " Preview 5/12 · Linux OS Media Controls & Now Playing ",
-                "__whats_new_v2_8_7_os_media_controls__",
-                WHATS_NEW_V2_8_7_OS_MEDIA_CONTROLS_JPG,
-            ),
-            (
-                " Preview 6/12 · Timeline Hover Thumbnail Preview ",
-                "__whats_new_v2_8_5_timeline_preview__",
-                WHATS_NEW_V2_8_5_TIMELINE_PREVIEW_JPG,
-            ),
-            (
-                " Preview 7/12 · In-Player Quality & Frame Rate Menu ",
-                "__whats_new_v2_8_5_mpv_quality_menu__",
-                WHATS_NEW_V2_8_5_MPV_QUALITY_MENU_PNG,
-            ),
-            (
-                " Preview 8/12 · Swift Mode (Instant-Start Preset) ",
-                "__whats_new_v2_8_5_swift_mode__",
-                WHATS_NEW_V2_8_5_SWIFT_MODE_JPG,
-            ),
-            (
-                " Preview 9/12 · Terminal Graphics & Konsole HD ",
-                "__whats_new_v2_7_2_terminal_graphics__",
-                WHATS_NEW_V2_7_2_TERMINAL_GRAPHICS_JPG,
-            ),
-            (
-                " Preview 10/12 · One-Click Proxy Setup ",
-                "__whats_new_v2_6_proxy_quick__",
-                WHATS_NEW_V2_6_PROXY_QUICK_JPG,
-            ),
-            (
-                " Preview 11/12 · Pro Manual Proxy Controls ",
-                "__whats_new_v2_6_proxy_manual__",
-                WHATS_NEW_V2_6_PROXY_MANUAL_JPG,
-            ),
-            (
-                " Preview 12/12 · Music Artist Pages & Filters ",
-                "__whats_new_v2_6_music_artist__",
-                WHATS_NEW_V2_6_MUSIC_ARTIST_JPG,
-            ),
-        ];
-
-        let idx = state.update_modal_preview_idx % slides.len();
-        let (title, cache_id, bytes) = slides[idx];
-
-        let right_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(8), Constraint::Length(2)])
-            .split(cols[2]);
-
-        let max_title_w = right_chunks[0].width.saturating_sub(2) as usize;
-        let fitted_title = if title.chars().count() <= max_title_w {
-            title.to_string()
-        } else {
-            let trimmed = title.trim();
-            let mut out = String::new();
-            for word in trimmed.split_whitespace() {
-                let candidate_len = if out.is_empty() {
-                    word.chars().count()
-                } else {
-                    out.chars().count() + 1 + word.chars().count()
-                };
-                if candidate_len + 3 > max_title_w {
-                    break;
-                }
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(word);
-            }
-            if out.is_empty() {
-                format!(" {} ", trimmed.chars().take(max_title_w.saturating_sub(2)).collect::<String>())
-            } else {
-                format!(" {out}… ")
-            }
-        };
-
-        let block = Block::default()
-            .title(Span::styled(
-                fitted_title,
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Rgb(85, 95, 118)))
-            .style(Style::default().bg(Color::Reset));
-        let img_area = block.inner(right_chunks[0]);
-        frame.render_widget(block, right_chunks[0]);
-        crate::ui::components::cover::render_embedded_image_preview(
-            frame, img_area, cache_id, bytes, state,
-        );
-
-        // Interactive gallery pager:   ◀   [1]   2   3   4   ▶
-        // Render directly at the exact centered Rect we store in hitboxes so hitbox
-        // columns and rendered glyphs can never drift by 1 cell across even/odd widths.
-        let pager_area = right_chunks[1];
-        let compact_pager = pager_area.width < 46;
-        let prev_lbl = if compact_pager { "◀" } else { " ◀ " };
-        let next_lbl = if compact_pager { "▶" } else { " ▶ " };
-        let num_lbls: [&str; UPDATE_MODAL_PREVIEW_COUNT] = if compact_pager {
-            [
-                if idx == 0 { "[1]" } else { "1" },
-                if idx == 1 { "[2]" } else { "2" },
-                if idx == 2 { "[3]" } else { "3" },
-                if idx == 3 { "[4]" } else { "4" },
-                if idx == 4 { "[5]" } else { "5" },
-                if idx == 5 { "[6]" } else { "6" },
-                if idx == 6 { "[7]" } else { "7" },
-                if idx == 7 { "[8]" } else { "8" },
-                if idx == 8 { "[9]" } else { "9" },
-                if idx == 9 { "[10]" } else { "10" },
-                if idx == 10 { "[11]" } else { "11" },
-                if idx == 11 { "[12]" } else { "12" },
-            ]
-        } else {
-            [
-                if idx == 0 { "[1]" } else { " 1 " },
-                if idx == 1 { "[2]" } else { " 2 " },
-                if idx == 2 { "[3]" } else { " 3 " },
-                if idx == 3 { "[4]" } else { " 4 " },
-                if idx == 4 { "[5]" } else { " 5 " },
-                if idx == 5 { "[6]" } else { " 6 " },
-                if idx == 6 { "[7]" } else { " 7 " },
-                if idx == 7 { "[8]" } else { " 8 " },
-                if idx == 8 { "[9]" } else { " 9 " },
-                if idx == 9 { "[10]" } else { " 10 " },
-                if idx == 10 { "[11]" } else { " 11 " },
-                if idx == 11 { "[12]" } else { " 12 " },
-            ]
-        };
-        let parts: [&str; UPDATE_MODAL_PREVIEW_HITBOX_COUNT] = [
-            prev_lbl,
-            num_lbls[0],
-            num_lbls[1],
-            num_lbls[2],
-            num_lbls[3],
-            num_lbls[4],
-            num_lbls[5],
-            num_lbls[6],
-            num_lbls[7],
-            num_lbls[8],
-            num_lbls[9],
-            num_lbls[10],
-            num_lbls[11],
-            next_lbl,
-        ];
-        let last_part_idx = parts.len() - 1;
-        let labels_w: u16 = parts
-            .iter()
-            .map(|s| s.chars().count() as u16)
-            .sum::<u16>();
-        let gap: u16 = if labels_w + (last_part_idx as u16) <= pager_area.width {
-            1
-        } else {
-            0
-        };
-        let total_w: u16 = labels_w + gap * (last_part_idx as u16);
-        let start_x = pager_area.x + pager_area.width.saturating_sub(total_w) / 2;
-        let mut cx = start_x;
-        let py = pager_area.y;
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(parts.len() * 2);
-        for (i, lbl) in parts.iter().enumerate() {
-            let w = lbl.chars().count() as u16;
-            let clamped_w = w.min(pager_area.right().saturating_sub(cx));
-            if clamped_w > 0 {
-                state.update_modal_preview_hitboxes[i] = Some(Rect::new(cx, py, clamped_w, 1));
-            }
-            cx = cx.saturating_add(w + gap);
-            let style = if i == 0 || i == last_part_idx {
-                Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
-            } else if i - 1 == idx {
-                Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Rgb(150, 155, 175))
-            };
-            spans.push(Span::styled((*lbl).to_string(), style));
-            if gap > 0 && i < last_part_idx {
-                spans.push(Span::raw(" "));
-            }
-        }
-        let pager_row = Rect::new(
-            start_x,
-            py,
-            total_w.min(pager_area.right().saturating_sub(start_x)),
-            1,
-        );
-        frame.render_widget(Paragraph::new(Line::from(spans)), pager_row);
-        if pager_area.height >= 2 {
-            let hint_row = Rect::new(pager_area.x, py.saturating_add(1), pager_area.width, 1);
+    if let Some(status) = cleanup_status {
+        if area.height >= 12 && area.width >= 38 {
+            let v = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(5), Constraint::Length(5)])
+                .split(area);
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!("Press ← / → or click 1–{UPDATE_MODAL_PREVIEW_COUNT} to flip previews"),
-                    Style::default().fg(Color::Rgb(130, 138, 160)),
-                )))
-                .alignment(Alignment::Center),
-                hint_row,
+                Paragraph::new(notes_lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((scroll, 0)),
+                v[0],
             );
+            render_chromium_cleanup_callout(frame, v[1], status, cleanup_copied, copy_hitbox);
+            return;
         }
-    } else {
-        frame.render_widget(
-            Paragraph::new(notes_lines)
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0)),
-            area,
-        );
     }
+    frame.render_widget(
+        Paragraph::new(notes_lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        area,
+    );
 }
 
 fn notes_for_info(info: &crate::services::updater::UpdateInfo) -> Vec<String> {
@@ -504,7 +525,7 @@ fn render_continue_button(
 pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
     state.update_modal_tab_hitboxes = [None, None];
     state.update_modal_close_hitbox = None;
-    state.update_modal_preview_hitboxes = [None; UPDATE_MODAL_PREVIEW_HITBOX_COUNT];
+    state.update_modal_cleanup_copy_hitbox = None;
     let active_tab = state.update_modal_tab % 2;
     let scroll = state.update_modal_scroll;
     let theme = state.base_theme();
@@ -558,7 +579,11 @@ pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
         Some(UpdateModalPhase::PostUpdateWelcome {
             ref version_label, ..
         }) => (
-            format!(" ◈ Phaenna Just Got Better! ({version_label}) ◈ "),
+            if version_label.contains('(') {
+                format!(" ◈ Phaenna Just Got Better! · {version_label} ◈ ")
+            } else {
+                format!(" ◈ Phaenna Just Got Better! ({version_label}) ◈ ")
+            },
             EMERALD,
         ),
         Some(UpdateModalPhase::Failed { .. }) => {
@@ -588,6 +613,9 @@ pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
 
     match derived_phase {
         Some(UpdateModalPhase::Available { ref info }) => {
+            let cleanup_copied = state
+                .update_modal_cleanup_copied_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
             render_available(
                 frame,
                 inner,
@@ -596,6 +624,8 @@ pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
                 active_tab,
                 scroll,
                 &mut state.update_modal_tab_hitboxes,
+                cleanup_copied,
+                &mut state.update_modal_cleanup_copy_hitbox,
             );
         }
         Some(UpdateModalPhase::Downloading {
@@ -643,6 +673,7 @@ pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_available(
     frame: &mut Frame,
     area: Rect,
@@ -651,6 +682,8 @@ fn render_available(
     active_tab: usize,
     scroll: u16,
     tab_hitboxes: &mut [Option<Rect>; 2],
+    cleanup_copied: bool,
+    cleanup_copy_hitbox: &mut Option<Rect>,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -696,16 +729,25 @@ fn render_available(
     let mut notes_lines = Vec::new();
     if active_tab == 1 {
         push_shoutouts_section(&mut notes_lines);
+        frame.render_widget(
+            Paragraph::new(notes_lines)
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0)),
+            chunks[2],
+        );
     } else {
         let notes = notes_for_info(info);
         push_plain_english_section(&mut notes_lines, &notes, "What's New & Fixed:");
+        render_notes_column_with_optional_cleanup(
+            frame,
+            chunks[2],
+            notes_lines,
+            scroll,
+            cached_chromium_cleanup_status(),
+            cleanup_copied,
+            cleanup_copy_hitbox,
+        );
     }
-    frame.render_widget(
-        Paragraph::new(notes_lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        chunks[2],
-    );
 
     let action_line = if info.is_externally_managed() {
         let hint = info
@@ -911,7 +953,7 @@ fn render_post_update_welcome(
     simple_notes: &[String],
     active_tab: usize,
     scroll: u16,
-    accent: Color,
+    _accent: Color,
     state: &mut AppState,
 ) {
     let chunks = Layout::default()
@@ -961,8 +1003,19 @@ fn render_post_update_welcome(
         } else {
             simple_notes.to_vec()
         };
+        let cleanup_copied = state
+            .update_modal_cleanup_copied_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
         push_plain_english_section(&mut notes_lines, &notes, "What's New & Fixed:");
-        render_notes_with_previews(frame, chunks[2], notes_lines, scroll, accent, state);
+        render_notes_column_with_optional_cleanup(
+            frame,
+            chunks[2],
+            notes_lines,
+            scroll,
+            cached_chromium_cleanup_status(),
+            cleanup_copied,
+            &mut state.update_modal_cleanup_copy_hitbox,
+        );
     }
 
     render_continue_button(
@@ -1072,12 +1125,23 @@ fn render_idle_status(
             chunks[2],
         );
     } else {
+        let cleanup_copied = state
+            .update_modal_cleanup_copied_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
         push_plain_english_section(
             &mut notes_lines,
             &default_current_release_notes(),
             "What's New & Fixed:",
         );
-        render_notes_with_previews(frame, chunks[2], notes_lines, scroll, theme.primary, state);
+        render_notes_column_with_optional_cleanup(
+            frame,
+            chunks[2],
+            notes_lines,
+            scroll,
+            cached_chromium_cleanup_status(),
+            cleanup_copied,
+            &mut state.update_modal_cleanup_copy_hitbox,
+        );
     }
 
     render_continue_button(frame, chunks[3], " [ Close ] ", &mut state.update_modal_close_hitbox);
@@ -1142,37 +1206,17 @@ mod tests {
         assert!(shout_scrolled.contains("Ba77yogurt"));
         assert!(shout_scrolled.contains("Budget_Confection498"));
 
-        // Verify all 12 showcase slides and all 14 gallery pager hitboxes render cleanly.
+        // Verify full-width fresh v2.9.1 notes render cleanly without embedded preview slides.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.9.0".to_string(), default_current_release_notes());
-        for (idx, expected_title, expected_label) in [
-            (0, "Preview 1/12", "Connected Arabic Lyrics"),
-            (1, "Preview 2/12", "Music Right-Click Add to Playlist"),
-            (2, "Preview 3/12", "Watch History Subtabs"),
-            (3, "Preview 4/12", "GPU API & Safe Wayland"),
-            (4, "Preview 5/12", "Linux OS Media Controls"),
-            (5, "Preview 6/12", "Timeline Hover"),
-            (6, "Preview 7/12", "In-Player Quality"),
-            (7, "Preview 8/12", "Swift Mode"),
-            (8, "Preview 9/12", "Terminal Graphics"),
-            (9, "Preview 10/12", "One-Click Proxy Setup"),
-            (10, "Preview 11/12", "Pro Manual Proxy Controls"),
-            (11, "Preview 12/12", "Music Artist Pages & Filters"),
-        ] {
-            st.update_modal_preview_idx = idx;
-            term.draw(|f| render_update_modal(f, &mut st)).unwrap();
-            let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-            assert!(text.contains(expected_title), "missing {expected_title}");
-            assert!(text.contains(expected_label), "missing {expected_label}");
-            assert!(
-                st.update_modal_preview_hitboxes.iter().all(|h| h.is_some()),
-                "all 14 gallery pager hitboxes should be populated"
-            );
-        }
+        st.open_post_update_welcome("v2.9.1".to_string(), default_current_release_notes());
+        term.draw(|f| render_update_modal(f, &mut st)).unwrap();
+        let fresh_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(fresh_text.contains("19 Bespoke Anime Loading Screens"));
+        assert!(fresh_text.contains("Zero-Chromium Google Sign-In"));
+        assert!(!fresh_text.contains("Preview 1/"));
 
         // Verify Update modal renders cleanly inside Fitted 136x34 on a 220x64 macOS Kitty viewport
         let mut mac_term = Terminal::new(TestBackend::new(220, 64)).unwrap();
-        st.update_modal_preview_idx = 0;
         mac_term.draw(|f| render_update_modal(f, &mut st)).unwrap();
         let mac_text: String = mac_term
             .backend()
@@ -1181,8 +1225,8 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mac_text.contains("Preview 1/12"));
-        assert!(mac_text.contains("Connected Arabic Lyrics"));
+        assert!(mac_text.contains("19 Bespoke Anime Loading Screens"));
+        assert!(mac_text.contains("Zero-Chromium Google Sign-In"));
 
         // Verify externally managed channels show their native package-manager command and ModePicker dismissal opens queued update modal.
         let mut aur_info = info.clone();
@@ -1249,29 +1293,122 @@ mod tests {
     }
 
     #[test]
-    fn test_update_modal_preview_hitboxes_align_with_rendered_cells_across_even_and_odd_widths() {
-        for (tw, th) in [(120, 38), (130, 42), (136, 34), (137, 35), (150, 38), (220, 64)] {
-            let mut st = AppState::new(Config::default());
-            st.open_post_update_welcome("v2.7.2".to_string(), default_current_release_notes());
-            let mut term = Terminal::new(TestBackend::new(tw, th)).unwrap();
-            for slide_idx in 0..UPDATE_MODAL_PREVIEW_COUNT {
-                st.update_modal_preview_idx = slide_idx;
-                term.draw(|f| render_update_modal(f, &mut st)).unwrap();
-                let buf = term.backend().buffer();
-                let expected = ["◀", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "▶"];
-                for (hb_i, needle) in expected.iter().enumerate() {
-                    let hb = st.update_modal_preview_hitboxes[hb_i]
-                        .unwrap_or_else(|| panic!("missing hitbox {hb_i} at {tw}x{th}"));
-                    assert!(hb.width >= 1, "hitbox {hb_i} should have non-zero width");
-                    let rendered: String = (hb.x..hb.x + hb.width)
-                        .map(|x| buf[(x, hb.y)].symbol())
-                        .collect();
-                    assert!(
-                        rendered.contains(needle),
-                        "at {tw}x{th} slide {slide_idx}, hitbox {hb_i} ({hb:?}) rendered '{rendered}', expected '{needle}'"
-                    );
-                }
-            }
+    fn test_chromium_cleanup_callout_no_clipping_at_compact_and_wide_widths() {
+        let can_remove = ChromiumCleanupStatus::CanRemove(
+            crate::services::auth::ChromiumCleanupAdvice {
+                uninstall_command: "sudo pacman -Rs chromium".to_string(),
+                replacement_engine: "Firefox".to_string(),
+            },
+        );
+        for width in [44u16, 56, 64, 90] {
+            let mut copy_hitbox = None;
+            let mut term = Terminal::new(TestBackend::new(width, 6)).unwrap();
+            term.draw(|f| {
+                render_chromium_cleanup_callout(
+                    f,
+                    Rect::new(0, 0, width, 5),
+                    &can_remove,
+                    false,
+                    &mut copy_hitbox,
+                );
+            })
+            .unwrap();
+
+            let text: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("OPTIONAL ~600 MB CLEANUP"), "missing title at width {width}");
+            assert!(text.contains("Firefox"), "missing engine at width {width}");
+            assert!(text.contains("[c] Copy"), "missing copy pill at width {width}");
+
+            let hb = copy_hitbox.expect("copy hitbox should be recorded");
+            let buf = term.backend().buffer();
+            let pill_rendered: String = (hb.x..hb.x + hb.width)
+                .map(|x| buf[(x, hb.y)].symbol())
+                .collect();
+            assert!(
+                pill_rendered.contains("[c] Copy"),
+                "copy hitbox at width {width} should align with pill, got '{pill_rendered}'"
+            );
         }
+
+        // Copied state swaps pill to `[Copied]`
+        let mut copied_hb = None;
+        let mut term = Terminal::new(TestBackend::new(68, 6)).unwrap();
+        term.draw(|f| {
+            render_chromium_cleanup_callout(
+                f,
+                Rect::new(0, 0, 68, 5),
+                &can_remove,
+                true,
+                &mut copied_hb,
+            );
+        })
+        .unwrap();
+        let copied_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(copied_text.contains("[Copied]"));
+        assert!(copied_text.contains("Saved vault logins stay intact"));
+        assert!(copied_text.contains("Skip this if you use Chromium as your daily browser"));
+
+        // AlreadyClean state renders emerald confirmation + OS reference copy hitbox
+        let already_clean = ChromiumCleanupStatus::AlreadyClean {
+            active_engine: "Firefox".to_string(),
+            os_reference_command: Some("sudo pacman -Rs chromium".to_string()),
+        };
+        let mut ref_hb = None;
+        term.draw(|f| {
+            render_chromium_cleanup_callout(
+                f,
+                Rect::new(0, 0, 68, 5),
+                &already_clean,
+                false,
+                &mut ref_hb,
+            );
+        })
+        .unwrap();
+        let clean_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(clean_text.contains("ZERO-CHROMIUM READY"));
+        assert!(clean_text.contains("Firefox"));
+        assert!(clean_text.contains("sudo pacman -Rs chromium"));
+        assert!(ref_hb.is_some());
+
+        // OnlyBrowserKeep state renders safe notice with NO copyable uninstall hitbox
+        let keep_only = ChromiumCleanupStatus::OnlyBrowserKeep;
+        let mut keep_hb = None;
+        term.draw(|f| {
+            render_chromium_cleanup_callout(
+                f,
+                Rect::new(0, 0, 68, 5),
+                &keep_only,
+                false,
+                &mut keep_hb,
+            );
+        })
+        .unwrap();
+        let keep_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(keep_text.contains("CHROMIUM KEPT FOR SIGN-IN"));
+        assert!(keep_hb.is_none());
     }
 }

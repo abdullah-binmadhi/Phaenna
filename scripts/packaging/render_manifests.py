@@ -78,7 +78,7 @@ def render_srcinfo(version: str, subs: dict[str, str]) -> str:
         f"\toptdepends = kitty: GPU-accelerated terminal with crisp HD thumbnails\n"
         f"\toptdepends = ghostty: GPU-accelerated terminal with crisp HD thumbnails\n"
         f"\toptdepends = libva-utils: hardware video decode profile probing\n"
-        f"\toptdepends = chromium: popup browser for Google Sign-In\n"
+        f"\toptdepends = chromium: optional popup browser for Google Sign-In if no Chrome/Firefox/Brave/Zen browser is installed\n"
         f"\tprovides = phaenna\n"
         f"\tconflicts = phaenna\n"
         f"\tconflicts = phaenna-git\n"

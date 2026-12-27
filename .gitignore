@@ -24,8 +24,9 @@ Thumbs.db
 *.log
 .env
 
-# Local session scratch plans
+# Local session scratch plans & rendered loading previews
 *_PLAN.md
+loading_previews/
 
 # Python bytecode
 __pycache__/

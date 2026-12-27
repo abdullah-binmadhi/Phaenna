@@ -2381,11 +2381,8 @@ pub struct AppState {
     pub update_modal_scroll: u16,
     pub update_modal_tab_hitboxes: [Option<Rect>; 2],
     pub update_modal_close_hitbox: Option<Rect>,
-    /// Active showcase preview slide index (`0..UPDATE_MODAL_PREVIEW_COUNT`) in the Update Modal's Update Info tab.
-    pub update_modal_preview_idx: usize,
-    /// Clickable gallery pager hitboxes: `[Prev, Slide 1, Slide 2, Slide 3, Slide 4, Next]`.
-    pub update_modal_preview_hitboxes:
-        [Option<Rect>; crate::ui::update_modal::UPDATE_MODAL_PREVIEW_HITBOX_COUNT],
+    pub update_modal_cleanup_copy_hitbox: Option<Rect>,
+    pub update_modal_cleanup_copied_at: Option<Instant>,
     pub settings_hitboxes: Vec<(Rect, SettingsHit)>,
     pub settings_dropdown: Option<SettingsDropdownState>,
     pub login_hitboxes: Vec<(Rect, LoginHit)>,
@@ -2694,9 +2691,8 @@ impl AppState {
             update_modal_scroll: 0,
             update_modal_tab_hitboxes: [None, None],
             update_modal_close_hitbox: None,
-            update_modal_preview_idx: 0,
-            update_modal_preview_hitboxes:
-                [None; crate::ui::update_modal::UPDATE_MODAL_PREVIEW_HITBOX_COUNT],
+            update_modal_cleanup_copy_hitbox: None,
+            update_modal_cleanup_copied_at: None,
             settings_hitboxes: Vec::new(),
             settings_dropdown: None,
             login_hitboxes: Vec::new(),

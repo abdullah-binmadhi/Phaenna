@@ -273,7 +273,6 @@ struct KonsoleViewportKey {
     music_scroll: usize,
     music_right_drawer: bool,
     update_modal_tab: usize,
-    update_modal_preview_idx: usize,
     term_video_active: bool,
     term_video_rect: Option<ratatui::layout::Rect>,
     term_size: (u16, u16),
@@ -312,7 +311,6 @@ impl KonsoleViewportKey {
             music_scroll: state.music.scroll,
             music_right_drawer: state.music.right_drawer_open,
             update_modal_tab: state.update_modal_tab,
-            update_modal_preview_idx: state.update_modal_preview_idx,
             term_video_active: state.terminal_video.active,
             term_video_rect: state.terminal_video.viewport_rect,
             term_size,
@@ -564,6 +562,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // 0. Capture launch executable path (before any in-place self-update) and clean leftover update files
     let _ = services::updater::capture_launch_exe_path();
     cleanup_legacy_update_files();
+    services::auth::warm_chromium_cleanup_advice_cache();
 
     // 0.5 Initialize always-on rotating session log & crash panic hook
     let debug_mode = cli.debug
@@ -1241,6 +1240,21 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     }
                     let _ = tx_cm.send(AppMessage::CommentMediaFailed(key)).await;
                 });
+            }
+        }
+
+        if services::auth::take_chromium_cleanup_probe_just_finished()
+            && state.overlay == ActiveOverlay::Update
+        {
+            needs_redraw = true;
+        }
+        if state
+            .update_modal_cleanup_copied_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            state.update_modal_cleanup_copied_at = None;
+            if state.overlay == ActiveOverlay::Update {
+                needs_redraw = true;
             }
         }
 
@@ -7033,7 +7047,7 @@ async fn start_nonblocking_playback_with_live_opts(
         music_replaygain: force_audio_headless
             && state.config.music.normalization == crate::config::MusicNormMode::ReplayGain,
         loading_art_dir: if eff_quality != Quality::AudioOnly && !force_audio_headless {
-            crate::services::loading_art::ensure_y2k_portrait_pack()
+            crate::services::loading_art::ensure_loading_art_pack()
                 .map(|p| p.to_string_lossy().into_owned())
         } else {
             None
@@ -17303,25 +17317,22 @@ async fn handle_mouse_event(
                         }
                         return true;
                     }
-                    // Interactive 1–3 preview gallery pager clicks: [◀, 1, 2, 3, ▶]
-                    if state.update_modal_tab % 2 == 0 {
-                        let count = crate::ui::update_modal::UPDATE_MODAL_PREVIEW_COUNT;
-                        for (hb_idx, hb) in state.update_modal_preview_hitboxes.iter().enumerate() {
-                            if hb.is_some_and(in_rect) {
-                                let next_idx = if hb_idx == 0 {
-                                    (state.update_modal_preview_idx + count - 1) % count
-                                } else if hb_idx <= count {
-                                    hb_idx - 1
-                                } else {
-                                    (state.update_modal_preview_idx + 1) % count
-                                };
-                                if next_idx != state.update_modal_preview_idx {
-                                    state.update_modal_preview_idx = next_idx;
-                                    state.kitty_flush_needed = true;
-                                }
-                                return true;
+                    if state.update_modal_cleanup_copy_hitbox.is_some_and(in_rect) {
+                        if let Some(cmd) = crate::services::auth::cached_chromium_cleanup_status()
+                            .and_then(|s| s.copyable_command())
+                        {
+                            if services::platform::write_clipboard_text(cmd) {
+                                state.update_modal_cleanup_copied_at = Some(Instant::now());
+                                state.show_toast(format!(
+                                    "Copied `{cmd}` — paste in your terminal to free ~600 MB"
+                                ));
+                            } else {
+                                state.show_toast(format!(
+                                    "Clipboard unavailable — run manually: {cmd}"
+                                ));
                             }
                         }
+                        return true;
                     }
                     if state.update_modal_close_hitbox.is_some_and(in_rect) {
                         state.close_update_modal();
@@ -21580,37 +21591,10 @@ async fn handle_overlay_key(
             }
         }
         ActiveOverlay::Update => {
-            if matches!(code, KeyCode::Tab | KeyCode::BackTab) {
-                state.update_modal_tab = (state.update_modal_tab + 1) % 2;
-                state.update_modal_scroll = 0;
-                state.kitty_flush_needed = true;
-                return;
-            }
-            if state.update_modal_tab == 0 {
-                let count = crate::ui::update_modal::UPDATE_MODAL_PREVIEW_COUNT;
-                let target_preview = match code {
-                    KeyCode::Char('1') if count >= 1 => Some(0),
-                    KeyCode::Char('2') if count >= 2 => Some(1),
-                    KeyCode::Char('3') if count >= 3 => Some(2),
-                    KeyCode::Char('4') if count >= 4 => Some(3),
-                    KeyCode::Char('5') if count >= 5 => Some(4),
-                    KeyCode::Char('6') if count >= 6 => Some(5),
-                    KeyCode::Char('7') if count >= 7 => Some(6),
-                    KeyCode::Char('8') if count >= 8 => Some(7),
-                    KeyCode::Char('9') if count >= 9 => Some(8),
-                    KeyCode::Char('0') if count >= 10 => Some(9),
-                    KeyCode::Left => Some((state.update_modal_preview_idx + count - 1) % count),
-                    KeyCode::Right => Some((state.update_modal_preview_idx + 1) % count),
-                    _ => None,
-                };
-                if let Some(next_idx) = target_preview {
-                    if next_idx != state.update_modal_preview_idx {
-                        state.update_modal_preview_idx = next_idx;
-                        state.kitty_flush_needed = true;
-                    }
-                    return;
-                }
-            } else if matches!(code, KeyCode::Left | KeyCode::Right) {
+            if matches!(
+                code,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
+            ) {
                 state.update_modal_tab = (state.update_modal_tab + 1) % 2;
                 state.update_modal_scroll = 0;
                 state.kitty_flush_needed = true;
@@ -21632,6 +21616,26 @@ async fn handle_overlay_key(
                 KeyCode::PageDown => {
                     state.update_modal_scroll = state.update_modal_scroll.saturating_add(6);
                     return;
+                }
+                KeyCode::Char('c') | KeyCode::Char('C')
+                    if state.update_modal_tab % 2 == 0
+                        && state.update_modal_cleanup_copy_hitbox.is_some() =>
+                {
+                    if let Some(cmd) = crate::services::auth::cached_chromium_cleanup_status()
+                        .and_then(|s| s.copyable_command())
+                    {
+                        if services::platform::write_clipboard_text(cmd) {
+                            state.update_modal_cleanup_copied_at = Some(Instant::now());
+                            state.show_toast(format!(
+                                "Copied `{cmd}` — paste in your terminal to free ~600 MB"
+                            ));
+                        } else {
+                            state.show_toast(format!(
+                                "Clipboard unavailable — run manually: {cmd}"
+                            ));
+                        }
+                        return;
+                    }
                 }
                 _ => {}
             }

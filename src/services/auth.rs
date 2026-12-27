@@ -1057,6 +1057,7 @@ struct BrowserSpec {
     engine: BrowserSignInEngine,
     ytdlp_hint: Option<&'static str>,
     bins: &'static [&'static str],
+    flatpak_id: Option<&'static str>,
     mac_paths: &'static [&'static str],
     win_paths: &'static [&'static str],
 }
@@ -1070,6 +1071,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chrome"),
         bins: &["google-chrome", "google-chrome-stable", "google-chrome-beta"],
+        flatpak_id: Some("com.google.Chrome"),
         mac_paths: &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
         win_paths: &[
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -1083,6 +1085,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chromium"),
         bins: &["chromium", "chromium-browser"],
+        flatpak_id: Some("org.chromium.Chromium"),
         mac_paths: &["/Applications/Chromium.app/Contents/MacOS/Chromium"],
         win_paths: &[r"C:\Program Files\Chromium\Application\chrome.exe"],
     },
@@ -1093,6 +1096,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("brave"),
         bins: &["brave", "brave-browser", "brave-browser-stable"],
+        flatpak_id: Some("com.brave.Browser"),
         mac_paths: &["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
         win_paths: &[
             r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
@@ -1106,6 +1110,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("edge"),
         bins: &["microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta"],
+        flatpak_id: Some("com.microsoft.Edge"),
         mac_paths: &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
         win_paths: &[
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -1119,6 +1124,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("opera"),
         bins: &["opera", "opera-stable", "opera-beta"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Opera.app/Contents/MacOS/Opera"],
         win_paths: &[r"C:\Program Files\Opera\opera.exe"],
     },
@@ -1129,6 +1135,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("opera"),
         bins: &["opera-gx"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Opera GX.app/Contents/MacOS/Opera"],
         win_paths: &[r"C:\Program Files\Opera GX\opera.exe"],
     },
@@ -1139,6 +1146,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("vivaldi"),
         bins: &["vivaldi", "vivaldi-stable", "vivaldi-snapshot"],
+        flatpak_id: Some("com.vivaldi.Vivaldi"),
         mac_paths: &["/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"],
         win_paths: &[r"C:\Program Files\Vivaldi\Application\vivaldi.exe"],
     },
@@ -1150,6 +1158,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chrome"),
         bins: &["arc", "arc-browser"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Arc.app/Contents/MacOS/Arc"],
         win_paths: &[],
     },
@@ -1160,6 +1169,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chrome"),
         bins: &["dia", "dia-browser"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Dia.app/Contents/MacOS/Dia"],
         win_paths: &[],
     },
@@ -1170,6 +1180,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chrome"),
         bins: &["comet", "comet-browser"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Comet.app/Contents/MacOS/Comet"],
         win_paths: &[],
     },
@@ -1180,6 +1191,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chromium"),
         bins: &["helium", "helium-browser"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Helium.app/Contents/MacOS/Helium"],
         win_paths: &[],
     },
@@ -1190,6 +1202,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chromium"),
         bins: &["thorium-browser", "thorium"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Thorium.app/Contents/MacOS/Thorium"],
         win_paths: &[r"C:\Program Files\Thorium\Application\thorium.exe"],
     },
@@ -1200,6 +1213,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chromium"),
         bins: &["ungoogled-chromium"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Ungoogled Chromium.app/Contents/MacOS/Chromium"],
         win_paths: &[],
     },
@@ -1210,6 +1224,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chromium"),
         bins: &["cromite"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Cromite.app/Contents/MacOS/Cromite"],
         win_paths: &[],
     },
@@ -1220,6 +1235,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("chrome"),
         bins: &["yandex-browser", "yandex-browser-stable"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Yandex.app/Contents/MacOS/Yandex"],
         win_paths: &[],
     },
@@ -1230,6 +1246,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: Some("whale"),
         bins: &["naver-whale-stable", "whale"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Whale.app/Contents/MacOS/Whale"],
         win_paths: &[],
     },
@@ -1240,6 +1257,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::TerminalBrowserCdp,
         ytdlp_hint: None,
         bins: &["terminal-browser"],
+        flatpak_id: None,
         mac_paths: &[],
         win_paths: &[],
     },
@@ -1251,6 +1269,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::GeckoProfile,
         ytdlp_hint: Some("firefox"),
         bins: &["firefox", "firefox-esr", "firefox-developer-edition", "firefox-nightly"],
+        flatpak_id: Some("org.mozilla.firefox"),
         mac_paths: &["/Applications/Firefox.app/Contents/MacOS/firefox"],
         win_paths: &[
             r"C:\Program Files\Mozilla Firefox\firefox.exe",
@@ -1264,6 +1283,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::GeckoProfile,
         ytdlp_hint: Some("firefox"),
         bins: &["zen-browser", "zen", "zen-bin", "app.zen_browser.zen"],
+        flatpak_id: Some("app.zen_browser.zen"),
         mac_paths: &[
             "/Applications/Zen Browser.app/Contents/MacOS/zen",
             "/Applications/Zen.app/Contents/MacOS/zen",
@@ -1280,6 +1300,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ExternalBrowserHelper,
         ytdlp_hint: Some("safari"),
         bins: &[],
+        flatpak_id: None,
         mac_paths: &[
             "/Applications/Safari.app/Contents/MacOS/Safari",
             "/System/Applications/Safari.app/Contents/MacOS/Safari",
@@ -1293,6 +1314,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::GeckoProfile,
         ytdlp_hint: Some("firefox"),
         bins: &["librewolf"],
+        flatpak_id: Some("io.gitlab.librewolf-community"),
         mac_paths: &["/Applications/LibreWolf.app/Contents/MacOS/librewolf"],
         win_paths: &[r"C:\Program Files\LibreWolf\librewolf.exe"],
     },
@@ -1303,6 +1325,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::GeckoProfile,
         ytdlp_hint: Some("firefox"),
         bins: &["floorp"],
+        flatpak_id: Some("one.ablaze.floorp"),
         mac_paths: &["/Applications/Floorp.app/Contents/MacOS/floorp"],
         win_paths: &[r"C:\Program Files\Ablaze Floorp\floorp.exe"],
     },
@@ -1313,6 +1336,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::GeckoProfile,
         ytdlp_hint: Some("firefox"),
         bins: &["waterfox", "waterfox-g", "waterfox-current"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Waterfox.app/Contents/MacOS/waterfox"],
         win_paths: &[r"C:\Program Files\Waterfox\waterfox.exe"],
     },
@@ -1323,6 +1347,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::GeckoProfile,
         ytdlp_hint: Some("firefox"),
         bins: &["mullvad-browser"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Mullvad Browser.app/Contents/MacOS/firefox"],
         win_paths: &[],
     },
@@ -1333,6 +1358,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ExternalBrowserHelper,
         ytdlp_hint: Some("firefox"),
         bins: &["tor-browser", "torbrowser-launcher"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Tor Browser.app/Contents/MacOS/firefox"],
         win_paths: &[],
     },
@@ -1346,6 +1372,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ExternalBrowserHelper,
         ytdlp_hint: Some("safari"),
         bins: &[],
+        flatpak_id: None,
         mac_paths: &["/Applications/Orion.app/Contents/MacOS/Orion"],
         win_paths: &[],
     },
@@ -1356,6 +1383,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ExternalBrowserHelper,
         ytdlp_hint: None,
         bins: &["Ladybird", "ladybird"],
+        flatpak_id: None,
         mac_paths: &["/Applications/Ladybird.app/Contents/MacOS/Ladybird"],
         win_paths: &[],
     },
@@ -1366,6 +1394,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ExternalBrowserHelper,
         ytdlp_hint: None,
         bins: &["epiphany"],
+        flatpak_id: None,
         mac_paths: &[],
         win_paths: &[],
     },
@@ -1376,6 +1405,7 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::ChromiumCdp,
         ytdlp_hint: None,
         bins: &["qutebrowser"],
+        flatpak_id: None,
         mac_paths: &["/Applications/qutebrowser.app/Contents/MacOS/qutebrowser"],
         win_paths: &[],
     },
@@ -1386,15 +1416,63 @@ const BROWSER_SPECS: &[BrowserSpec] = &[
         engine: BrowserSignInEngine::GeckoProfile,
         ytdlp_hint: Some("firefox"),
         bins: &["midori"],
+        flatpak_id: None,
         mac_paths: &[],
         win_paths: &[],
     },
 ];
 
+/// Resolve a Flatpak exported binary wrapper inside the provided Flatpak `exports/bin` directories.
+pub fn resolve_flatpak_export_path(app_id: &str, export_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in export_dirs {
+        let candidate = dir.join(app_id);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Extract the Flatpak application ID when `browser_path` points to a Flatpak `exports/bin/<id>` wrapper.
+pub fn extract_flatpak_app_id(browser_path: &Path) -> Option<String> {
+    let normalized = browser_path.to_string_lossy().replace('\\', "/");
+    if normalized.contains("/flatpak/exports/bin/") {
+        return browser_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_flatpak_export_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("/var/lib/flatpak/exports/bin")];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/share/flatpak/exports/bin"));
+    }
+    dirs
+}
+
 fn detect_spec_path(spec: &BrowserSpec) -> Option<PathBuf> {
     for bin in spec.bins {
         if let Some(p) = find_binary(bin) {
             return Some(p);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if spec.id == "chromium" {
+            let snap_bin = PathBuf::from("/snap/bin/chromium");
+            if snap_bin.is_file() {
+                return Some(snap_bin);
+            }
+        }
+        if let Some(app_id) = spec.flatpak_id {
+            if let Some(p) = resolve_flatpak_export_path(app_id, &linux_flatpak_export_dirs()) {
+                return Some(p);
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -1404,6 +1482,13 @@ fn detect_spec_path(spec: &BrowserSpec) -> Option<PathBuf> {
             if path.is_file() {
                 return Some(path);
             }
+        }
+        // Native macOS WKWebView is compiled directly into Phaenna, so Safari sign-in works
+        // even if Safari.app lives behind a Cryptex/firmlink path.
+        if spec.id == "safari" {
+            return std::env::current_exe()
+                .ok()
+                .or_else(|| Some(PathBuf::from("/Applications/Safari.app/Contents/MacOS/Safari")));
         }
     }
     #[cfg(windows)]
@@ -1507,6 +1592,406 @@ pub fn cached_browser_catalog() -> &'static [BrowserCatalogEntry] {
     BROWSER_CATALOG_CACHE.get_or_init(build_browser_catalog)
 }
 
+/// Optional ~600 MB Chromium cleanup recommendation, shown only when standalone Chromium is
+/// installed via a recognized package manager AND at least one other automatic sign-in engine exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromiumCleanupAdvice {
+    /// Exact OS/package-manager uninstall command verified against the host system.
+    pub uninstall_command: String,
+    /// Human-readable name of the alternative engine that will handle future sign-ins
+    /// (e.g. "Safari WebKit", "Google Chrome", "Firefox", "Zen Browser", "Microsoft Edge").
+    pub replacement_engine: String,
+}
+
+/// Full Chromium cleanup status for the Update / What's New modal (`[U]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChromiumCleanupStatus {
+    /// Standalone Chromium is installed AND another automatic sign-in engine is verified ready.
+    CanRemove(ChromiumCleanupAdvice),
+    /// Standalone Chromium is not installed (already removed or fresh Zero-Chromium install).
+    AlreadyClean {
+        active_engine: String,
+        os_reference_command: Option<String>,
+    },
+    /// Standalone Chromium is installed and is currently the ONLY automatic popup browser.
+    OnlyBrowserKeep,
+}
+
+impl ChromiumCleanupStatus {
+    /// Copyable uninstall command for this status (`None` when Chromium is the user's sole browser).
+    pub fn copyable_command(&self) -> Option<&str> {
+        match self {
+            Self::CanRemove(advice) => Some(advice.uninstall_command.as_str()),
+            Self::AlreadyClean {
+                os_reference_command,
+                ..
+            } => os_reference_command.as_deref(),
+            Self::OnlyBrowserKeep => None,
+        }
+    }
+}
+
+fn find_non_chromium_replacement_engine(
+    catalog: &[BrowserCatalogEntry],
+    has_macos_webkit: bool,
+) -> Option<String> {
+    let pick_engine = |target: BrowserSignInEngine| -> Option<&'static str> {
+        catalog.iter().find_map(|entry| {
+            if entry.id != "chromium" && entry.engine == target && entry.detected_path.is_some() {
+                Some(entry.name)
+            } else {
+                None
+            }
+        })
+    };
+
+    let replacement = pick_engine(BrowserSignInEngine::ChromiumCdp)
+        .or_else(|| pick_engine(BrowserSignInEngine::GeckoProfile))
+        .or_else(|| pick_engine(BrowserSignInEngine::NativeWebKit))
+        .or_else(|| pick_engine(BrowserSignInEngine::TerminalBrowserCdp))
+        .or_else(|| has_macos_webkit.then_some("Safari WebKit"))?;
+
+    if replacement == "Safari" && has_macos_webkit {
+        Some("Safari WebKit".to_string())
+    } else {
+        Some(replacement.to_string())
+    }
+}
+
+/// Pure evaluator for safe Chromium cleanup eligibility (used by both runtime detection and unit tests).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn evaluate_chromium_cleanup_advice(
+    catalog: &[BrowserCatalogEntry],
+    has_macos_webkit: bool,
+    verified_uninstall_command: Option<String>,
+) -> Option<ChromiumCleanupAdvice> {
+    let uninstall_command = verified_uninstall_command?;
+    let replacement_engine = find_non_chromium_replacement_engine(catalog, has_macos_webkit)?;
+
+    Some(ChromiumCleanupAdvice {
+        uninstall_command,
+        replacement_engine,
+    })
+}
+
+/// Pure evaluator for all 3 Update Modal Chromium cleanup states (`CanRemove`, `AlreadyClean`, `OnlyBrowserKeep`).
+pub fn evaluate_chromium_cleanup_status(
+    catalog: &[BrowserCatalogEntry],
+    has_macos_webkit: bool,
+    has_chromium_installed: bool,
+    verified_uninstall_command: Option<String>,
+    os_reference_command: Option<String>,
+) -> ChromiumCleanupStatus {
+    let replacement = find_non_chromium_replacement_engine(catalog, has_macos_webkit);
+    if has_chromium_installed {
+        if let (Some(uninstall_command), Some(replacement_engine)) =
+            (verified_uninstall_command, replacement)
+        {
+            return ChromiumCleanupStatus::CanRemove(ChromiumCleanupAdvice {
+                uninstall_command,
+                replacement_engine,
+            });
+        }
+        return ChromiumCleanupStatus::OnlyBrowserKeep;
+    }
+
+    let active_engine = replacement.unwrap_or_else(|| "Cookie Import".to_string());
+    ChromiumCleanupStatus::AlreadyClean {
+        active_engine,
+        os_reference_command,
+    }
+}
+
+fn probe_command_success(program: &str, args: &[&str]) -> bool {
+    let Some(bin) = find_binary(program) else {
+        return false;
+    };
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Returns true only when `dpkg-query -W -f='${Status}'` reports an actively installed package
+/// (rejects `deinstall ok config-files` residual stubs).
+pub fn dpkg_status_is_installed(status_stdout: &str) -> bool {
+    status_stdout
+        .trim()
+        .eq_ignore_ascii_case("install ok installed")
+}
+
+#[cfg(target_os = "linux")]
+fn probe_dpkg_installed(pkg: &str) -> bool {
+    let Some(bin) = find_binary("dpkg-query") else {
+        return false;
+    };
+    let Ok(out) = Command::new(bin)
+        .args(["-W", "-f=${Status}", pkg])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && dpkg_status_is_installed(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Choose the cleanest uninstall command for Debian/Ubuntu (handling Ubuntu's Snap transitional stub).
+pub fn select_ubuntu_debian_chromium_command(
+    has_snap_chromium: bool,
+    has_dpkg_chromium: bool,
+    has_dpkg_chromium_browser: bool,
+) -> Option<String> {
+    if has_snap_chromium && has_dpkg_chromium_browser {
+        return Some("sudo snap remove chromium && sudo apt autoremove chromium-browser".to_string());
+    }
+    if has_snap_chromium {
+        return Some("sudo snap remove chromium".to_string());
+    }
+    if has_dpkg_chromium {
+        return Some("sudo apt autoremove chromium".to_string());
+    }
+    if has_dpkg_chromium_browser {
+        return Some("sudo apt autoremove chromium-browser".to_string());
+    }
+    None
+}
+
+/// Extract an exact standalone `chromium` entry name from `nix profile list --json` or text output,
+/// ignoring `ungoogled-chromium` and non-chromium packages.
+pub fn parse_nix_profile_chromium_entry(output: &str) -> Option<String> {
+    let is_standalone_chromium_name = |name: &str| -> bool {
+        let lower = name.trim().to_ascii_lowercase();
+        lower == "chromium"
+            || (lower.starts_with("chromium-")
+                && lower["chromium-".len()..].chars().all(|c| c.is_ascii_digit()))
+    };
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(output) {
+        if let Some(elements) = val.get("elements").and_then(|v| v.as_object()) {
+            for (name, _) in elements {
+                if is_standalone_chromium_name(name) {
+                    return Some(name.clone());
+                }
+            }
+        }
+    }
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Name:") {
+            let name = rest.trim();
+            if is_standalone_chromium_name(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Host-OS default Chromium uninstall command shown as a reference when Chromium is already absent.
+fn detect_os_chromium_uninstall_reference() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if find_binary("brew").is_some() {
+            return Some("brew uninstall --cask chromium".to_string());
+        }
+        Some("rm -rf \"/Applications/Chromium.app\"".to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if find_binary("pacman").is_some() {
+            return Some("sudo pacman -Rs chromium".to_string());
+        }
+        if find_binary("apt").is_some() || find_binary("apt-get").is_some() {
+            if find_binary("snap").is_some() {
+                return Some("sudo snap remove chromium".to_string());
+            }
+            return Some("sudo apt autoremove chromium".to_string());
+        }
+        if find_binary("dnf").is_some() {
+            return Some("sudo dnf remove chromium".to_string());
+        }
+        if find_binary("zypper").is_some() {
+            return Some("sudo zypper remove --clean-deps chromium".to_string());
+        }
+        if find_binary("apk").is_some() {
+            return Some("sudo apk del chromium".to_string());
+        }
+        if find_binary("nix").is_some() {
+            return Some("nix profile remove chromium".to_string());
+        }
+        if find_binary("flatpak").is_some() {
+            return Some("flatpak uninstall org.chromium.Chromium".to_string());
+        }
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn has_standalone_chromium_installed() -> bool {
+    let has_bin = cached_browser_catalog()
+        .iter()
+        .any(|entry| entry.id == "chromium" && entry.detected_path.is_some());
+    #[cfg(target_os = "macos")]
+    {
+        has_bin || Path::new("/Applications/Chromium.app").exists()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        has_bin
+    }
+}
+
+fn detect_installed_chromium_uninstall_command() -> Option<String> {
+    if !has_standalone_chromium_installed() {
+        return None;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if probe_command_success("brew", &["list", "--cask", "chromium"]) {
+            return Some("brew uninstall --cask chromium".to_string());
+        }
+        if Path::new("/Applications/Chromium.app").exists() {
+            return Some("rm -rf \"/Applications/Chromium.app\"".to_string());
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if probe_command_success("pacman", &["-Q", "chromium"]) {
+            return Some("sudo pacman -Rs chromium".to_string());
+        }
+        if let Some(cmd) = select_ubuntu_debian_chromium_command(
+            probe_command_success("snap", &["list", "chromium"]),
+            probe_dpkg_installed("chromium"),
+            probe_dpkg_installed("chromium-browser"),
+        ) {
+            return Some(cmd);
+        }
+        if probe_command_success("rpm", &["-q", "chromium"]) {
+            if find_binary("dnf").is_some() {
+                return Some("sudo dnf remove chromium".to_string());
+            }
+            if find_binary("zypper").is_some() {
+                return Some("sudo zypper remove --clean-deps chromium".to_string());
+            }
+        }
+        if probe_command_success("apk", &["info", "-e", "chromium"]) {
+            return Some("sudo apk del chromium".to_string());
+        }
+        if let Some(nix_bin) = find_binary("nix") {
+            let nix_entry = Command::new(&nix_bin)
+                .args(["profile", "list", "--json"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_nix_profile_chromium_entry(&String::from_utf8_lossy(&o.stdout)))
+                .or_else(|| {
+                    Command::new(&nix_bin)
+                        .args(["profile", "list"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .and_then(|o| {
+                            parse_nix_profile_chromium_entry(&String::from_utf8_lossy(&o.stdout))
+                        })
+                });
+            if let Some(entry) = nix_entry {
+                return Some(format!("nix profile remove {entry}"));
+            }
+        }
+        if probe_command_success("flatpak", &["info", "org.chromium.Chromium"]) {
+            return Some("flatpak uninstall org.chromium.Chromium".to_string());
+        }
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Detect the full Chromium cleanup status for the Update / What's New modal.
+pub fn detect_chromium_cleanup_status() -> ChromiumCleanupStatus {
+    let has_chromium = has_standalone_chromium_installed();
+    let uninstall_cmd = if has_chromium {
+        detect_installed_chromium_uninstall_command()
+    } else {
+        None
+    };
+    let os_ref = if has_chromium {
+        None
+    } else {
+        detect_os_chromium_uninstall_reference()
+    };
+    evaluate_chromium_cleanup_status(
+        cached_browser_catalog(),
+        cfg!(target_os = "macos"),
+        has_chromium,
+        uninstall_cmd,
+        os_ref,
+    )
+}
+
+/// Detect whether standalone Chromium can be safely removed without losing automatic Google Sign-In.
+pub fn detect_safe_chromium_cleanup_advice() -> Option<ChromiumCleanupAdvice> {
+    match detect_chromium_cleanup_status() {
+        ChromiumCleanupStatus::CanRemove(advice) => Some(advice),
+        _ => None,
+    }
+}
+
+static CHROMIUM_CLEANUP_STATUS_CACHE: OnceLock<ChromiumCleanupStatus> = OnceLock::new();
+static CHROMIUM_CLEANUP_WARM_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CHROMIUM_CLEANUP_REDRAW_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Spawn a one-shot background thread to populate the Chromium cleanup cache off the UI thread.
+pub fn warm_chromium_cleanup_advice_cache() {
+    if CHROMIUM_CLEANUP_STATUS_CACHE.get().is_some() {
+        return;
+    }
+    if !CHROMIUM_CLEANUP_WARM_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let _ = std::thread::Builder::new()
+            .name("phaenna-chromium-probe".to_string())
+            .spawn(|| {
+                let _ = CHROMIUM_CLEANUP_STATUS_CACHE.get_or_init(detect_chromium_cleanup_status);
+                CHROMIUM_CLEANUP_REDRAW_PENDING.store(true, std::sync::atomic::Ordering::Release);
+            });
+    }
+}
+
+/// Returns `true` once after the background Chromium probe finishes so the TUI loop can redraw immediately.
+pub fn take_chromium_cleanup_probe_just_finished() -> bool {
+    CHROMIUM_CLEANUP_REDRAW_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Non-blocking cache lookup for TUI render frames; kicks off background warm-up if uninitialized.
+pub fn cached_chromium_cleanup_status() -> Option<&'static ChromiumCleanupStatus> {
+    if let Some(cached) = CHROMIUM_CLEANUP_STATUS_CACHE.get() {
+        return Some(cached);
+    }
+    warm_chromium_cleanup_advice_cache();
+    None
+}
+
 /// Detect any installed browser usable for isolated automatic Google Sign-In popups
 /// (Chromium-family CDP or Firefox/Gecko isolated profile).
 pub fn detect_popup_browser() -> Option<(&'static str, PathBuf)> {
@@ -1574,8 +2059,27 @@ impl PopupBrowserGuard {
             match ch.try_wait() {
                 Ok(Some(_)) => {}
                 _ => {
-                    let _ = ch.kill();
-                    let _ = ch.wait();
+                    #[cfg(unix)]
+                    {
+                        // Give `flatpak run` and Gecko popups a brief graceful SIGTERM window
+                        // before falling back to SIGKILL so sandboxed children clean up cleanly.
+                        let _ = Command::new("kill")
+                            .args(["-TERM", &ch.id().to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        for _ in 0..3 {
+                            if matches!(ch.try_wait(), Ok(Some(_))) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    if !matches!(ch.try_wait(), Ok(Some(_))) {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
                 }
             }
         }
@@ -1629,6 +2133,22 @@ fn session_ready_from_cdp(
         && jar.contains_key("LOGIN_INFO")
 }
 
+fn build_popup_command(browser_path: &Path, profile_dir: &Path, args: &[String]) -> Command {
+    if let Some(app_id) = extract_flatpak_app_id(browser_path) {
+        if let Some(flatpak_bin) = find_binary("flatpak") {
+            let mut cmd = Command::new(flatpak_bin);
+            cmd.arg("run")
+                .arg(format!("--filesystem={}", profile_dir.to_string_lossy()))
+                .arg(app_id)
+                .args(args);
+            return cmd;
+        }
+    }
+    let mut cmd = Command::new(browser_path);
+    cmd.args(args);
+    cmd
+}
+
 async fn run_chromium_popup_signin(
     client: &reqwest::Client,
     browser_path: &Path,
@@ -1651,8 +2171,7 @@ async fn run_chromium_popup_signin(
     } else {
         build_chromium_popup_args(port, &profile_dir, GOOGLE_YOUTUBE_SERVICE_LOGIN_URL)
     };
-    let child = Command::new(browser_path)
-        .args(&args)
+    let child = build_popup_command(browser_path, &profile_dir, &args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1935,8 +2454,7 @@ async fn run_gecko_popup_signin(
     let _ = std::fs::write(profile_dir.join("user.js"), GECKO_POPUP_USER_JS);
 
     let args = build_gecko_popup_args(&profile_dir, GOOGLE_YOUTUBE_SERVICE_LOGIN_URL);
-    let child = Command::new(browser_path)
-        .args(&args)
+    let child = build_popup_command(browser_path, &profile_dir, &args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2139,17 +2657,21 @@ async fn run_macos_webkit_popup_signin(
         if let Some(ref mut ch) = guard.child {
             if let Ok(Some(status)) = ch.try_wait() {
                 let code = status.code().unwrap_or(1);
+                let webkit_hint = " Tip: If your Google account enforces a Hardware Passkey or Enterprise SSO, pick Chrome/Firefox/Brave in the browser dropdown or use Tab [3] Cookie Import.";
                 let result = if code == 0 {
                     std::fs::read_to_string(&output_path)
-                        .map_err(|e| format!("Could not read captured WebKit cookies: {e}"))
-                        .and_then(|raw| parse_webkit_cookie_json(&raw, now_unix_secs() + 86_400 * 30))
+                        .map_err(|e| format!("Could not read captured WebKit cookies: {e}.{webkit_hint}"))
+                        .and_then(|raw| {
+                            parse_webkit_cookie_json(&raw, now_unix_secs() + 86_400 * 30)
+                                .map_err(|e| format!("{e}{webkit_hint}"))
+                        })
                 } else if code == 2 {
                     Err("Browser sign-in window was closed before completing login.".to_string())
                 } else if code == 3 {
-                    Err("Browser sign-in timed out after 5 minutes".to_string())
+                    Err(format!("Browser sign-in timed out after 5 minutes.{webkit_hint}"))
                 } else {
                     Err(format!(
-                        "{browser_label} WebKit sign-in exited unexpectedly (code {code})."
+                        "{browser_label} WebKit sign-in exited unexpectedly (code {code}).{webkit_hint}"
                     ))
                 };
                 guard.shutdown();
@@ -3790,5 +4312,332 @@ mod tests {
         assert!(auth_hdr.contains("SAPISIDHASH 1700000000_"));
         assert!(auth_hdr.contains("SAPISID1PHASH 1700000000_"));
         assert!(auth_hdr.contains("SAPISID3PHASH 1700000000_"));
+    }
+
+    fn mock_browser_entry(
+        id: &'static str,
+        name: &'static str,
+        family: &'static str,
+        engine: BrowserSignInEngine,
+        installed: bool,
+    ) -> BrowserCatalogEntry {
+        BrowserCatalogEntry {
+            id,
+            name,
+            family,
+            engine,
+            ytdlp_hint: None,
+            detected_path: installed.then(|| PathBuf::from(format!("/usr/bin/{id}"))),
+        }
+    }
+
+    #[test]
+    fn test_chromium_cleanup_advice_hidden_when_chromium_is_only_browser() {
+        let only_chromium = vec![
+            mock_browser_entry(
+                "chromium",
+                "Chromium",
+                "Chromium",
+                BrowserSignInEngine::ChromiumCdp,
+                true,
+            ),
+            mock_browser_entry(
+                "firefox",
+                "Firefox",
+                "Gecko",
+                BrowserSignInEngine::GeckoProfile,
+                false,
+            ),
+            mock_browser_entry(
+                "epiphany",
+                "GNOME Web (Epiphany)",
+                "WebKit",
+                BrowserSignInEngine::ExternalBrowserHelper,
+                true,
+            ),
+        ];
+
+        // Even with a verified package-manager uninstall command, we must NOT suggest removing Chromium
+        // if no other automatic sign-in engine (CDP / Gecko / macOS WebKit / Kitty CDP) exists.
+        assert_eq!(
+            evaluate_chromium_cleanup_advice(
+                &only_chromium,
+                false,
+                Some("sudo pacman -Rs chromium".to_string()),
+            ),
+            None
+        );
+
+        // Also hidden when no verified package-manager uninstall command exists.
+        let with_firefox = vec![
+            mock_browser_entry(
+                "chromium",
+                "Chromium",
+                "Chromium",
+                BrowserSignInEngine::ChromiumCdp,
+                true,
+            ),
+            mock_browser_entry(
+                "firefox",
+                "Firefox",
+                "Gecko",
+                BrowserSignInEngine::GeckoProfile,
+                true,
+            ),
+        ];
+        assert_eq!(evaluate_chromium_cleanup_advice(&with_firefox, false, None), None);
+    }
+
+    #[test]
+    fn test_chromium_cleanup_advice_shown_when_alternative_engine_exists() {
+        // Case 1: Linux with Chromium + Firefox
+        let linux_firefox = vec![
+            mock_browser_entry(
+                "chromium",
+                "Chromium",
+                "Chromium",
+                BrowserSignInEngine::ChromiumCdp,
+                true,
+            ),
+            mock_browser_entry(
+                "firefox",
+                "Firefox",
+                "Gecko",
+                BrowserSignInEngine::GeckoProfile,
+                true,
+            ),
+        ];
+        let advice = evaluate_chromium_cleanup_advice(
+            &linux_firefox,
+            false,
+            Some("sudo pacman -Rs chromium".to_string()),
+        )
+        .expect("Firefox should allow safe Chromium cleanup");
+        assert_eq!(advice.replacement_engine, "Firefox");
+        assert_eq!(advice.uninstall_command, "sudo pacman -Rs chromium");
+
+        // Case 2: Linux with Chromium + Chrome + Firefox (prefers Chromium-family CDP engine first)
+        let linux_chrome = vec![
+            mock_browser_entry(
+                "chrome",
+                "Google Chrome",
+                "Chromium",
+                BrowserSignInEngine::ChromiumCdp,
+                true,
+            ),
+            mock_browser_entry(
+                "chromium",
+                "Chromium",
+                "Chromium",
+                BrowserSignInEngine::ChromiumCdp,
+                true,
+            ),
+            mock_browser_entry(
+                "firefox",
+                "Firefox",
+                "Gecko",
+                BrowserSignInEngine::GeckoProfile,
+                true,
+            ),
+        ];
+        let advice_chrome = evaluate_chromium_cleanup_advice(
+            &linux_chrome,
+            false,
+            Some("sudo apt remove chromium".to_string()),
+        )
+        .expect("Google Chrome should allow safe Chromium cleanup");
+        assert_eq!(advice_chrome.replacement_engine, "Google Chrome");
+        assert_eq!(advice_chrome.uninstall_command, "sudo apt remove chromium");
+
+        // Case 3: macOS with Chromium + Safari NativeWebKit
+        let mac_webkit = vec![mock_browser_entry(
+            "chromium",
+            "Chromium",
+            "Chromium",
+            BrowserSignInEngine::ChromiumCdp,
+            true,
+        )];
+        let advice_mac = evaluate_chromium_cleanup_advice(
+            &mac_webkit,
+            true,
+            Some("brew uninstall --cask chromium".to_string()),
+        )
+        .expect("macOS built-in Safari WebKit should allow safe Chromium cleanup");
+        assert_eq!(advice_mac.replacement_engine, "Safari WebKit");
+        assert_eq!(advice_mac.uninstall_command, "brew uninstall --cask chromium");
+    }
+
+    #[test]
+    fn test_flatpak_browser_export_resolution() {
+        let base = std::env::temp_dir().join(format!(
+            "phaenna-flatpak-test-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let export_bin = base.join("flatpak/exports/bin");
+        std::fs::create_dir_all(&export_bin).unwrap();
+
+        let ff_export = export_bin.join("org.mozilla.firefox");
+        let chrome_export = export_bin.join("com.google.Chrome");
+        std::fs::write(&ff_export, "#!/bin/sh\n").unwrap();
+        std::fs::write(&chrome_export, "#!/bin/sh\n").unwrap();
+
+        let dirs = vec![export_bin.clone()];
+        assert_eq!(
+            resolve_flatpak_export_path("org.mozilla.firefox", &dirs).as_deref(),
+            Some(ff_export.as_path())
+        );
+        assert_eq!(
+            resolve_flatpak_export_path("com.google.Chrome", &dirs).as_deref(),
+            Some(chrome_export.as_path())
+        );
+        assert_eq!(
+            resolve_flatpak_export_path("com.brave.Browser", &dirs),
+            None
+        );
+
+        // Verify Flatpak app ID extraction for sandboxed `flatpak run --filesystem=...`
+        assert_eq!(
+            extract_flatpak_app_id(&ff_export).as_deref(),
+            Some("org.mozilla.firefox")
+        );
+        assert_eq!(
+            extract_flatpak_app_id(&chrome_export).as_deref(),
+            Some("com.google.Chrome")
+        );
+        assert_eq!(extract_flatpak_app_id(Path::new("/usr/bin/firefox")), None);
+
+        // Verify BROWSER_SPECS preserves Flatpak IDs & correct engine classification
+        let ff_spec = BROWSER_SPECS.iter().find(|s| s.id == "firefox").unwrap();
+        assert_eq!(ff_spec.flatpak_id, Some("org.mozilla.firefox"));
+        assert_eq!(ff_spec.engine, BrowserSignInEngine::GeckoProfile);
+
+        let chrome_spec = BROWSER_SPECS.iter().find(|s| s.id == "chrome").unwrap();
+        assert_eq!(chrome_spec.flatpak_id, Some("com.google.Chrome"));
+        assert_eq!(chrome_spec.engine, BrowserSignInEngine::ChromiumCdp);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_dpkg_status_requires_installed_not_deinstall_config_files() {
+        assert!(dpkg_status_is_installed("install ok installed\n"));
+        assert!(!dpkg_status_is_installed("deinstall ok config-files\n"));
+        assert!(!dpkg_status_is_installed("unknown ok not-installed\n"));
+        assert!(!dpkg_status_is_installed(""));
+    }
+
+    #[test]
+    fn test_ubuntu_snap_plus_apt_stub_prefers_snap_remove() {
+        assert_eq!(
+            select_ubuntu_debian_chromium_command(true, false, true).as_deref(),
+            Some("sudo snap remove chromium && sudo apt autoremove chromium-browser")
+        );
+        assert_eq!(
+            select_ubuntu_debian_chromium_command(true, false, false).as_deref(),
+            Some("sudo snap remove chromium")
+        );
+        assert_eq!(
+            select_ubuntu_debian_chromium_command(false, true, false).as_deref(),
+            Some("sudo apt autoremove chromium")
+        );
+        assert_eq!(
+            select_ubuntu_debian_chromium_command(false, false, true).as_deref(),
+            Some("sudo apt autoremove chromium-browser")
+        );
+        assert_eq!(select_ubuntu_debian_chromium_command(false, false, false), None);
+    }
+
+    #[test]
+    fn test_nix_profile_chromium_parser_ignores_ungoogled_chromium() {
+        let json_ungoogled = r#"{"elements":{"ungoogled-chromium":{"active":true}}}"#;
+        assert_eq!(parse_nix_profile_chromium_entry(json_ungoogled), None);
+
+        let json_exact = r#"{"elements":{"chromium-1":{"active":true},"mpv":{"active":true}}}"#;
+        assert_eq!(
+            parse_nix_profile_chromium_entry(json_exact).as_deref(),
+            Some("chromium-1")
+        );
+
+        let text_out = "Name:               ungoogled-chromium\nName:               chromium\n";
+        assert_eq!(
+            parse_nix_profile_chromium_entry(text_out).as_deref(),
+            Some("chromium")
+        );
+    }
+
+    #[test]
+    fn test_evaluate_chromium_cleanup_status_all_three_states() {
+        let firefox_only = vec![mock_browser_entry(
+            "firefox",
+            "Firefox",
+            "Gecko",
+            BrowserSignInEngine::GeckoProfile,
+            true,
+        )];
+        let clean = evaluate_chromium_cleanup_status(
+            &firefox_only,
+            false,
+            false,
+            None,
+            Some("sudo pacman -Rs chromium".to_string()),
+        );
+        assert_eq!(
+            clean,
+            ChromiumCleanupStatus::AlreadyClean {
+                active_engine: "Firefox".to_string(),
+                os_reference_command: Some("sudo pacman -Rs chromium".to_string()),
+            }
+        );
+        assert_eq!(clean.copyable_command(), Some("sudo pacman -Rs chromium"));
+
+        let chromium_only = vec![mock_browser_entry(
+            "chromium",
+            "Chromium",
+            "Chromium",
+            BrowserSignInEngine::ChromiumCdp,
+            true,
+        )];
+        let kept = evaluate_chromium_cleanup_status(
+            &chromium_only,
+            false,
+            true,
+            Some("sudo pacman -Rs chromium".to_string()),
+            None,
+        );
+        assert_eq!(kept, ChromiumCleanupStatus::OnlyBrowserKeep);
+        assert_eq!(kept.copyable_command(), None);
+
+        let both = vec![
+            mock_browser_entry(
+                "chromium",
+                "Chromium",
+                "Chromium",
+                BrowserSignInEngine::ChromiumCdp,
+                true,
+            ),
+            mock_browser_entry(
+                "firefox",
+                "Firefox",
+                "Gecko",
+                BrowserSignInEngine::GeckoProfile,
+                true,
+            ),
+        ];
+        let removable = evaluate_chromium_cleanup_status(
+            &both,
+            false,
+            true,
+            Some("sudo pacman -Rs chromium".to_string()),
+            None,
+        );
+        assert_eq!(
+            removable,
+            ChromiumCleanupStatus::CanRemove(ChromiumCleanupAdvice {
+                uninstall_command: "sudo pacman -Rs chromium".to_string(),
+                replacement_engine: "Firefox".to_string(),
+            })
+        );
+        assert_eq!(removable.copyable_command(), Some("sudo pacman -Rs chromium"));
     }
 }

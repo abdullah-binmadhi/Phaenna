@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Phaenna Universal All-In-One Installer (macOS & Linux)
 # Installs: mpv, yt-dlp, deno (YouTube JS solver), ffmpeg, GPU terminal (Kitty if none),
-#           Chromium (only if no Chromium-family browser is present for Google Sign-In),
 #           and Phaenna (prebuilt release binary with SHA256 verification, or --from-source).
+# Note: Google Sign-In uses your existing browser (Chrome/Firefox/Brave/Zen/Edge/Flatpak)
+#       or built-in macOS WebKit — no 600 MB Chromium download required.
 set -euo pipefail
 
 REPO_SLUG="abdullah-binmadhi/Phaenna"
@@ -61,9 +62,18 @@ has_gpu_terminal() {
     || { [ "$(uname -s)" = "Darwin" ] && { [ -d "/Applications/kitty.app" ] || [ -d "/Applications/WezTerm.app" ] || [ -d "/Applications/Ghostty.app" ]; }; }
 }
 
-has_chromium_browser() {
+has_supported_signin_browser() {
   local b
-  for b in chromium chromium-browser google-chrome google-chrome-stable brave brave-browser microsoft-edge microsoft-edge-stable vivaldi vivaldi-stable; do
+  for b in \
+    google-chrome google-chrome-stable \
+    brave brave-browser \
+    microsoft-edge microsoft-edge-stable \
+    vivaldi vivaldi-stable \
+    opera \
+    chromium chromium-browser ungoogled-chromium qutebrowser \
+    firefox firefox-esr \
+    zen-browser zen zen-bin \
+    librewolf floorp waterfox; do
     if command -v "$b" >/dev/null 2>&1; then
       return 0
     fi
@@ -73,11 +83,38 @@ has_chromium_browser() {
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
       "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
       "/Applications/Chromium.app/Contents/MacOS/Chromium" \
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"; do
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+      "/Applications/Firefox.app/Contents/MacOS/firefox" \
+      "/Applications/Zen Browser.app/Contents/MacOS/zen" \
+      "/Applications/Safari.app/Contents/MacOS/Safari" \
+      "/System/Applications/Safari.app/Contents/MacOS/Safari"; do
       [ -x "$b" ] && return 0
+    done
+  else
+    local fp_id
+    for fp_id in \
+      org.mozilla.firefox \
+      app.zen_browser.zen \
+      com.brave.Browser \
+      com.google.Chrome \
+      com.vivaldi.Vivaldi \
+      com.microsoft.Edge \
+      io.gitlab.librewolf-community \
+      one.ablaze.floorp; do
+      if [ -x "/var/lib/flatpak/exports/bin/$fp_id" ] || [ -x "$HOME/.local/share/flatpak/exports/bin/$fp_id" ]; then
+        return 0
+      fi
     done
   fi
   return 1
+}
+
+report_linux_signin_browser_status() {
+  if has_supported_signin_browser; then
+    log "Detected existing browser for [L] Google Sign-In (skipped ~600 MB Chromium download)."
+  else
+    log "Skipped ~600 MB Chromium download. For [L] Google Sign-In, Phaenna uses any Chrome/Firefox/Brave/Zen/Edge browser you install, or Tab [3] Cookie Import."
+  fi
 }
 
 ensure_deno_fallback() {
@@ -131,10 +168,7 @@ install_macos() {
     log "Installing Kitty GPU terminal..."
     brew install --cask kitty || warn "Optional cask 'kitty' skipped."
   fi
-  if ! has_chromium_browser; then
-    log "No Chromium-based browser detected — installing Chromium for Google Sign-In popup..."
-    brew install --cask chromium || warn "Install Chrome/Chromium/Brave manually if you plan to use [L] Sign-In."
-  fi
+  log "Google Sign-In ready (uses your existing browser or built-in macOS WebKit — no Chromium needed)."
 }
 
 install_arch() {
@@ -147,7 +181,6 @@ install_arch() {
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
     pkgs+=(kitty)
   fi
-  has_chromium_browser || pkgs+=(chromium)
   local missing_pkgs=()
   local p
   for p in "${pkgs[@]}"; do
@@ -196,12 +229,6 @@ install_debian_ubuntu() {
       warn "Ghostty is not in your default apt repo — install it from https://ghostty.org/docs/install/binary (or run with --terminal kitty)."
   fi
 
-  if ! has_chromium_browser; then
-    log "No Chromium-based browser detected — installing Chromium for Google Sign-In popup..."
-    run_privileged apt-get install -y chromium || run_privileged apt-get install -y chromium-browser || \
-      warn "Could not install Chromium via apt; install Chrome/Chromium/Brave manually for [L] Sign-In."
-  fi
-
   ensure_latest_ytdlp_local
   ensure_deno_fallback
 }
@@ -229,8 +256,6 @@ install_fedora() {
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
     run_privileged dnf install -y kitty || true
   fi
-  has_chromium_browser || run_privileged dnf install -y chromium || \
-    warn "Install Chrome/Chromium/Brave manually if you plan to use [L] Sign-In."
   ensure_deno_fallback
 }
 
@@ -247,8 +272,6 @@ install_opensuse() {
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
     run_privileged zypper --non-interactive install kitty || true
   fi
-  has_chromium_browser || run_privileged zypper --non-interactive install chromium || \
-    warn "Install Chrome/Chromium/Brave manually if you plan to use [L] Sign-In."
   ensure_deno_fallback
 }
 
@@ -262,7 +285,6 @@ install_nix() {
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
     pkgs+=(nixpkgs#kitty)
   fi
-  has_chromium_browser || pkgs+=(nixpkgs#chromium)
   nix --extra-experimental-features "nix-command flakes" profile install "${pkgs[@]}"
 }
 
@@ -279,7 +301,6 @@ install_alpine() {
   elif [ "$TERMINAL_CHOICE" = "auto" ] && ! has_gpu_terminal; then
     run_privileged apk add --no-cache kitty || true
   fi
-  has_chromium_browser || run_privileged apk add --no-cache chromium || true
   ensure_deno_fallback
 }
 
@@ -443,8 +464,9 @@ main() {
       elif command -v nix >/dev/null 2>&1; then
         install_nix
       else
-        warn "Unrecognized Linux package manager. Ensure kitty/wezterm, mpv, yt-dlp, deno, ffmpeg, and chromium are installed."
+        warn "Unrecognized Linux package manager. Ensure kitty/wezterm, mpv, yt-dlp, deno, and ffmpeg are installed."
       fi
+      report_linux_signin_browser_status
       ;;
     *)
       warn "Unsupported OS '$os_name' for install.sh (use install.ps1 on Windows)."
