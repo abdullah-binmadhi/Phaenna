@@ -1,14 +1,6 @@
 <div align="center">
 
-```text
-  ✦   ██████╗ ██╗  ██╗ █████╗ ███████╗███╗   ██╗███╗   ██╗ █████╗   ✦
-      ██╔══██╗██║  ██║██╔══██╗██╔════╝████╗  ██║████╗  ██║██╔══██╗
-      ██████╔╝███████║███████║█████╗  ██╔██╗ ██║██╔██╗ ██║███████║
-      ██╔═══╝ ██╔══██║██╔══██║██╔══╝  ██║╚██╗██║██║╚██╗██║██╔══██║
-      ██║     ██║  ██║██║  ██║███████╗██║ ╚████║██║ ╚████║██║  ██║
-      ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═══╝╚═╝  ╚═══╝╚═╝  ╚═╝
- ═══ ◈ ═══  4K YOUTUBE THEATRE · MUSIC STUDIO · KARAOKE STAGE  ═══ ◈ ═══
-```
+<img src="assets/social-preview.png" alt="Phaenna — 4K YouTube Theatre, YouTube Music & Karaoke in the terminal" width="100%" />
 
 ### Watch sharper ad-free YouTube, stream YouTube Music with a 10-band EQ, and sing word-by-word Karaoke — in one fast, lightweight terminal app.
 
