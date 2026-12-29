@@ -12,6 +12,7 @@ pub mod platform;
 pub mod proxy;
 pub mod remote;
 pub mod shaders;
+pub mod share;
 pub mod substyler;
 pub mod subsync;
 pub mod terminal_video;

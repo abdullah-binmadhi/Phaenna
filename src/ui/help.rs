@@ -33,6 +33,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ("S", "Switch Shorts between Algorithm Suggested and Subscribed channels"),
             ("r", "Refresh your feeds to check for newly uploaded videos"),
             ("a / w / D", "Add to Continue Watching (a), toggle Watch Later (w), or Download offline (D)"),
+            ("y / Y", "Copy clean video link (y) or open Share & QR Code modal with timestamps (Y)"),
             ("v / x / X", "Continue Watching / Watch Later: Grid view (v), remove item (x), clear finished (X)"),
         ],
     },
@@ -60,6 +61,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             ("Space", "Play or pause the current track"),
             ("< / >", "Jump to the previous or next song in your music queue"),
             ("K", "Send the selected song straight into your Karaoke playlist"),
+            ("Y", "Copy YouTube Music link (or right-click for YouTube link & QR Code share)"),
             ("e", "Open the 10-Band Audio Equalizer with 18 curated sound profiles"),
             ("s / ,", "Open Music Settings (audio quality, loudness, stereo mode)"),
             ("d", "Show or hide the right-side Up Next & Synced Lyrics drawer"),
@@ -87,6 +89,7 @@ const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
         entries: &[
             ("Tab / Shift+Tab", "Switch focus between Video Info, Chapters, and Comments"),
             ("u / v", "Like (u) or Dislike (v) the current video"),
+            ("y / Y", "Copy video/chapter link (y) or open Share & QR Code modal with timestamps (Y)"),
             ("c", "Open the creator's full Channel page"),
             ("Enter / h / l", "Expand or collapse a comment thread and jump between replies"),
             ("m / r", "Write a new comment (m) or reply directly to the selected comment (r)"),
@@ -393,8 +396,11 @@ pub fn render_video_context_menu(frame: &mut Frame, state: &mut AppState) {
     let in_cw = state.is_in_continue_watching(&video.id);
     let in_wl = state.watch_later_sources.contains_key(&video.id);
     let is_subbed = state.is_channel_subscribed(video.channel_id.as_deref(), video.display_uploader());
+    let share_ts = (!video.is_live_stream())
+        .then(|| state.video_share_timestamp_secs(&video.id))
+        .flatten();
 
-    let items: Vec<(Option<ContextMenuAction>, String, Color)> = vec![
+    let mut items: Vec<(Option<ContextMenuAction>, String, Color)> = vec![
         (Some(ContextMenuAction::PlayNow), "Play Now".to_string(), theme.primary),
         (Some(ContextMenuAction::OpenDetail), "Open Video Details".to_string(), theme.text),
         (
@@ -426,9 +432,34 @@ pub fn render_video_context_menu(frame: &mut Frame, state: &mut AppState) {
             if is_subbed { theme.primary } else { theme.text_dim },
         ),
         (None, "──────────────────────────────".to_string(), theme.divider),
-        (Some(ContextMenuAction::NotInterested), "Not interested (x)".to_string(), Color::Rgb(248, 113, 113)),
-        (Some(ContextMenuAction::DontRecommendChannel), "Don't recommend channel (X)".to_string(), Color::Rgb(248, 113, 113)),
+        (Some(ContextMenuAction::CopyLink), "Copy Link (y)".to_string(), theme.accent),
     ];
+    if let Some(ts) = share_ts {
+        items.push((
+            Some(ContextMenuAction::CopyLinkAtTime),
+            format!(
+                "Copy Link at {}",
+                crate::services::share::format_timestamp_mmss(ts)
+            ),
+            theme.secondary,
+        ));
+    }
+    items.push((
+        Some(ContextMenuAction::ShareQr),
+        "Share / QR Code... (Y)".to_string(),
+        theme.text,
+    ));
+    items.push((None, "──────────────────────────────".to_string(), theme.divider));
+    items.push((
+        Some(ContextMenuAction::NotInterested),
+        "Not interested (x)".to_string(),
+        Color::Rgb(248, 113, 113),
+    ));
+    items.push((
+        Some(ContextMenuAction::DontRecommendChannel),
+        "Don't recommend channel (X)".to_string(),
+        Color::Rgb(248, 113, 113),
+    ));
 
     let area = frame.area();
     let menu_w: u16 = 36.min(area.width.saturating_sub(2).max(20));
@@ -511,6 +542,31 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
     let cursor = menu.cursor;
     let spotify_green = Color::Rgb(30, 215, 96);
 
+    let share_payload = crate::services::share::share_payload_for_music_target(&target, None);
+    let push_music_share_items =
+        |v: &mut Vec<(Option<MusicContextAction>, String, Color)>| {
+            if let Some(ref payload) = share_payload {
+                v.push((None, "────────────────────────────".to_string(), theme.divider));
+                v.push((
+                    Some(MusicContextAction::CopyMusicLink),
+                    format!("Copy {} (Y)", payload.kind.primary_label()),
+                    theme.accent,
+                ));
+                if let Some(ref alt_lbl) = payload.alt_label {
+                    v.push((
+                        Some(MusicContextAction::CopyYouTubeLink),
+                        format!("Copy {alt_lbl}"),
+                        theme.secondary,
+                    ));
+                }
+                v.push((
+                    Some(MusicContextAction::ShareQr),
+                    "Share / QR Code...".to_string(),
+                    theme.text,
+                ));
+            }
+        };
+
     let items: Vec<(Option<MusicContextAction>, String, Color)> = match &target {
         MusicContextTarget::ShelfItem(_, it) => {
             use crate::api::ytmusic::YtmItemKind;
@@ -537,16 +593,25 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
                     if it.browse_id.is_some() {
                         v.push((Some(MusicContextAction::OpenAlbum), "Open Album / Page".to_string(), theme.secondary));
                     }
+                    push_music_share_items(&mut v);
                     v
                 }
-                YtmItemKind::Album | YtmItemKind::Playlist | YtmItemKind::Radio => vec![
-                    (Some(MusicContextAction::OpenItem), "Open Collection".to_string(), spotify_green),
-                    (Some(MusicContextAction::PlayNow), "Play All".to_string(), theme.text),
-                    (Some(MusicContextAction::SendAllToKaraoke), "Send All to Karaoke".to_string(), theme.primary),
-                ],
-                YtmItemKind::Artist => vec![
-                    (Some(MusicContextAction::OpenItem), "Open Artist Profile".to_string(), spotify_green),
-                ],
+                YtmItemKind::Album | YtmItemKind::Playlist | YtmItemKind::Radio => {
+                    let mut v = vec![
+                        (Some(MusicContextAction::OpenItem), "Open Collection".to_string(), spotify_green),
+                        (Some(MusicContextAction::PlayNow), "Play All".to_string(), theme.text),
+                        (Some(MusicContextAction::SendAllToKaraoke), "Send All to Karaoke".to_string(), theme.primary),
+                    ];
+                    push_music_share_items(&mut v);
+                    v
+                }
+                YtmItemKind::Artist => {
+                    let mut v = vec![
+                        (Some(MusicContextAction::OpenItem), "Open Artist Profile".to_string(), spotify_green),
+                    ];
+                    push_music_share_items(&mut v);
+                    v
+                }
             }
         }
         MusicContextTarget::AlbumPopupTrack(_, tr) => {
@@ -569,8 +634,9 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
                     if is_liked { spotify_green } else { theme.text },
                 ),
             ];
+            push_music_share_items(&mut v);
             if is_user_playlist {
-                v.push((None, "──────────────────────────".to_string(), theme.divider));
+                v.push((None, "────────────────────────────".to_string(), theme.divider));
                 v.push((
                     Some(MusicContextAction::RemoveFromPlaylist),
                     "Remove from Playlist".to_string(),
@@ -581,7 +647,7 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
         }
         MusicContextTarget::UpNextTrack(_, tr) => {
             let is_liked = state.music.liked_ids.contains(&tr.video_id);
-            vec![
+            let mut v = vec![
                 (Some(MusicContextAction::PlayNow), "Play Now".to_string(), spotify_green),
                 (Some(MusicContextAction::AddToKaraoke), "Add to Karaoke".to_string(), theme.primary),
                 (Some(MusicContextAction::AddToPlaylist), "Add to Playlist...".to_string(), theme.accent),
@@ -590,18 +656,32 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
                     if is_liked { "Remove from Liked".to_string() } else { "Add to Liked Songs".to_string() },
                     if is_liked { spotify_green } else { theme.text },
                 ),
-                (None, "──────────────────────────".to_string(), theme.divider),
-                (Some(MusicContextAction::RemoveFromUpNext), "Remove from Up Next".to_string(), Color::Rgb(248, 113, 113)),
-            ]
+            ];
+            push_music_share_items(&mut v);
+            v.push((None, "────────────────────────────".to_string(), theme.divider));
+            v.push((
+                Some(MusicContextAction::RemoveFromUpNext),
+                "Remove from Up Next".to_string(),
+                Color::Rgb(248, 113, 113),
+            ));
+            v
         }
-        MusicContextTarget::KaraokeTrack(_, _) => vec![
-            (Some(MusicContextAction::SingNow), "Sing Now".to_string(), spotify_green),
-            (Some(MusicContextAction::AddToPlaylist), "Add to Playlist...".to_string(), theme.accent),
-            (Some(MusicContextAction::KaraokeMoveUp), "Move Up in Queue".to_string(), theme.text),
-            (Some(MusicContextAction::KaraokeMoveDown), "Move Down in Queue".to_string(), theme.text),
-            (None, "──────────────────────────".to_string(), theme.divider),
-            (Some(MusicContextAction::RemoveFromKaraoke), "Remove from Karaoke".to_string(), Color::Rgb(248, 113, 113)),
-        ],
+        MusicContextTarget::KaraokeTrack(_, _) => {
+            let mut v = vec![
+                (Some(MusicContextAction::SingNow), "Sing Now".to_string(), spotify_green),
+                (Some(MusicContextAction::AddToPlaylist), "Add to Playlist...".to_string(), theme.accent),
+                (Some(MusicContextAction::KaraokeMoveUp), "Move Up in Queue".to_string(), theme.text),
+                (Some(MusicContextAction::KaraokeMoveDown), "Move Down in Queue".to_string(), theme.text),
+            ];
+            push_music_share_items(&mut v);
+            v.push((None, "────────────────────────────".to_string(), theme.divider));
+            v.push((
+                Some(MusicContextAction::RemoveFromKaraoke),
+                "Remove from Karaoke".to_string(),
+                Color::Rgb(248, 113, 113),
+            ));
+            v
+        }
         MusicContextTarget::SidebarPlaylist(_, it) => {
             let is_user_pl = it
                 .browse_id
@@ -617,9 +697,10 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
                 (Some(MusicContextAction::ShufflePlay), "Shuffle Play".to_string(), theme.text),
                 (Some(MusicContextAction::AddToQueue), "Add All to Queue".to_string(), theme.text),
                 (Some(MusicContextAction::SendAllToKaraoke), "Send All to Karaoke".to_string(), theme.primary),
-                (None, "──────────────────────────".to_string(), theme.divider),
-                (Some(MusicContextAction::CreatePlaylist), "Create New Playlist...".to_string(), theme.secondary),
             ];
+            push_music_share_items(&mut v);
+            v.push((None, "────────────────────────────".to_string(), theme.divider));
+            v.push((Some(MusicContextAction::CreatePlaylist), "Create New Playlist...".to_string(), theme.secondary));
             if is_user_pl {
                 v.push((Some(MusicContextAction::RenamePlaylist), "Rename Playlist...".to_string(), theme.text));
                 v.push((Some(MusicContextAction::DeletePlaylist), "Delete Playlist".to_string(), Color::Rgb(248, 113, 113)));
@@ -634,7 +715,7 @@ pub fn render_music_context_menu(frame: &mut Frame, state: &mut AppState) {
     };
 
     let area = frame.area();
-    let menu_w: u16 = 32.min(area.width.saturating_sub(2).max(20));
+    let menu_w: u16 = 34.min(area.width.saturating_sub(2).max(20));
     let menu_h: u16 = (items.len() as u16 + 2).min(area.height.saturating_sub(2).max(4));
     let x = if anchor_x + menu_w <= area.x + area.width {
         anchor_x
@@ -1439,13 +1520,15 @@ mod tests {
         assert!(txt.contains("Play Now"));
         assert!(txt.contains("Add to Playlist"));
         assert!(txt.contains("Subscribe to Channel"));
+        assert!(txt.contains("Copy Link"));
+        assert!(txt.contains("Share / QR Code"));
         assert!(txt.contains("Not interested"));
         assert!(txt.contains("Don't recommend channel"));
         for cell in buf.content() {
             assert_eq!(cell.bg, Color::Reset);
         }
         let m = st.context_menu.as_ref().unwrap();
-        assert_eq!(m.hitboxes.len(), 9);
+        assert_eq!(m.hitboxes.len(), 11);
     }
 
     #[test]
@@ -1472,10 +1555,13 @@ mod tests {
         assert!(txt.contains("Add to Karaoke"));
         assert!(txt.contains("Add to Playlist..."));
         assert!(txt.contains("Start Radio Mix"));
+        assert!(txt.contains("Copy Music Link"));
+        assert!(txt.contains("Copy YouTube Link"));
+        assert!(txt.contains("Share / QR Code"));
         for cell in buf.content() {
             assert_eq!(cell.bg, Color::Reset);
         }
-        assert!(st.music_context_menu.as_ref().unwrap().hitboxes.len() >= 6);
+        assert!(st.music_context_menu.as_ref().unwrap().hitboxes.len() >= 9);
     }
 
     #[test]

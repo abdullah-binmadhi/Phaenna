@@ -194,10 +194,9 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[NEW] v2.9.1 — 19 Bespoke Anime Loading Screens (Exhibition Overhaul): Replaced the old loading screens with 19 curated dark-manga, ink, impasto, Death Note, and Serial Experiments Lain artworks—each with its own full-screen layout, custom frame silhouette, typography, background geometry, animated atmosphere, and tailored progress bar. The keybind footer has also been removed for a cleaner, uninterrupted cinema feel, and every launch shuffles through all 19 screens without repeats. How to use: Plays automatically whenever you open or buffer a video.",
-    "[IMPROVED] v2.9.1 — Zero-Chromium Google Sign-In (~600 MB Lighter Installs): New macOS and Linux installs no longer download ~600 MB of Chromium. Phaenna now signs you in using whatever browser you already have installed—Chrome, Firefox, Brave, Zen, Edge, Vivaldi, Opera, LibreWolf, Floorp, Waterfox, or Linux Flatpak browsers—or Apple's built-in Safari WebKit on macOS, with Tab [3] Cookie Import always ready as fallback. How to use: Press [L] anytime to sign in or pick your preferred browser.",
-    "[NEW] v2.9.1 — Safe Optional Chromium Cleanup (~600 MB Back): Already installed Phaenna earlier and want your ~600 MB back? Phaenna detects how Chromium was installed on your system (Homebrew, pacman, Snap/APT, dnf, zypper, apk, Nix, or Flatpak) and verifies another sign-in engine is ready so you can remove Chromium cleanly—your saved logins inside Phaenna's vault stay completely signed in. How to use: Press [c] (or click [c] Copy) on the command box below, then paste it into your terminal.",
-    "[FIXED] v2.9.1 — Crisp Arabic, Japanese & Non-ASCII Loading Titles + Cleaner Cache: Fixed multi-byte UTF-8 wrapping so Arabic, CJK, and long titles wrap cleanly on every loading screen without garbled characters or overflow, and automatically clears old legacy loading caches on upgrade.",
+    "[NEW] v2.9.2 — Copy Link & Share QR Code: Share any video, Short, or channel in one keypress or right-click. Press [y] to copy a clean link, or press [Y] to show a QR code you can scan with your phone and switch between Short, Full, or Channel links. How to use: Press [y] / [Y] anywhere, right-click a video, or click [Share y] in Video Details.",
+    "[NEW] v2.9.2 — Share Exact Moments & Chapters: Send friends straight to the best part. Videos you are watching or resuming offer a Copy Link at Current Time option, and pressing [y] on any chapter copies that exact timestamp. How to use: Right-click a playing or Continue Watching video, or press [y] / [Y] in Chapters.",
+    "[NEW] v2.9.2 — YouTube Music & Karaoke Sharing: Share any song, album, playlist, or artist from YouTube Music or Karaoke—with both a YouTube Music link and a regular YouTube link for friends who don't use YouTube Music. How to use: Press [Y] on any track or album, or right-click for Copy YouTube Link & QR Code.",
 ];
 
 /// Permanent Community Shoutouts & Contributors credited in the Update Modal's Shoutouts tab.
@@ -1767,13 +1766,12 @@ Automated build for commit `abcdef1`: chore: release";
             ]
         );
 
-        // Verify fresh v2.9.1 release notes (zero backticks) and community shoutouts.
+        // Verify fresh v2.9.2 release notes (zero backticks) and community shoutouts.
         let current_notes = default_current_release_notes();
-        assert_eq!(current_notes.len(), 4);
-        assert!(current_notes[0].contains("v2.9.1") && current_notes[0].contains("19 Bespoke Anime Loading Screens"));
-        assert!(current_notes[1].contains("v2.9.1") && current_notes[1].contains("Zero-Chromium Google Sign-In"));
-        assert!(current_notes[2].contains("v2.9.1") && current_notes[2].contains("Safe Optional Chromium Cleanup"));
-        assert!(current_notes[3].contains("v2.9.1") && current_notes[3].contains("UTF-8"));
+        assert_eq!(current_notes.len(), 3);
+        assert!(current_notes[0].contains("v2.9.2") && current_notes[0].contains("Copy Link & Share QR Code"));
+        assert!(current_notes[1].contains("v2.9.2") && current_notes[1].contains("Share Exact Moments & Chapters"));
+        assert!(current_notes[2].contains("v2.9.2") && current_notes[2].contains("YouTube Music & Karaoke Sharing"));
         for note in &current_notes {
             assert!(!note.contains('`'), "Release note should not contain raw backticks: {note}");
         }

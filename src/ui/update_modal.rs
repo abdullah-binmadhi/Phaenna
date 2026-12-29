@@ -23,6 +23,16 @@ const CYAN: Color = Color::Rgb(56, 189, 248);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const CORAL: Color = Color::Rgb(248, 113, 113);
 
+const WHATS_NEW_V2_9_2_SHARE_QR_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_9_2_share_qr.jpg");
+const WHATS_NEW_V2_9_2_VIDEO_ACTIONS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_9_2_video_actions.jpg");
+const WHATS_NEW_V2_9_2_MUSIC_ACTIONS_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_9_2_music_actions.jpg");
+
+pub const UPDATE_MODAL_PREVIEW_COUNT: usize = 3;
+pub const UPDATE_MODAL_PREVIEW_HITBOX_COUNT: usize = UPDATE_MODAL_PREVIEW_COUNT + 2;
+
 /// Render the command row with a right-aligned clickable `[c] Copy` / `[Copied]` pill.
 fn render_copyable_command_row(
     frame: &mut Frame,
@@ -329,6 +339,188 @@ fn render_notes_column_with_optional_cleanup(
     );
 }
 
+/// Render release notes (+ optional Chromium cleanup command box) alongside an interactive
+/// 3-slide preview gallery when the modal is wide enough; falls back cleanly on compact terminals.
+fn render_notes_with_previews(
+    frame: &mut Frame,
+    area: Rect,
+    notes_lines: Vec<Line<'static>>,
+    scroll: u16,
+    accent: Color,
+    cleanup_status: Option<&ChromiumCleanupStatus>,
+    state: &mut AppState,
+) {
+    let cleanup_copied = state
+        .update_modal_cleanup_copied_at
+        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
+    state.update_modal_preview_hitboxes = [None; UPDATE_MODAL_PREVIEW_HITBOX_COUNT];
+
+    if area.width >= 88 && area.height >= 14 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(52),
+                Constraint::Length(1),
+                Constraint::Percentage(48),
+            ])
+            .split(area);
+
+        render_notes_column_with_optional_cleanup(
+            frame,
+            cols[0],
+            notes_lines,
+            scroll,
+            cleanup_status,
+            cleanup_copied,
+            &mut state.update_modal_cleanup_copy_hitbox,
+        );
+
+        let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_PREVIEW_COUNT] = [
+            (
+                " Preview 1/3 · Share & Phone QR Code ",
+                "__whats_new_v2_9_2_share_qr__",
+                WHATS_NEW_V2_9_2_SHARE_QR_JPG,
+            ),
+            (
+                " Preview 2/3 · Video Copy & Share Menu ",
+                "__whats_new_v2_9_2_video_actions__",
+                WHATS_NEW_V2_9_2_VIDEO_ACTIONS_JPG,
+            ),
+            (
+                " Preview 3/3 · YouTube Music Share Menu ",
+                "__whats_new_v2_9_2_music_actions__",
+                WHATS_NEW_V2_9_2_MUSIC_ACTIONS_JPG,
+            ),
+        ];
+
+        let idx = state.update_modal_preview_idx % slides.len();
+        let (title, cache_id, bytes) = slides[idx];
+
+        let right_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(2)])
+            .split(cols[2]);
+
+        let max_title_w = right_chunks[0].width.saturating_sub(2) as usize;
+        let fitted_title = if title.chars().count() <= max_title_w {
+            title.to_string()
+        } else {
+            let trimmed = title.trim();
+            let mut out = String::new();
+            for word in trimmed.split_whitespace() {
+                let candidate_len = if out.is_empty() {
+                    word.chars().count()
+                } else {
+                    out.chars().count() + 1 + word.chars().count()
+                };
+                if candidate_len + 3 > max_title_w {
+                    break;
+                }
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(word);
+            }
+            if out.is_empty() {
+                format!(
+                    " {} ",
+                    trimmed
+                        .chars()
+                        .take(max_title_w.saturating_sub(2))
+                        .collect::<String>()
+                )
+            } else {
+                format!(" {out}… ")
+            }
+        };
+
+        let block = Block::default()
+            .title(Span::styled(
+                fitted_title,
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Rgb(85, 95, 118)))
+            .style(Style::default().bg(Color::Reset));
+        let img_area = block.inner(right_chunks[0]);
+        frame.render_widget(block, right_chunks[0]);
+        crate::ui::components::cover::render_embedded_image_preview(
+            frame, img_area, cache_id, bytes, state,
+        );
+
+        let pager_area = right_chunks[1];
+        let prev_lbl = " ◀ ";
+        let next_lbl = " ▶ ";
+        let num_lbls: [&str; UPDATE_MODAL_PREVIEW_COUNT] = [
+            if idx == 0 { "[1]" } else { " 1 " },
+            if idx == 1 { "[2]" } else { " 2 " },
+            if idx == 2 { "[3]" } else { " 3 " },
+        ];
+        let parts: [&str; UPDATE_MODAL_PREVIEW_HITBOX_COUNT] =
+            [prev_lbl, num_lbls[0], num_lbls[1], num_lbls[2], next_lbl];
+        let last_part_idx = parts.len() - 1;
+        let labels_w: u16 = parts.iter().map(|s| s.chars().count() as u16).sum();
+        let gap: u16 = if labels_w + (last_part_idx as u16) <= pager_area.width {
+            1
+        } else {
+            0
+        };
+        let total_w: u16 = labels_w + gap * (last_part_idx as u16);
+        let start_x = pager_area.x + pager_area.width.saturating_sub(total_w) / 2;
+        let mut cx = start_x;
+        let py = pager_area.y;
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(parts.len() * 2);
+        for (i, lbl) in parts.iter().enumerate() {
+            let w = lbl.chars().count() as u16;
+            let clamped_w = w.min(pager_area.right().saturating_sub(cx));
+            if clamped_w > 0 {
+                state.update_modal_preview_hitboxes[i] = Some(Rect::new(cx, py, clamped_w, 1));
+            }
+            cx = cx.saturating_add(w + gap);
+            let style = if i == 0 || i == last_part_idx {
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
+            } else if i - 1 == idx {
+                Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Rgb(150, 155, 175))
+            };
+            spans.push(Span::styled((*lbl).to_string(), style));
+            if gap > 0 && i < last_part_idx {
+                spans.push(Span::raw(" "));
+            }
+        }
+        let pager_row = Rect::new(
+            start_x,
+            py,
+            total_w.min(pager_area.right().saturating_sub(start_x)),
+            1,
+        );
+        frame.render_widget(Paragraph::new(Line::from(spans)), pager_row);
+        if pager_area.height >= 2 {
+            let hint_row = Rect::new(pager_area.x, py.saturating_add(1), pager_area.width, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!("Press ← / → or click 1–{UPDATE_MODAL_PREVIEW_COUNT} to flip previews"),
+                    Style::default().fg(Color::Rgb(130, 138, 160)),
+                )))
+                .alignment(Alignment::Center),
+                hint_row,
+            );
+        }
+    } else {
+        render_notes_column_with_optional_cleanup(
+            frame,
+            area,
+            notes_lines,
+            scroll,
+            cleanup_status,
+            cleanup_copied,
+            &mut state.update_modal_cleanup_copy_hitbox,
+        );
+    }
+}
+
 fn notes_for_info(info: &crate::services::updater::UpdateInfo) -> Vec<String> {
     let notes = if !info.simple_notes.is_empty() {
         info.simple_notes.clone()
@@ -525,6 +717,7 @@ fn render_continue_button(
 pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
     state.update_modal_tab_hitboxes = [None, None];
     state.update_modal_close_hitbox = None;
+    state.update_modal_preview_hitboxes = [None; UPDATE_MODAL_PREVIEW_HITBOX_COUNT];
     state.update_modal_cleanup_copy_hitbox = None;
     let active_tab = state.update_modal_tab % 2;
     let scroll = state.update_modal_scroll;
@@ -613,20 +806,7 @@ pub fn render_update_modal(frame: &mut Frame, state: &mut AppState) {
 
     match derived_phase {
         Some(UpdateModalPhase::Available { ref info }) => {
-            let cleanup_copied = state
-                .update_modal_cleanup_copied_at
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
-            render_available(
-                frame,
-                inner,
-                info,
-                border_color,
-                active_tab,
-                scroll,
-                &mut state.update_modal_tab_hitboxes,
-                cleanup_copied,
-                &mut state.update_modal_cleanup_copy_hitbox,
-            );
+            render_available(frame, inner, info, border_color, active_tab, scroll, state);
         }
         Some(UpdateModalPhase::Downloading {
             ref info,
@@ -681,9 +861,7 @@ fn render_available(
     accent: Color,
     active_tab: usize,
     scroll: u16,
-    tab_hitboxes: &mut [Option<Rect>; 2],
-    cleanup_copied: bool,
-    cleanup_copy_hitbox: &mut Option<Rect>,
+    state: &mut AppState,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -695,7 +873,12 @@ fn render_available(
         ])
         .split(area);
 
-    render_tab_bar(frame, chunks[0], active_tab, tab_hitboxes);
+    render_tab_bar(
+        frame,
+        chunks[0],
+        active_tab,
+        &mut state.update_modal_tab_hitboxes,
+    );
 
     let version_lines = vec![Line::from(vec![
         Span::styled(
@@ -738,14 +921,14 @@ fn render_available(
     } else {
         let notes = notes_for_info(info);
         push_plain_english_section(&mut notes_lines, &notes, "What's New & Fixed:");
-        render_notes_column_with_optional_cleanup(
+        render_notes_with_previews(
             frame,
             chunks[2],
             notes_lines,
             scroll,
+            accent,
             cached_chromium_cleanup_status(),
-            cleanup_copied,
-            cleanup_copy_hitbox,
+            state,
         );
     }
 
@@ -1003,18 +1186,15 @@ fn render_post_update_welcome(
         } else {
             simple_notes.to_vec()
         };
-        let cleanup_copied = state
-            .update_modal_cleanup_copied_at
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
         push_plain_english_section(&mut notes_lines, &notes, "What's New & Fixed:");
-        render_notes_column_with_optional_cleanup(
+        render_notes_with_previews(
             frame,
             chunks[2],
             notes_lines,
             scroll,
+            EMERALD,
             cached_chromium_cleanup_status(),
-            cleanup_copied,
-            &mut state.update_modal_cleanup_copy_hitbox,
+            state,
         );
     }
 
@@ -1125,22 +1305,20 @@ fn render_idle_status(
             chunks[2],
         );
     } else {
-        let cleanup_copied = state
-            .update_modal_cleanup_copied_at
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
+        let accent = state.base_theme().primary;
         push_plain_english_section(
             &mut notes_lines,
             &default_current_release_notes(),
             "What's New & Fixed:",
         );
-        render_notes_column_with_optional_cleanup(
+        render_notes_with_previews(
             frame,
             chunks[2],
             notes_lines,
             scroll,
+            accent,
             cached_chromium_cleanup_status(),
-            cleanup_copied,
-            &mut state.update_modal_cleanup_copy_hitbox,
+            state,
         );
     }
 
@@ -1206,14 +1384,27 @@ mod tests {
         assert!(shout_scrolled.contains("Ba77yogurt"));
         assert!(shout_scrolled.contains("Budget_Confection498"));
 
-        // Verify full-width fresh v2.9.1 notes render cleanly without embedded preview slides.
+        // Verify fresh v2.9.2 notes render cleanly alongside the 3-slide interactive preview gallery.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.9.1".to_string(), default_current_release_notes());
+        st.open_post_update_welcome("v2.9.2".to_string(), default_current_release_notes());
         term.draw(|f| render_update_modal(f, &mut st)).unwrap();
         let fresh_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(fresh_text.contains("19 Bespoke Anime Loading Screens"));
-        assert!(fresh_text.contains("Zero-Chromium Google Sign-In"));
-        assert!(!fresh_text.contains("Preview 1/"));
+        assert!(fresh_text.contains("Copy Link & Share QR Code"));
+        assert!(fresh_text.contains("YouTube Music & Karaoke Sharing"));
+        assert!(fresh_text.contains("Preview 1/3"));
+        assert!(st.update_modal_preview_hitboxes.iter().all(|h| h.is_some()));
+
+        // Verify flipping to slides 2 and 3 updates preview titles cleanly.
+        st.update_modal_preview_idx = 1;
+        term.draw(|f| render_update_modal(f, &mut st)).unwrap();
+        let slide2_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(slide2_text.contains("Preview 2/3"));
+
+        st.update_modal_preview_idx = 2;
+        term.draw(|f| render_update_modal(f, &mut st)).unwrap();
+        let slide3_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(slide3_text.contains("Preview 3/3"));
+        st.update_modal_preview_idx = 0;
 
         // Verify Update modal renders cleanly inside Fitted 136x34 on a 220x64 macOS Kitty viewport
         let mut mac_term = Terminal::new(TestBackend::new(220, 64)).unwrap();
@@ -1225,8 +1416,9 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mac_text.contains("19 Bespoke Anime Loading Screens"));
-        assert!(mac_text.contains("Zero-Chromium Google Sign-In"));
+        assert!(mac_text.contains("Copy Link & Share QR Code"));
+        assert!(mac_text.contains("Share Exact Moments"));
+        assert!(mac_text.contains("Preview 1/3"));
 
         // Verify externally managed channels show their native package-manager command and ModePicker dismissal opens queued update modal.
         let mut aur_info = info.clone();

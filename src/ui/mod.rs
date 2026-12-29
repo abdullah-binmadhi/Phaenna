@@ -18,6 +18,7 @@ pub mod remote;
 pub mod rtl_canvas;
 pub mod search;
 pub mod settings;
+pub mod share;
 pub mod studio;
 pub mod terminal_video;
 pub mod theme;
@@ -103,6 +104,7 @@ pub fn render_app(frame: &mut Frame, state: &mut AppState) {
         ActiveOverlay::Analytics => analytics::render_analytics_modal(frame, state),
         ActiveOverlay::Calendar => calendar::render_calendar_modal(frame, state),
         ActiveOverlay::Remote => remote::render_remote_modal(frame, state),
+        ActiveOverlay::Share => share::render_share_modal(frame, state),
         ActiveOverlay::Cast => cast::render_cast_modal(frame, state),
         ActiveOverlay::Proxy => proxy::render_proxy_modal(frame, state),
         ActiveOverlay::Download => download::render_download_modal(frame, state),

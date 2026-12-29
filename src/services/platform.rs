@@ -1296,8 +1296,50 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
-/// Write plain text to the OS clipboard (e.g. one-click bug report summaries).
-pub fn write_clipboard_text(text: &str) -> bool {
+/// How a clipboard write succeeded (system clipboard utility vs terminal OSC 52 fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardWriteMethod {
+    /// Copied via OS clipboard utility (`pbcopy`, `wl-copy`, `xclip`/`xsel`, PowerShell/`clip`).
+    System,
+    /// Emitted via terminal OSC 52 escape sequence (works over SSH and without `wl-copy`/`xclip`).
+    Osc52,
+    /// Neither OS clipboard nor terminal OSC 52 was available.
+    Failed,
+}
+
+/// Encode a terminal OSC 52 clipboard-write escape sequence for `text`.
+/// Wraps in tmux / GNU screen DCS passthrough when running inside those multiplexers.
+pub fn encode_osc52_sequence(text: &str, in_tmux: bool, in_screen: bool) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let osc = format!("\x1b]52;c;{b64}\x07");
+    if in_tmux {
+        // tmux requires ESC bytes inside DCS passthrough to be doubled
+        let escaped = osc.replace('\x1b', "\x1b\x1b");
+        format!("\x1bPtmux;{escaped}\x1b\\")
+    } else if in_screen {
+        format!("\x1bP{osc}\x1b\\")
+    } else {
+        osc
+    }
+}
+
+/// Attempt to write `text` via terminal OSC 52 escape sequence when stdout is an interactive TTY.
+fn try_write_osc52_clipboard(text: &str) -> bool {
+    use std::io::{IsTerminal, Write};
+    // Avoid emitting raw terminal escapes during headless / piped execution or `cargo test`.
+    if !std::io::stdout().is_terminal() {
+        return false;
+    }
+    let in_tmux = std::env::var_os("TMUX").is_some();
+    let in_screen = !in_tmux && std::env::var_os("STY").is_some();
+    let seq = encode_osc52_sequence(text, in_tmux, in_screen);
+    let mut out = std::io::stdout().lock();
+    out.write_all(seq.as_bytes()).is_ok() && out.flush().is_ok()
+}
+
+/// Write plain text to the OS clipboard with automatic terminal OSC 52 fallback.
+pub fn copy_text_to_clipboard(text: &str) -> ClipboardWriteMethod {
     use std::io::Write;
     let try_pipe = |bin: &str, args: &[&str]| -> bool {
         let mut child = match Command::new(bin)
@@ -1323,37 +1365,47 @@ pub fn write_clipboard_text(text: &str) -> bool {
         child.wait().map(|s| s.success()).unwrap_or(false)
     };
 
-    #[cfg(target_os = "macos")]
-    {
-        try_pipe("pbcopy", &[])
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            candidates.push(("wl-copy", &[]));
+    let system_ok = {
+        #[cfg(target_os = "macos")]
+        {
+            try_pipe("pbcopy", &[])
         }
-        if std::env::var_os("DISPLAY").is_some() {
-            candidates.push(("xclip", &["-selection", "clipboard"][..]));
-            candidates.push(("xsel", &["-ib"][..]));
-        }
-        for (bin, args) in candidates {
-            if try_pipe(bin, args) {
-                return true;
+        #[cfg(target_os = "linux")]
+        {
+            let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                candidates.push(("wl-copy", &[]));
             }
+            if std::env::var_os("DISPLAY").is_some() {
+                candidates.push(("xclip", &["-selection", "clipboard"][..]));
+                candidates.push(("xsel", &["-ib"][..]));
+            }
+            candidates.into_iter().any(|(bin, args)| try_pipe(bin, args))
         }
-        false
+        #[cfg(target_os = "windows")]
+        {
+            try_pipe("powershell", &["-NoProfile", "-Command", "Set-Clipboard"])
+                || try_pipe("clip", &[])
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = try_pipe;
+            false
+        }
+    };
+
+    if system_ok {
+        ClipboardWriteMethod::System
+    } else if try_write_osc52_clipboard(text) {
+        ClipboardWriteMethod::Osc52
+    } else {
+        ClipboardWriteMethod::Failed
     }
-    #[cfg(target_os = "windows")]
-    {
-        try_pipe("powershell", &["-NoProfile", "-Command", "Set-Clipboard"])
-            || try_pipe("clip", &[])
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = try_pipe;
-        false
-    }
+}
+
+/// Write plain text to the OS clipboard (with OSC 52 fallback when available).
+pub fn write_clipboard_text(text: &str) -> bool {
+    copy_text_to_clipboard(text) != ClipboardWriteMethod::Failed
 }
 
 #[cfg(test)]
@@ -1568,6 +1620,19 @@ mod tests {
         assert_eq!(win.battery_pct, Some(18));
         assert!(win.battery_saver);
         assert_eq!(win.effective_thermal_tier(), 2);
+    }
+
+    #[test]
+    fn test_encode_osc52_sequence_plain_tmux_and_screen() {
+        let plain = encode_osc52_sequence("https://youtu.be/dQw4w9WgXcQ", false, false);
+        assert!(plain.starts_with("\x1b]52;c;"));
+        assert!(plain.ends_with('\x07'));
+
+        let tmux = encode_osc52_sequence("hi", true, false);
+        assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
+
+        let screen = encode_osc52_sequence("hi", false, true);
+        assert_eq!(screen, "\x1bP\x1b]52;c;aGk=\x07\x1b\\");
     }
 
     #[test]

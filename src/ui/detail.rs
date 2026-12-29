@@ -572,6 +572,11 @@ fn render_header_bar(
                 DetailHit::WatchLater,
             ),
             (
+                "[ Share y ]".to_string(),
+                Style::default().fg(pal.primary).add_modifier(Modifier::BOLD),
+                DetailHit::Share,
+            ),
+            (
                 "[ Download ]".to_string(),
                 Style::default().fg(pal.secondary),
                 DetailHit::Download,
@@ -2708,7 +2713,7 @@ fn render_footer_legend(frame: &mut Frame, area: Rect, state: &AppState, pal: &T
             Span::styled("· [c] Channel ", Style::default().fg(pal.secondary)),
             Span::styled("· [Tab] Focus ", Style::default().fg(pal.primary)),
             Span::styled("· [p] Studio ", Style::default().fg(pal.text)),
-            Span::styled("· [a] +Queue · [w] +WL · [Esc] Back", Style::default().fg(pal.text_dim)),
+            Span::styled("· [y/Y] Copy/Share · [a] +Queue · [w] +WL · [Esc] Back", Style::default().fg(pal.text_dim)),
         ]))
         .alignment(Alignment::Center),
         area,

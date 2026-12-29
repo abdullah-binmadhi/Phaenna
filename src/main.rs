@@ -273,6 +273,7 @@ struct KonsoleViewportKey {
     music_scroll: usize,
     music_right_drawer: bool,
     update_modal_tab: usize,
+    update_modal_preview_idx: usize,
     term_video_active: bool,
     term_video_rect: Option<ratatui::layout::Rect>,
     term_size: (u16, u16),
@@ -311,6 +312,7 @@ impl KonsoleViewportKey {
             music_scroll: state.music.scroll,
             music_right_drawer: state.music.right_drawer_open,
             update_modal_tab: state.update_modal_tab,
+            update_modal_preview_idx: state.update_modal_preview_idx,
             term_video_active: state.terminal_video.active,
             term_video_rect: state.terminal_video.viewport_rect,
             term_size,
@@ -9803,6 +9805,13 @@ async fn handle_music_key_event(
         KeyCode::Char('l') => {
             toggle_music_like(state, client);
         }
+        KeyCode::Char('Y') => {
+            if let Some(payload) = music_share_payload_for_current_selection(state) {
+                copy_share_url(payload.kind.primary_label(), &payload.primary_url, state);
+            } else {
+                state.show_toast("Select a shareable song, album, playlist, or artist");
+            }
+        }
         KeyCode::Char('K') => {
             let tr_opt = state
                 .music
@@ -15227,6 +15236,186 @@ async fn undo_last_feed_hide(state: &mut AppState, pool: &SqlitePool) -> bool {
     true
 }
 
+fn copy_share_url(label: &str, url: &str, state: &mut AppState) {
+    let method = services::platform::copy_text_to_clipboard(url);
+    state.show_toast(services::share::format_copy_toast(label, url, method));
+}
+
+fn copy_video_link(video: &VideoItem, explicit_timestamp: Option<u64>, state: &mut AppState) {
+    let Some(payload) = services::share::share_payload_for_video(video, explicit_timestamp) else {
+        state.show_toast("Cannot build share link for this video");
+        return;
+    };
+    if let (Some(ts), Some(ref ts_url)) = (payload.timestamp_secs, &payload.timestamp_url) {
+        if explicit_timestamp.is_some() {
+            let lbl = format!("link at {}", services::share::format_timestamp_mmss(ts));
+            copy_share_url(&lbl, ts_url, state);
+            return;
+        }
+    }
+    copy_share_url(payload.kind.primary_label(), &payload.primary_url, state);
+}
+
+fn open_video_share_modal(
+    video: &VideoItem,
+    explicit_timestamp: Option<u64>,
+    state: &mut AppState,
+) {
+    let explicit_ts =
+        explicit_timestamp.filter(|&t| t >= services::share::MIN_SHARE_TIMESTAMP_SECS);
+    let ts = explicit_ts.or_else(|| state.video_share_timestamp_secs(&video.id));
+    let Some(payload) = services::share::share_payload_for_video(video, ts) else {
+        state.show_toast("Cannot build share link for this video");
+        return;
+    };
+    let initial = if explicit_ts.is_some() && payload.timestamp_url.is_some() {
+        services::share::ShareUrlChoice::Timestamp
+    } else {
+        services::share::ShareUrlChoice::Primary
+    };
+    state.open_share_modal(payload, initial);
+}
+
+fn music_target_timestamp_secs(
+    target: &crate::state::MusicContextTarget,
+    state: &AppState,
+) -> Option<u64> {
+    use crate::state::MusicContextTarget;
+    let vid = match target {
+        MusicContextTarget::ShelfItem(_, it) | MusicContextTarget::SidebarPlaylist(_, it) => {
+            it.video_id.as_deref()
+        }
+        MusicContextTarget::AlbumPopupTrack(_, tr) | MusicContextTarget::UpNextTrack(_, tr) => {
+            Some(tr.video_id.as_str())
+        }
+        MusicContextTarget::KaraokeTrack(_, entry) => Some(entry.video_id.as_str()),
+        MusicContextTarget::SidebarEmpty => None,
+    };
+    vid.and_then(|v| state.music_share_timestamp_secs(v))
+}
+
+fn copy_music_target_link(
+    target: &crate::state::MusicContextTarget,
+    youtube_alt: bool,
+    state: &mut AppState,
+) {
+    let ts = music_target_timestamp_secs(target, state);
+    let Some(payload) = services::share::share_payload_for_music_target(target, ts) else {
+        state.show_toast("This collection is private and cannot be shared");
+        return;
+    };
+    if youtube_alt {
+        if let Some(ref alt_url) = payload.alt_url {
+            let lbl = payload
+                .alt_label
+                .as_deref()
+                .unwrap_or("YouTube Link");
+            copy_share_url(lbl, alt_url, state);
+            return;
+        }
+    }
+    copy_share_url(payload.kind.primary_label(), &payload.primary_url, state);
+}
+
+fn open_music_share_modal(
+    target: &crate::state::MusicContextTarget,
+    state: &mut AppState,
+) {
+    let ts = music_target_timestamp_secs(target, state);
+    let Some(payload) = services::share::share_payload_for_music_target(target, ts) else {
+        state.show_toast("This collection is private and cannot be shared");
+        return;
+    };
+    state.open_share_modal(payload, services::share::ShareUrlChoice::Primary);
+}
+
+fn music_share_payload_for_current_selection(
+    state: &AppState,
+) -> Option<services::share::SharePayload> {
+    if let Some(ref item) = state.music.preview_item {
+        let ts = item
+            .video_id
+            .as_deref()
+            .and_then(|v| state.music_share_timestamp_secs(v));
+        if let Some(p) = services::share::share_payload_for_music_shelf_item(item, ts) {
+            return Some(p);
+        }
+    }
+    if let Some(item) = state.music.selectable_items().get(state.music.cursor) {
+        let ts = item
+            .video_id
+            .as_deref()
+            .and_then(|v| state.music_share_timestamp_secs(v));
+        if let Some(p) = services::share::share_payload_for_music_shelf_item(item, ts) {
+            return Some(p);
+        }
+    }
+    if let Some(tr) = state.music.current_track() {
+        let ts = state.music_share_timestamp_secs(&tr.video_id);
+        return services::share::share_payload_for_music_track(tr, ts);
+    }
+    None
+}
+
+fn music_album_popup_share_payload(state: &AppState) -> Option<services::share::SharePayload> {
+    if let Some(ref page) = state.music.album_popup.page {
+        if let Some((hit, _)) = ui::music::popup_target_for_cursor_filtered(
+            page,
+            state.music.album_popup.section_filter,
+            state.music.album_popup.cursor,
+            &state.music.album_popup.filter_query,
+        ) {
+            match hit {
+                YtmAlbumPopupHit::PlayTrack(t_idx) => {
+                    if let Some(tr) = page.tracks.get(t_idx) {
+                        let ts = state.music_share_timestamp_secs(&tr.video_id);
+                        if let Some(p) = services::share::share_payload_for_music_track(tr, ts) {
+                            return Some(p);
+                        }
+                    }
+                }
+                YtmAlbumPopupHit::OpenItem(i_idx) => {
+                    if let Some(it) = page
+                        .shelves
+                        .iter()
+                        .flat_map(|s| s.items.iter())
+                        .nth(i_idx)
+                    {
+                        let ts = it
+                            .video_id
+                            .as_deref()
+                            .and_then(|v| state.music_share_timestamp_secs(v));
+                        if let Some(p) = services::share::share_payload_for_music_shelf_item(it, ts)
+                        {
+                            return Some(p);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_album = state.music.album_popup.browse_id.starts_with("MPREb");
+        return services::share::share_payload_for_music_collection(
+            &state.music.album_popup.title,
+            page.header_subtitle
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+            Some(&state.music.album_popup.browse_id),
+            page.header_playlist_id.as_deref(),
+            is_album,
+        );
+    }
+    let is_album = state.music.album_popup.browse_id.starts_with("MPREb");
+    services::share::share_payload_for_music_collection(
+        &state.music.album_popup.title,
+        None,
+        Some(&state.music.album_popup.browse_id),
+        None,
+        is_album,
+    )
+}
+
 async fn execute_context_menu_action(
     action: crate::state::ContextMenuAction,
     video: VideoItem,
@@ -15278,6 +15467,16 @@ async fn execute_context_menu_action(
                 client,
             )
             .await;
+        }
+        ContextMenuAction::CopyLink => {
+            copy_video_link(&video, None, state);
+        }
+        ContextMenuAction::CopyLinkAtTime => {
+            let ts = state.video_share_timestamp_secs(&video.id);
+            copy_video_link(&video, ts, state);
+        }
+        ContextMenuAction::ShareQr => {
+            open_video_share_modal(&video, None, state);
         }
         ContextMenuAction::NotInterested => {
             apply_video_feedback_action(&video, false, state, pool, client).await;
@@ -15563,6 +15762,15 @@ async fn execute_music_context_action(
         (MusicContextAction::RefreshLibrary, _) => {
             ensure_music_section_loaded(YtmSection::Library, true, state, tx, client);
             state.show_toast("Refreshing YouTube Music library...");
+        }
+        (MusicContextAction::CopyMusicLink, target) => {
+            copy_music_target_link(&target, false, state);
+        }
+        (MusicContextAction::CopyYouTubeLink, target) => {
+            copy_music_target_link(&target, true, state);
+        }
+        (MusicContextAction::ShareQr, target) => {
+            open_music_share_modal(&target, state);
         }
         _ => {}
     }
@@ -17317,6 +17525,26 @@ async fn handle_mouse_event(
                         }
                         return true;
                     }
+                    // Interactive preview gallery pager clicks: [◀, 1, 2, 3, ▶]
+                    if state.update_modal_tab.is_multiple_of(2) {
+                        let count = crate::ui::update_modal::UPDATE_MODAL_PREVIEW_COUNT;
+                        for (hb_idx, hb) in state.update_modal_preview_hitboxes.iter().enumerate() {
+                            if hb.is_some_and(in_rect) {
+                                let next_idx = if hb_idx == 0 {
+                                    (state.update_modal_preview_idx + count - 1) % count
+                                } else if hb_idx <= count {
+                                    hb_idx - 1
+                                } else {
+                                    (state.update_modal_preview_idx + 1) % count
+                                };
+                                if next_idx != state.update_modal_preview_idx {
+                                    state.update_modal_preview_idx = next_idx;
+                                    state.kitty_flush_needed = true;
+                                }
+                                return true;
+                            }
+                        }
+                    }
                     if state.update_modal_cleanup_copy_hitbox.is_some_and(in_rect) {
                         if let Some(cmd) = crate::services::auth::cached_chromium_cleanup_status()
                             .and_then(|s| s.copyable_command())
@@ -17349,6 +17577,78 @@ async fn handle_mouse_event(
                             return true;
                         }
                     }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if state.overlay == ActiveOverlay::Share {
+            let in_rect = |r: ratatui::layout::Rect| -> bool {
+                r.width > 0
+                    && r.height > 0
+                    && mouse.column >= r.x
+                    && mouse.column < r.x + r.width
+                    && mouse.row >= r.y
+                    && mouse.row < r.y + r.height
+            };
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some((_, hit)) = state
+                        .share_modal
+                        .hitboxes
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| in_rect(*r))
+                        .copied()
+                    {
+                        match hit {
+                            crate::state::ShareModalHit::SelectChoice(choice) => {
+                                state.set_share_modal_choice(choice);
+                            }
+                            crate::state::ShareModalHit::CopyActive => {
+                                if let Some(ref payload) = state.share_modal.payload {
+                                    let choice = state.share_modal.active_choice;
+                                    let url = payload.url_for(choice).to_string();
+                                    let lbl = payload
+                                        .available_choices()
+                                        .into_iter()
+                                        .find(|(c, _, _)| *c == choice)
+                                        .map(|(_, l, _)| l)
+                                        .unwrap_or_else(|| "link".to_string());
+                                    copy_share_url(&lbl, &url, state);
+                                }
+                            }
+                            crate::state::ShareModalHit::OpenBrowser => {
+                                if let Some(ref payload) = state.share_modal.payload {
+                                    let url = payload.url_for(state.share_modal.active_choice);
+                                    if services::share::open_url_in_browser(url) {
+                                        state.show_toast(format!("Opened in browser: {url}"));
+                                    } else {
+                                        state.show_toast(format!("Could not launch browser for {url}"));
+                                    }
+                                }
+                            }
+                            crate::state::ShareModalHit::Close => {
+                                state.close_share_modal();
+                            }
+                        }
+                        return true;
+                    }
+                    if let Some(modal) = crate::state::active_modal_rect_for(
+                        frame_area,
+                        ActiveOverlay::Share,
+                        state.config.modal_proportion,
+                        state.is_lite_mode(),
+                    ) {
+                        if !in_rect(modal) {
+                            state.close_share_modal();
+                            return true;
+                        }
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    state.close_share_modal();
+                    return true;
                 }
                 _ => {}
             }
@@ -17463,6 +17763,18 @@ async fn handle_mouse_event(
                             DetailHit::WatchLater => {
                                 if let Some(v) = state.detail_video.clone() {
                                     toggle_watch_later(&v, state, pool, client).await;
+                                }
+                            }
+                            DetailHit::Share => {
+                                if let Some(v) = state.detail_video.clone() {
+                                    let ch_ts = if state.detail_focus_pane == 1 {
+                                        v.effective_chapters()
+                                            .get(state.detail_chapter_cursor)
+                                            .map(|c| c.start_time.floor() as u64)
+                                    } else {
+                                        None
+                                    };
+                                    open_video_share_modal(&v, ch_ts, state);
                                 }
                             }
                             DetailHit::Download => {
@@ -18476,6 +18788,18 @@ async fn handle_key_event(
                 state.terminal_video.step_size(10);
                 state.kitty_flush_needed = true;
             }
+            KeyCode::Char('y') => {
+                execute_terminal_video_menu_action(
+                    crate::state::TerminalVideoMenuAction::CopyLink,
+                    state,
+                );
+            }
+            KeyCode::Char('Y') => {
+                execute_terminal_video_menu_action(
+                    crate::state::TerminalVideoMenuAction::ShareQr,
+                    state,
+                );
+            }
             KeyCode::Char('q') => {
                 execute_terminal_video_menu_action(
                     crate::state::TerminalVideoMenuAction::Close,
@@ -18944,6 +19268,30 @@ async fn handle_key_event(
                         toggle_watch_later(&v, state, pool, client).await;
                     }
                 }
+                KeyCode::Char('y') => {
+                    if let Some(v) = state.detail_video.clone() {
+                        let ch_ts = if state.detail_focus_pane == 1 {
+                            v.effective_chapters()
+                                .get(state.detail_chapter_cursor)
+                                .map(|c| c.start_time.floor() as u64)
+                        } else {
+                            None
+                        };
+                        copy_video_link(&v, ch_ts, state);
+                    }
+                }
+                KeyCode::Char('Y') => {
+                    if let Some(v) = state.detail_video.clone() {
+                        let ch_ts = if state.detail_focus_pane == 1 {
+                            v.effective_chapters()
+                                .get(state.detail_chapter_cursor)
+                                .map(|c| c.start_time.floor() as u64)
+                        } else {
+                            None
+                        };
+                        open_video_share_modal(&v, ch_ts, state);
+                    }
+                }
                 KeyCode::Char('D') => {
                     if let Some(v) = state.detail_video.clone() {
                         spawn_offline_download(&v, state, pool, tx);
@@ -19025,6 +19373,26 @@ async fn handle_key_event(
                         pin_video_to_continue_watching(&v, state, pool).await;
                     }
                 }
+                KeyCode::Char('y') => {
+                    if let Some(v) = state.channel_videos.get(state.channel_cursor).cloned() {
+                        copy_video_link(&v, None, state);
+                    } else if let Some(p) = services::share::share_payload_for_channel(
+                        &state.channel_title,
+                        state.channel_id.as_deref(),
+                    ) {
+                        copy_share_url(p.kind.primary_label(), &p.primary_url, state);
+                    }
+                }
+                KeyCode::Char('Y') => {
+                    if let Some(v) = state.channel_videos.get(state.channel_cursor).cloned() {
+                        open_video_share_modal(&v, None, state);
+                    } else if let Some(p) = services::share::share_payload_for_channel(
+                        &state.channel_title,
+                        state.channel_id.as_deref(),
+                    ) {
+                        state.open_share_modal(p, services::share::ShareUrlChoice::Primary);
+                    }
+                }
                 KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Char('ب') => {
                     if state.has_active_video_player() {
                         toggle_live_fullscreen_action(state, tx);
@@ -19092,6 +19460,16 @@ async fn handle_key_event(
         KeyCode::Char('a') | KeyCode::Char('+') => {
             if let Some(v) = state.current_home_video() {
                 pin_video_to_continue_watching(&v, state, pool).await;
+            }
+        }
+        KeyCode::Char('y') => {
+            if let Some(v) = state.current_home_video() {
+                copy_video_link(&v, None, state);
+            }
+        }
+        KeyCode::Char('Y') => {
+            if let Some(v) = state.current_home_video() {
+                open_video_share_modal(&v, None, state);
             }
         }
         KeyCode::Char('c') => {
@@ -20735,6 +21113,24 @@ async fn handle_overlay_key(
             KeyCode::Char('p') if state.search_focus == SearchFocus::Results => {
                 apply_search_hit(SearchHit::ActionPlay, state, pool, tx, client).await;
             }
+            KeyCode::Char('y') if state.search_focus == SearchFocus::Results => {
+                if let Some(v) = state
+                    .combined_search_items()
+                    .get(state.search_cursor)
+                    .cloned()
+                {
+                    copy_video_link(&v, None, state);
+                }
+            }
+            KeyCode::Char('Y') if state.search_focus == SearchFocus::Results => {
+                if let Some(v) = state
+                    .combined_search_items()
+                    .get(state.search_cursor)
+                    .cloned()
+                {
+                    open_video_share_modal(&v, None, state);
+                }
+            }
             KeyCode::Backspace => {
                 state.search_focus = SearchFocus::Query;
                 state.search_query.pop();
@@ -20997,6 +21393,20 @@ async fn handle_overlay_key(
                     apply_album_popup_hit(YtmAlbumPopupHit::ToggleDrawer, state, pool, tx, client)
                         .await;
                 }
+                KeyCode::Char('y') => {
+                    if let Some(payload) = music_album_popup_share_payload(state) {
+                        copy_share_url(payload.kind.primary_label(), &payload.primary_url, state);
+                    } else {
+                        state.show_toast("This collection is private and cannot be shared");
+                    }
+                }
+                KeyCode::Char('Y') => {
+                    if let Some(payload) = music_album_popup_share_payload(state) {
+                        state.open_share_modal(payload, services::share::ShareUrlChoice::Primary);
+                    } else {
+                        state.show_toast("This collection is private and cannot be shared");
+                    }
+                }
                 KeyCode::Tab if is_artist => {
                     let next = state.music.album_popup.section_filter.next();
                     apply_album_popup_hit(
@@ -21219,10 +21629,59 @@ async fn handle_overlay_key(
             KeyCode::Esc | KeyCode::Char('m') => state.overlay = ActiveOverlay::None,
             KeyCode::Char('o') => {
                 if let Some(ref handle) = state.remote_handle {
-                    #[cfg(target_os = "macos")]
-                    let _ = std::process::Command::new("open").arg(&handle.url).spawn();
-                    #[cfg(target_os = "linux")]
-                    let _ = std::process::Command::new("xdg-open").arg(&handle.url).spawn();
+                    let _ = services::share::open_url_in_browser(&handle.url);
+                }
+            }
+            _ => {}
+        },
+        ActiveOverlay::Share => match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                state.close_share_modal();
+            }
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(ref payload) = state.share_modal.payload {
+                    let next = payload.next_choice(state.share_modal.active_choice);
+                    state.set_share_modal_choice(next);
+                }
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                if let Some(ref payload) = state.share_modal.payload {
+                    let prev = payload.prev_choice(state.share_modal.active_choice);
+                    state.set_share_modal_choice(prev);
+                }
+            }
+            KeyCode::Char(d @ '1'..='4') => {
+                let idx = (d as usize) - ('1' as usize);
+                if let Some(choice) = state
+                    .share_modal
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.available_choices().get(idx).map(|(c, _, _)| *c))
+                {
+                    state.set_share_modal_choice(choice);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('c') | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if let Some(ref payload) = state.share_modal.payload {
+                    let choice = state.share_modal.active_choice;
+                    let url = payload.url_for(choice).to_string();
+                    let lbl = payload
+                        .available_choices()
+                        .into_iter()
+                        .find(|(c, _, _)| *c == choice)
+                        .map(|(_, l, _)| l)
+                        .unwrap_or_else(|| "link".to_string());
+                    copy_share_url(&lbl, &url, state);
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(ref payload) = state.share_modal.payload {
+                    let url = payload.url_for(state.share_modal.active_choice).to_string();
+                    if services::share::open_url_in_browser(&url) {
+                        state.show_toast(format!("Opened in browser: {url}"));
+                    } else {
+                        state.show_toast(format!("Could not launch browser for {url}"));
+                    }
                 }
             }
             _ => {}
@@ -21591,10 +22050,32 @@ async fn handle_overlay_key(
             }
         }
         ActiveOverlay::Update => {
-            if matches!(
-                code,
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
-            ) {
+            if matches!(code, KeyCode::Tab | KeyCode::BackTab) {
+                state.update_modal_tab = (state.update_modal_tab + 1) % 2;
+                state.update_modal_scroll = 0;
+                state.kitty_flush_needed = true;
+                return;
+            }
+            if state.update_modal_tab.is_multiple_of(2)
+                && state.update_modal_preview_hitboxes[0].is_some()
+            {
+                let count = crate::ui::update_modal::UPDATE_MODAL_PREVIEW_COUNT;
+                let target_preview = match code {
+                    KeyCode::Char('1') if count >= 1 => Some(0),
+                    KeyCode::Char('2') if count >= 2 => Some(1),
+                    KeyCode::Char('3') if count >= 3 => Some(2),
+                    KeyCode::Left => Some((state.update_modal_preview_idx + count - 1) % count),
+                    KeyCode::Right => Some((state.update_modal_preview_idx + 1) % count),
+                    _ => None,
+                };
+                if let Some(next_idx) = target_preview {
+                    if next_idx != state.update_modal_preview_idx {
+                        state.update_modal_preview_idx = next_idx;
+                        state.kitty_flush_needed = true;
+                    }
+                    return;
+                }
+            } else if matches!(code, KeyCode::Left | KeyCode::Right) {
                 state.update_modal_tab = (state.update_modal_tab + 1) % 2;
                 state.update_modal_scroll = 0;
                 state.kitty_flush_needed = true;
@@ -22470,6 +22951,36 @@ fn execute_terminal_video_menu_action(
         TerminalVideoMenuAction::Grow => {
             state.terminal_video.step_size(10);
             state.kitty_flush_needed = true;
+        }
+        TerminalVideoMenuAction::CopyLink
+        | TerminalVideoMenuAction::CopyLinkAtTime
+        | TerminalVideoMenuAction::ShareQr => {
+            let tv_id = state.terminal_video.video_id.trim();
+            let vid = state
+                .terminal_video
+                .last_video
+                .clone()
+                .filter(|v| tv_id.is_empty() || v.clean_id() == tv_id.trim_start_matches("RD"))
+                .unwrap_or_else(|| VideoItem {
+                    id: state.terminal_video.video_id.clone(),
+                    title: state.terminal_video.title.clone(),
+                    ..Default::default()
+                });
+            match act {
+                TerminalVideoMenuAction::CopyLink => {
+                    copy_video_link(&vid, None, state);
+                    state.kitty_flush_needed = true;
+                }
+                TerminalVideoMenuAction::CopyLinkAtTime => {
+                    let ts = state.video_share_timestamp_secs(&vid.id);
+                    copy_video_link(&vid, ts, state);
+                    state.kitty_flush_needed = true;
+                }
+                TerminalVideoMenuAction::ShareQr => {
+                    open_video_share_modal(&vid, None, state);
+                }
+                _ => {}
+            }
         }
         TerminalVideoMenuAction::Close => {
             if state.has_live_ipc() {

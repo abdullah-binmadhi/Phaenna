@@ -254,6 +254,9 @@ pub enum ContextMenuAction {
     AddToPlaylist,
     OpenChannel,
     ToggleSubscribe,
+    CopyLink,
+    CopyLinkAtTime,
+    ShareQr,
     NotInterested,
     DontRecommendChannel,
 }
@@ -319,6 +322,9 @@ pub enum MusicContextAction {
     RenamePlaylist,
     DeletePlaylist,
     RefreshLibrary,
+    CopyMusicLink,
+    CopyYouTubeLink,
+    ShareQr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,6 +424,7 @@ pub enum ActiveOverlay {
     Analytics,
     Calendar,
     Remote,
+    Share,
     Cast,
     Proxy,
     Download,
@@ -425,6 +432,23 @@ pub enum ActiveOverlay {
     Update,
     ConfirmQuit,
     ModePicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareModalHit {
+    SelectChoice(crate::services::share::ShareUrlChoice),
+    CopyActive,
+    OpenBrowser,
+    Close,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ShareModalState {
+    pub payload: Option<crate::services::share::SharePayload>,
+    pub active_choice: crate::services::share::ShareUrlChoice,
+    pub qr_lines: Vec<String>,
+    pub return_overlay: Option<ActiveOverlay>,
+    pub hitboxes: Vec<(Rect, ShareModalHit)>,
 }
 
 /// Active view tab inside the Proxy & Tunnel modal (`Quick` for casual 1-click, `Manual` for pro).
@@ -1570,6 +1594,9 @@ pub enum TerminalVideoMenuAction {
     SizePreset(u16),
     Shrink,
     Grow,
+    CopyLink,
+    CopyLinkAtTime,
+    ShareQr,
     Close,
 }
 
@@ -2365,6 +2392,7 @@ pub struct AppState {
     pub calendar_last_click: Option<(usize, Instant)>,
 
     pub remote_handle: Option<RemoteServerHandle>,
+    pub share_modal: ShareModalState,
     pub mpris_handle: Option<crate::services::mpris::MprisHandle>,
     /// Session-latched fallback tier for Wayland compositors hitting `CM Surface already exists`
     /// or early `VK_ERROR_SURFACE_LOST_KHR` (`Standard` -> `SafeColorSurface` -> `OpenGlFallback`).
@@ -2381,6 +2409,11 @@ pub struct AppState {
     pub update_modal_scroll: u16,
     pub update_modal_tab_hitboxes: [Option<Rect>; 2],
     pub update_modal_close_hitbox: Option<Rect>,
+    /// Active showcase preview slide index (`0..UPDATE_MODAL_PREVIEW_COUNT`) in the Update Modal's Update Info tab.
+    pub update_modal_preview_idx: usize,
+    /// Clickable gallery pager hitboxes: `[Prev, Slide 1, ..., Slide N, Next]`.
+    pub update_modal_preview_hitboxes:
+        [Option<Rect>; crate::ui::update_modal::UPDATE_MODAL_PREVIEW_HITBOX_COUNT],
     pub update_modal_cleanup_copy_hitbox: Option<Rect>,
     pub update_modal_cleanup_copied_at: Option<Instant>,
     pub settings_hitboxes: Vec<(Rect, SettingsHit)>,
@@ -2677,6 +2710,7 @@ impl AppState {
             calendar_last_click: None,
 
             remote_handle: None,
+            share_modal: ShareModalState::default(),
             mpris_handle: None,
             wayland_compat_tier: crate::api::player::WaylandCompatTier::Standard,
             cast_devices: Vec::new(),
@@ -2691,6 +2725,9 @@ impl AppState {
             update_modal_scroll: 0,
             update_modal_tab_hitboxes: [None, None],
             update_modal_close_hitbox: None,
+            update_modal_preview_idx: 0,
+            update_modal_preview_hitboxes:
+                [None; crate::ui::update_modal::UPDATE_MODAL_PREVIEW_HITBOX_COUNT],
             update_modal_cleanup_copy_hitbox: None,
             update_modal_cleanup_copied_at: None,
             settings_hitboxes: Vec::new(),
@@ -2780,6 +2817,7 @@ impl AppState {
         self.update_modal_phase = Some(UpdateModalPhase::Available { info });
         self.update_modal_tab = 0;
         self.update_modal_scroll = 0;
+        self.update_modal_preview_idx = 0;
         self.overlay = ActiveOverlay::Update;
         self.kitty_flush_needed = true;
     }
@@ -2854,6 +2892,97 @@ impl AppState {
         });
     }
 
+    /// Best known playback/progress timestamp (seconds) for a YouTube video (live mpv -> progress_map -> CW).
+    pub fn video_share_timestamp_secs(&self, video_id: &str) -> Option<u64> {
+        let clean = video_id.trim().trim_start_matches("RD");
+        if self
+            .active_playback_video_id
+            .as_deref()
+            .is_some_and(|id| id.trim().trim_start_matches("RD") == clean)
+            && self.active_playback_pos >= crate::services::share::MIN_SHARE_TIMESTAMP_SECS as f64
+        {
+            return Some(self.active_playback_pos.floor() as u64);
+        }
+        if let Some(&(pos, _)) = self
+            .progress_map
+            .get(video_id)
+            .or_else(|| self.progress_map.get(clean))
+        {
+            if pos >= crate::services::share::MIN_SHARE_TIMESTAMP_SECS as f64 {
+                return Some(pos.floor() as u64);
+            }
+        }
+        if let Some(meta) = self.continue_watching_meta.get(clean) {
+            if meta.last_pos_secs >= crate::services::share::MIN_SHARE_TIMESTAMP_SECS as f64 {
+                return Some(meta.last_pos_secs.floor() as u64);
+            }
+        }
+        None
+    }
+
+    /// Best known live playback timestamp (seconds) for a YouTube Music track when it is currently playing.
+    pub fn music_share_timestamp_secs(&self, video_id: &str) -> Option<u64> {
+        let clean = video_id.trim().trim_start_matches("RD");
+        if self
+            .active_playback_video_id
+            .as_deref()
+            .is_some_and(|id| id.trim().trim_start_matches("RD") == clean)
+            && self.active_playback_pos >= crate::services::share::MIN_SHARE_TIMESTAMP_SECS as f64
+        {
+            return Some(self.active_playback_pos.floor() as u64);
+        }
+        None
+    }
+
+    /// Open the Share & QR Code modal for `payload`, preserving any parent overlay (e.g. `MusicAlbum` or `Search`).
+    pub fn open_share_modal(
+        &mut self,
+        payload: crate::services::share::SharePayload,
+        initial_choice: crate::services::share::ShareUrlChoice,
+    ) {
+        let return_overlay = if self.overlay == ActiveOverlay::Share {
+            self.share_modal.return_overlay
+        } else if self.overlay != ActiveOverlay::None {
+            Some(self.overlay)
+        } else {
+            None
+        };
+        let url = payload.url_for(initial_choice).to_string();
+        let qr_lines = crate::services::remote::generate_terminal_qr(&url);
+        self.share_modal = ShareModalState {
+            payload: Some(payload),
+            active_choice: initial_choice,
+            qr_lines,
+            return_overlay,
+            hitboxes: Vec::new(),
+        };
+        self.context_menu = None;
+        self.music_context_menu = None;
+        self.terminal_video.context_menu = None;
+        self.overlay = ActiveOverlay::Share;
+        self.kitty_flush_needed = true;
+    }
+
+    /// Switch the active URL format inside the Share modal and regenerate its QR code immediately.
+    pub fn set_share_modal_choice(&mut self, choice: crate::services::share::ShareUrlChoice) {
+        if let Some(ref payload) = self.share_modal.payload {
+            self.share_modal.active_choice = choice;
+            let url = payload.url_for(choice);
+            self.share_modal.qr_lines = crate::services::remote::generate_terminal_qr(url);
+        }
+    }
+
+    /// Close the Share & QR Code modal and restore any parent overlay cleanly.
+    pub fn close_share_modal(&mut self) {
+        let ret = self
+            .share_modal
+            .return_overlay
+            .take()
+            .unwrap_or(ActiveOverlay::None);
+        self.overlay = ret;
+        self.kitty_flush_needed = true;
+    }
+
     pub fn purge_hidden_videos(&mut self) {
         let dismissed = self.dismissed_video_ids.clone();
         let muted = self.muted_channel_keys.clone();
@@ -2921,6 +3050,7 @@ impl AppState {
         });
         self.update_modal_tab = 0;
         self.update_modal_scroll = 0;
+        self.update_modal_preview_idx = 0;
         self.overlay = ActiveOverlay::Update;
         self.kitty_flush_needed = true;
     }
@@ -2974,6 +3104,7 @@ impl AppState {
                     | ActiveOverlay::Download
                     | ActiveOverlay::Cast
                     | ActiveOverlay::Remote
+                    | ActiveOverlay::Share
             )
             || (self.overlay == ActiveOverlay::Update
                 && matches!(
@@ -4717,6 +4848,7 @@ pub enum DetailHit {
     VoteDislike,
     PinQueue,
     WatchLater,
+    Share,
     Download,
     OpenChannel(VideoItem),
     ToggleSubscribe(VideoItem),
@@ -5592,6 +5724,11 @@ pub fn active_modal_rect_for(
             ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 60, 90, 22, 34),
             ModalProportion::Classic => centered_rect(64, 78, frame_area),
         }),
+        ActiveOverlay::Share => Some(match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 82, 24, 32),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 94, 24, 36),
+            ModalProportion::Classic => centered_rect(68, 82, frame_area),
+        }),
         ActiveOverlay::Cast => Some(match proportion {
             ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 84, 16, 22),
             ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 96, 16, 26),
@@ -5873,6 +6010,7 @@ mod tests {
         for (overlay, fit_dims, bal_dims) in [
             (ActiveOverlay::Cast, (84, 22), (96, 26)),
             (ActiveOverlay::Remote, (78, 30), (90, 34)),
+            (ActiveOverlay::Share, (82, 32), (94, 36)),
             (ActiveOverlay::Filter, (86, 20), (96, 22)),
             (ActiveOverlay::PlaylistPicker, (86, 24), (98, 28)),
             (ActiveOverlay::MusicSettings, (104, 25), (116, 29)),

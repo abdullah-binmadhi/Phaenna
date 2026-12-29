@@ -125,6 +125,9 @@ pub fn terminal_video_menu_items(
     }
     items.push(("   Shrink (-10%)", TerminalVideoMenuAction::Shrink));
     items.push(("   Grow (+10%)", TerminalVideoMenuAction::Grow));
+    items.push(("⎘  Copy Video Link", TerminalVideoMenuAction::CopyLink));
+    items.push(("⏱  Copy Link at Current Time", TerminalVideoMenuAction::CopyLinkAtTime));
+    items.push(("⊞  Share / QR Code...", TerminalVideoMenuAction::ShareQr));
     items.push(("✕  Close Video Box", TerminalVideoMenuAction::Close));
     items
 }

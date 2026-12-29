@@ -954,6 +954,40 @@ pub async fn handle_karaoke_key(
             state.overlay = crate::state::ActiveOverlay::MusicEq;
             state.kitty_flush_needed = true;
         }
+        KeyCode::Char('Y') => {
+            let entry_opt = state
+                .music
+                .karaoke
+                .items
+                .get(state.music.karaoke.cursor)
+                .or_else(|| {
+                    state.music.karaoke.active_item_id.and_then(|aid| {
+                        state
+                            .music
+                            .karaoke
+                            .items
+                            .iter()
+                            .find(|it| it.id == aid)
+                    })
+                })
+                .cloned();
+            if let Some(entry) = entry_opt {
+                let ts = state.music_share_timestamp_secs(&entry.video_id);
+                if let Some(payload) =
+                    crate::services::share::share_payload_for_karaoke_entry(&entry, ts)
+                {
+                    let method =
+                        crate::services::platform::copy_text_to_clipboard(&payload.primary_url);
+                    state.show_toast(crate::services::share::format_copy_toast(
+                        payload.kind.primary_label(),
+                        &payload.primary_url,
+                        method,
+                    ));
+                }
+            } else {
+                state.show_toast("No Karaoke track selected to copy");
+            }
+        }
         KeyCode::Tab => {
             if state.music.karaoke.fullscreen
                 || state.music.karaoke.stage_focus
