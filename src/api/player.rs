@@ -8,6 +8,7 @@ use crate::config::{
     EQ_BAND_FREQS_HZ,
 };
 use crate::error::{AppError, Result};
+use crate::services::playback_recovery::RenderProfile;
 use crate::services::shaders::{
     mpv_mastering_flags_with_manual, prepare_video_shaders_with_mastering, VideoMasteringProfile,
 };
@@ -2588,6 +2589,7 @@ end
 -- Evaluate cadence lock using stable container-fps (never noisy estimated-vf-fps)
 -- so video-sync never flips mid-playback and resets the A/V clock.
 local function sync_motion_cadence()
+    if mp.get_opt("phaenna_recovery") == "1" then return end
     if gov_mode == "off" or perf_mode == "ECO" then return end
     local minimized = mp.get_property_bool("window-minimized", false)
     if motion_mode == "off" then
@@ -2625,6 +2627,7 @@ local function sync_motion_cadence()
 end
 
 local function governor_tick()
+    if mp.get_opt("phaenna_recovery") == "1" then return end
     local vw = mp.get_property_number("width", 0) or 0
     local vh = mp.get_property_number("height", 0) or 0
     local fps = mp.get_property_number("container-fps", 0) or 0
@@ -5625,7 +5628,7 @@ pub fn sw_decode_queue_limits(ram_gb: Option<u32>) -> (&'static str, u32) {
     }
 }
 
-fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
+fn shared_mpv_kv_flags(opts: &PlayOptions, profile: RenderProfile) -> Vec<String> {
     let use_live_pipeline = opts.is_live && opts.live_mode != LiveStreamMode::Off;
     let mut eff_master = if opts.performance_mode == PerformanceMode::Manual {
         opts.manual_mastering
@@ -6105,7 +6108,11 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
         }
     }
 
-    let allow_shaders = !opts.audio_headless
+    if profile != RenderProfile::Normal {
+        script_opt_parts.push("phaenna_recovery=1".to_string());
+    }
+    let allow_shaders = profile == RenderProfile::Normal
+        && !opts.audio_headless
         && !is_terminal_box
         && opts.performance_mode != PerformanceMode::Swift
         && (!use_live_pipeline || opts.live_mode == LiveStreamMode::SmoothDvr);
@@ -6329,6 +6336,41 @@ fn shared_mpv_kv_flags(opts: &PlayOptions) -> Vec<String> {
         }
     }
 
+    if profile != RenderProfile::Normal {
+        flags.push("glsl-shaders-clr".into());
+        if caps.has_shader_opts_clear {
+            flags.push("glsl-shader-opts-clr".into());
+        }
+    }
+    if let RenderProfile::Independent(output) = profile {
+        flags.retain(|flag| {
+            let key = flag.split('=').next().unwrap_or_default();
+            !matches!(
+                key,
+                "vo" | "gpu-api"
+                    | "hwdec"
+                    | "video-sync"
+                    | "video-sync-max-video-change"
+                    | "interpolation"
+                    | "interpolation-threshold"
+                    | "tscale"
+                    | "swapchain-depth"
+                    | "wayland-content-type"
+                    | "target-colorspace-hint"
+                    | "sharpen"
+            )
+        });
+        flags.push(format!("vo={}", output.vo()));
+        if output.uses_gpu() {
+            flags.push("gpu-api=opengl".into());
+            if caps.has_target_colorspace_hint {
+                flags.push("target-colorspace-hint=no".into());
+            }
+        }
+        flags.push("hwdec=no".into());
+        flags.push("video-sync=audio".into());
+        flags.push("interpolation=no".into());
+    }
     flags
 }
 
@@ -6347,8 +6389,13 @@ fn resolved_mpv_target(opts: &PlayOptions) -> String {
         .unwrap_or_else(|| youtube_watch_url(&opts.video_id))
 }
 
-/// Build arguments for standalone `mpv` (pure function for unit testing).
-pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
+#[cfg(test)]
+fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
+    build_profile_args(opts, RenderProfile::Normal)
+}
+
+/// Build once per child. This also materializes the scripts and any active shaders.
+pub fn build_profile_args(opts: &PlayOptions, profile: RenderProfile) -> Vec<String> {
     let mut args = if opts.audio_headless {
         vec![
             "--idle=yes".to_string(),
@@ -6360,7 +6407,8 @@ pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
             "--no-input-terminal".to_string(),
             "--really-quiet".to_string(),
         ]
-    } else if opts.wayland_compat_tier >= WaylandCompatTier::SafeColorSurface
+    } else if matches!(profile, RenderProfile::Independent(_))
+        || opts.wayland_compat_tier >= WaylandCompatTier::SafeColorSurface
         || opts.gpu_backend == GpuBackendPreference::SafeWayland
     {
         // Fallback for Wayland compositors (e.g. Hyprland + mpv 0.42 + Vulkan)
@@ -6373,7 +6421,7 @@ pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
     if let Some(ref sock) = opts.ipc_socket {
         args.push(format!("--input-ipc-server={}", sock));
     }
-    for kv in shared_mpv_kv_flags(opts) {
+    for kv in shared_mpv_kv_flags(opts, profile) {
         args.push(format!("--{kv}"));
     }
     if let Some(ref log_path) = opts.log_file {
@@ -6390,14 +6438,13 @@ pub fn build_mpv_args(opts: &PlayOptions) -> Vec<String> {
 }
 
 /// Launch `mpv` asynchronously in the background without blocking the TUI event loop.
-pub fn spawn_player(opts: &PlayOptions) -> Result<Option<Child>> {
+pub fn spawn_player(opts: &PlayOptions, args: &[String]) -> Result<Child> {
     let bin = find_mpv_binary().ok_or_else(|| {
         AppError::Player(
             "mpv not found in PATH. Install mpv (e.g. brew/winget/pacman/apt) to launch streams."
                 .to_string(),
         )
     })?;
-    let args = build_mpv_args(opts);
     let mut cmd = Command::new(bin);
     if opts.local_file.is_none() {
         if let Some(ref http_proxy) = opts.http_proxy {
@@ -6416,7 +6463,7 @@ pub fn spawn_player(opts: &PlayOptions) -> Result<Option<Child>> {
             }
         }
     }
-    cmd.args(&args)
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -6427,7 +6474,7 @@ pub fn spawn_player(opts: &PlayOptions) -> Result<Option<Child>> {
     let child = cmd
         .spawn()
         .map_err(|e| AppError::Player(format!("Failed to launch mpv: {}", e)))?;
-    Ok(Some(child))
+    Ok(child)
 }
 
 /// Extract a missing shared library name from Linux `ld.so` or macOS `dyld` errors.
@@ -6575,14 +6622,17 @@ pub fn ipc_socket_path(video_id: &str, session_id: u64) -> String {
     #[cfg(not(windows))]
     {
         std::env::temp_dir()
-            .join(format!("phaenna-{}-{}.sock", video_id, session_id))
+            .join(format!(
+                "phaenna-{}-{video_id}-{session_id}.sock",
+                std::process::id()
+            ))
             .to_string_lossy()
             .into_owned()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -7816,9 +7866,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_wayland_color_surface_fallback_and_detection() {
-        let mut opts = PlayOptions {
+    pub(crate) fn wayland_opts() -> PlayOptions {
+        PlayOptions {
             video_id: "dQw4w9WgXcQ".to_string(),
             title: "Wayland Test".to_string(),
             local_file: None,
@@ -7871,8 +7920,12 @@ mod tests {
             no_proxy: None,
             log_file: None,
             debug_logging: false,
-        };
+        }
+    }
 
+    #[test]
+    fn test_wayland_color_surface_fallback_and_detection() {
+        let mut opts = wayland_opts();
         let imm_args = build_mpv_args(&opts);
         assert!(imm_args.iter().any(|a| a == "--force-window=immediate"));
         assert!(!imm_args.iter().any(|a| a == "--force-window=yes"));

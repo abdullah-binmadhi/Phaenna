@@ -2329,6 +2329,8 @@ pub struct AppState {
     pub active_playback_dur: f64,
     pub active_playback_synced_at: Option<Instant>,
     pub active_session_id: u64,
+    pub playback_observation: std::sync::Arc<crate::services::playback_recovery::Observation>,
+    pub recovered_profile: Option<crate::services::playback_recovery::ProfileKey>,
     pub sponsor_skips_session: u32,
     pub live_playback: LivePlaybackControlState,
     pub stream_ladder_cache: HashMap<String, ResolvedStreamLadder>,
@@ -2643,6 +2645,8 @@ impl AppState {
             active_playback_dur: 0.0,
             active_playback_synced_at: None,
             active_session_id: 0,
+            playback_observation: Default::default(),
+            recovered_profile: None,
             sponsor_skips_session: 0,
             live_playback: init_live_playback,
             stream_ladder_cache: HashMap::new(),
@@ -3141,6 +3145,14 @@ impl AppState {
     }
 
     pub fn send_player_cmd(&self, cmd: PlayerCommand) -> bool {
+        if matches!(
+            cmd,
+            PlayerCommand::Stop
+                | PlayerCommand::HotSwitchStream { .. }
+                | PlayerCommand::SwitchAudioTrack { .. }
+        ) {
+            self.playback_observation.cancel();
+        }
         if let Some(ref tx) = self.live_playback.cmd_tx {
             tx.send(cmd).is_ok()
         } else {

@@ -156,7 +156,12 @@ impl DeviceProfile {
 pub struct PlayerCapabilities {
     pub binary_name: String,
     pub version_str: String,
+    pub libplacebo_version: Option<String>,
     pub has_gpu_next: bool,
+    pub has_gpu: bool,
+    pub has_wlshm: bool,
+    pub has_shader_clear: bool,
+    pub has_shader_opts_clear: bool,
     pub has_shader_opts: bool,
     pub has_perceptual_gamut: bool,
     pub has_hdr_contrast_recovery: bool,
@@ -181,7 +186,12 @@ impl PlayerCapabilities {
         Self {
             binary_name: "mpv".to_string(),
             version_str: "unknown".to_string(),
+            libplacebo_version: None,
             has_gpu_next: false,
+            has_gpu: false,
+            has_wlshm: false,
+            has_shader_clear: false,
+            has_shader_opts_clear: false,
             has_shader_opts: false,
             has_perceptual_gamut: false,
             has_hdr_contrast_recovery: false,
@@ -592,10 +602,26 @@ pub fn parse_mpv_capabilities(
         })
     };
 
+    let has_vo = |name| {
+        vo_help
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(name))
+    };
     PlayerCapabilities {
         binary_name: binary_name.to_string(),
         version_str,
-        has_gpu_next: has_word(vo_help, "gpu-next"),
+        libplacebo_version: version_out.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("libplacebo version:")?
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+        }),
+        has_gpu_next: has_vo("gpu-next"),
+        has_gpu: has_vo("gpu"),
+        has_wlshm: has_vo("wlshm"),
+        has_shader_clear: has_opt("--glsl-shaders-clr"),
+        has_shader_opts_clear: has_opt("--glsl-shader-opts-clr"),
         has_shader_opts: has_opt("--glsl-shader-opts"),
         has_perceptual_gamut: has_opt("--gamut-mapping-mode"),
         has_hdr_contrast_recovery: has_opt("--hdr-contrast-recovery"),

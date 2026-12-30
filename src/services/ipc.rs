@@ -14,6 +14,7 @@ use crate::config::{
 use crate::db;
 use crate::messages::AppMessage;
 use crate::services::auth::GoogleAccountSession;
+use crate::services::playback_recovery::{Observation, ProfileKey, RenderProfile, VideoProgress};
 use crate::services::shaders::{
     prepare_video_shaders_with_mastering, ssim_downscaler_active_for, VideoMasteringProfile,
 };
@@ -23,6 +24,7 @@ use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::path::Path;
+use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{
@@ -62,6 +64,11 @@ async fn connect_ipc(sock_path: &str) -> Option<IpcStream> {
 }
 
 pub struct IpcMonitorConfig {
+    pub observation: Arc<Observation>,
+    pub startup_deadline: Option<tokio::time::Instant>,
+    pub profile: RenderProfile,
+    pub recovery_key: Option<ProfileKey>,
+    pub tracking_session: Arc<tokio::sync::OnceCell<Option<YouTubeWatchSession>>>,
     pub session_id: u64,
     pub video_id: String,
     pub channel_id: Option<String>,
@@ -1272,11 +1279,36 @@ fn parse_end_file_reason(line: &str) -> Option<String> {
     )
 }
 
-pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
+fn allowed_in_profile(profile: RenderProfile, cmd: &PlayerCommand) -> bool {
+    if profile == RenderProfile::Normal {
+        return true;
+    }
+    !matches!(
+        cmd,
+        PlayerCommand::SetShaderMode(..)
+            | PlayerCommand::SetPerformanceMode(..)
+            | PlayerCommand::ApplyManualMastering(..)
+            | PlayerCommand::SetFusedSharpness(..)
+    ) && !(matches!(profile, RenderProfile::Independent(_))
+        && matches!(
+            cmd,
+            PlayerCommand::SetDecodeRecipe(..) | PlayerCommand::SetMotionMode(..)
+        ))
+}
+
+pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig, mut retry: oneshot::Receiver<bool>) {
     tokio::spawn(async move {
         let mut stream = None;
         for _ in 0..45 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::select! {
+                result = &mut retry => {
+                    if !result.unwrap_or(false) {
+                        let _ = config.tx.send(AppMessage::PlaybackDone(config.session_id)).await;
+                    }
+                    return;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
             if let Some(s) = connect_ipc(&config.sock_path).await {
                 stream = Some(s);
                 break;
@@ -1284,6 +1316,11 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
         }
 
         let Some(s) = stream else {
+            if let Some(deadline) = config.startup_deadline {
+                if matches!(tokio::time::timeout_at(deadline, retry).await, Ok(Ok(true))) {
+                    return;
+                }
+            }
             let _ = config.tx.send(AppMessage::PlaybackDone(config.session_id)).await;
             return;
         };
@@ -1298,7 +1335,7 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
             })
             .await;
 
-        let observe_props = [
+        let mut observe_props = vec![
             (1, "time-pos"),
             (2, "duration"),
             (3, "pause"),
@@ -1348,6 +1385,9 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
             (47, "ab-loop-b"),
             (48, "seekable"),
         ];
+        if config.startup_deadline.is_some() {
+            observe_props.extend([(49, "video-out-params"), (50, "seeking")]);
+        }
         for (id, prop) in observe_props {
             let msg = format!("{{\"command\":[\"observe_property\",{id},\"{prop}\"]}}\n");
             let _ = writer.write_all(msg.as_bytes()).await;
@@ -1405,6 +1445,8 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
         }
 
         let mut lines = BufReader::new(reader).lines();
+        let mut progress = VideoProgress::default();
+        let mut recovery_key = config.recovery_key.clone();
         let mut last_pos = config.initial_pos_secs;
         let mut prev_pos = config.initial_pos_secs;
         let mut last_dur = config.duration_hint_secs;
@@ -1441,10 +1483,16 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
             let y_vid = config.video_id.clone();
             let y_init_pos = config.initial_pos_secs;
             let y_dur_hint = (config.duration_hint_secs > 0.0).then_some(config.duration_hint_secs);
+            let tracking_session = config.tracking_session.clone();
             tokio::spawn(async move {
-                let res =
-                    YouTubeWatchSession::start(yt_client, yt_sess, &y_vid, y_init_pos, y_dur_hint)
-                        .await;
+                let res = tracking_session
+                    .get_or_init(|| {
+                        YouTubeWatchSession::start(
+                            yt_client, yt_sess, &y_vid, y_init_pos, y_dur_hint,
+                        )
+                    })
+                    .await
+                    .clone();
                 let _ = y_tx.send(res);
             });
             yt_watch_rx = Some(y_rx);
@@ -1552,6 +1600,9 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                             }
                         }
                         Some(cmd) => {
+                            if !allowed_in_profile(config.profile, &cmd) {
+                                continue;
+                            }
                             if matches!(cmd, PlayerCommand::HotSwitchStream { .. }) {
                                 pending_reset_start = true;
                                 file_loaded = false;
@@ -1585,7 +1636,25 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                         break;
                     };
 
+                    if line.contains("video-out-params") || line.contains("\"seeking\"") {
+                        if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                            match value["name"].as_str() {
+                                Some("video-out-params") => {
+                                    progress.configured = value["data"]["w"].as_u64().is_some_and(|w| w > 0);
+                                    progress.reset();
+                                }
+                                Some("seeking") => {
+                                    progress.seeking = value["data"].as_bool().unwrap_or(false);
+                                    progress.reset();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if let Some(reason) = parse_end_file_reason(&line) {
+                        if matches!(reason.as_str(), "quit" | "stop" | "eof") {
+                            config.observation.ended.store(true, Ordering::Release);
+                        }
                         file_loaded = false;
                         is_seekable = false;
                         last_dur = 0.0;
@@ -1784,6 +1853,17 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                 }
                             }
                             "time-pos" => {
+                                let advancing = progress.sample(std::time::Instant::now(), val, tracker.is_paused, tracker.current_speed);
+                                if advancing.as_secs() >= 3 {
+                                    config.observation.sustained.store(true, Ordering::Release);
+                                }
+                                if advancing.as_secs() >= 10 {
+                                    if let Some(key) = recovery_key.take() {
+                                        let _ = config.tx.send(AppMessage::PlaybackRecovered {
+                                            session_id: config.session_id, key,
+                                        }).await;
+                                    }
+                                }
                                 if !tracker.is_paused && prev_pos > 0.0 {
                                     let dt = val - prev_pos;
                                     if dt > 0.0 && dt <= 6.0 {
@@ -1802,6 +1882,7 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                         &skip_segments,
                                         &skipped_uuids,
                                     ) {
+                                        progress.reset();
                                         skipped_uuids.insert(seg.uuid.clone());
                                         let target_end = if last_dur > 2.5 {
                                             seg.end_time.min(last_dur - 2.0)
@@ -1880,6 +1961,7 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
                                     let _ = config
                                         .tx
                                         .send(AppMessage::PlaybackProgressUpdated {
+                                            session_id: config.session_id,
                                             video_id: config.video_id.clone(),
                                             pos: last_pos,
                                             duration: last_dur,
@@ -1912,7 +1994,10 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
 
                     if let Some(ev) = parse_live_ipc_event(&line) {
                         match ev {
-                            LiveIpcEvent::Paused(p) => tracker.is_paused = p,
+                            LiveIpcEvent::Paused(p) => {
+                                progress.reset();
+                                tracker.is_paused = p;
+                            }
                             LiveIpcEvent::Speed(s) => tracker.current_speed = s.clamp(0.25, 4.0),
                             _ => {}
                         }
@@ -1942,6 +2027,23 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
             }
         }
 
+        config.observation.disconnected.notify_one();
+        // Let the child watcher consume the last end-file event before committing
+        // final progress or clearing UI state for a failed startup.
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&config.sock_path);
+        let deadline = config
+            .startup_deadline
+            .filter(|_| {
+                !config.observation.ended.load(Ordering::Acquire)
+                    && !config.observation.cancelled()
+                    && !config.observation.sustained.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
+        if matches!(tokio::time::timeout_at(deadline, retry).await, Ok(Ok(true))) {
+            return;
+        }
+
         // Persist final position and session telemetry when mpv closes
         let completed_at_exit = marked_watched
             || (!config.is_live
@@ -1966,9 +2068,6 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
             .flush(&config, last_pos, last_dur, completed_at_exit)
             .await;
 
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&config.sock_path);
-
         let _ = config.tx.send(AppMessage::PlaybackDone(config.session_id)).await;
     });
 }
@@ -1976,6 +2075,28 @@ pub fn spawn_mpv_ipc_monitor(config: IpcMonitorConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_prevents_ipc_from_restoring_render_options() {
+        use crate::services::playback_recovery::Output;
+        let shaders = PlayerCommand::SetShaderMode(
+            VideoShaderMode::Balanced,
+            VideoMasteringProfile::StandardHd,
+            PerformanceMode::Balanced,
+        );
+        let decode = PlayerCommand::SetDecodeRecipe(crate::config::HwdecMode::FullGpu);
+        assert!(allowed_in_profile(RenderProfile::Normal, &shaders));
+        assert!(!allowed_in_profile(RenderProfile::ShaderFree, &shaders));
+        assert!(allowed_in_profile(RenderProfile::ShaderFree, &decode));
+        let legacy = RenderProfile::Independent(Output::OpenGl);
+        assert!(!allowed_in_profile(legacy, &decode));
+        assert!(!allowed_in_profile(
+            legacy,
+            &PlayerCommand::SetMotionMode(MotionMode::Smooth120Hz)
+        ));
+        assert!(allowed_in_profile(legacy, &PlayerCommand::TogglePause));
+        assert!(allowed_in_profile(legacy, &PlayerCommand::Stop));
+    }
 
     #[test]
     fn test_ipc_property_parse_skip_and_completion() {

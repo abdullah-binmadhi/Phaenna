@@ -194,6 +194,7 @@ pub struct LastSeenBuild {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[FIXED] v2.9.3 — On Linux Wayland, Phaenna now retries a video without shaders if mpv crashes while loading them. Your saved settings stay the same.",
     "[NEW] v2.9.2 — Copy Link & Share QR Code: Share any video, Short, or channel in one keypress or right-click. Press [y] to copy a clean link, or press [Y] to show a QR code you can scan with your phone and switch between Short, Full, or Channel links. How to use: Press [y] / [Y] anywhere, right-click a video, or click [Share y] in Video Details.",
     "[NEW] v2.9.2 — Share Exact Moments & Chapters: Send friends straight to the best part. Videos you are watching or resuming offer a Copy Link at Current Time option, and pressing [y] on any chapter copies that exact timestamp. How to use: Right-click a playing or Continue Watching video, or press [y] / [Y] in Chapters.",
     "[NEW] v2.9.2 — YouTube Music & Karaoke Sharing: Share any song, album, playlist, or artist from YouTube Music or Karaoke—with both a YouTube Music link and a regular YouTube link for friends who don't use YouTube Music. How to use: Press [Y] on any track or album, or right-click for Copy YouTube Link & QR Code.",
@@ -1766,12 +1767,22 @@ Automated build for commit `abcdef1`: chore: release";
             ]
         );
 
-        // Verify fresh v2.9.2 release notes (zero backticks) and community shoutouts.
+        // Verify the fix and retained sharing notes (zero backticks) and community shoutouts.
         let current_notes = default_current_release_notes();
-        assert_eq!(current_notes.len(), 3);
-        assert!(current_notes[0].contains("v2.9.2") && current_notes[0].contains("Copy Link & Share QR Code"));
-        assert!(current_notes[1].contains("v2.9.2") && current_notes[1].contains("Share Exact Moments & Chapters"));
-        assert!(current_notes[2].contains("v2.9.2") && current_notes[2].contains("YouTube Music & Karaoke Sharing"));
+        assert_eq!(current_notes.len(), 4);
+        assert!(current_notes[0].starts_with("[FIXED] v2.9.3") && current_notes[0].contains("mpv"));
+        assert!(
+            current_notes[1].contains("v2.9.2")
+                && current_notes[1].contains("Copy Link & Share QR Code")
+        );
+        assert!(
+            current_notes[2].contains("v2.9.2")
+                && current_notes[2].contains("Share Exact Moments & Chapters")
+        );
+        assert!(
+            current_notes[3].contains("v2.9.2")
+                && current_notes[3].contains("YouTube Music & Karaoke Sharing")
+        );
         for note in &current_notes {
             assert!(!note.contains('`'), "Release note should not contain raw backticks: {note}");
         }

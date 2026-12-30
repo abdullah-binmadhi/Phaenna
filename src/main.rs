@@ -84,6 +84,9 @@ use crate::services::ipc::{
     build_overlay_chat_payload, overlay_comment_json_value, overlay_replies_json_value,
     spawn_mpv_ipc_monitor, IpcMonitorConfig, LiveIpcEvent, PlayerCommand,
 };
+use crate::services::playback_recovery::{
+    self as recovery, Attempts, Policy, ProfileKey, RenderProfile, Retry,
+};
 use crate::services::remote::start_remote_server;
 use crate::services::shaders::{
     cleanup_legacy_shader_files, download_shader_pack, shader_pack_installed, VideoMasteringProfile,
@@ -579,6 +582,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let db_path = Config::db_path()?;
     let pool = db::init(&db_path.to_string_lossy()).await?;
     if cli.clear_cache {
+        recovery::cache::clear();
         let _ = sqlx::query("DELETE FROM feed_entries").execute(&pool).await;
         let _ = sqlx::query("DELETE FROM sync_meta").execute(&pool).await;
         let _ = sqlx::query("UPDATE videos SET thumb_blob = NULL").execute(&pool).await;
@@ -3465,72 +3469,61 @@ async fn handle_app_message(
             state.login_ui.error_banner = Some(err.clone());
             state.show_toast(format!("✕ Auth error: {err}"));
         }
-        AppMessage::DirectStreamPlaybackFailed {
-            video,
-            start_pos,
+        AppMessage::PlaybackRetry {
             session_id,
+            mut request,
+            retry,
         } => {
-            let clean = video.clean_id().to_string();
-            state.stream_ladder_cache.remove(&video.id);
-            state.stream_ladder_cache.remove(&clean);
-            if state.active_session_id == session_id {
-                state.show_toast("Direct stream rejected — retrying via yt-dlp...");
-                start_nonblocking_playback(&video, start_pos, state, pool, tx, client).await;
+            if state.active_session_id != session_id || state.should_quit {
+                return;
+            }
+            if state.playback_observation.cancelled() {
+                finish_playback(session_id, state, pool, client).await;
+                return;
+            }
+            let note = match retry {
+                Retry::Surface(tier) => {
+                    state.wayland_compat_tier = tier;
+                    "Wayland surface lost — retrying with safer window settings"
+                }
+                Retry::Source => {
+                    state.stream_ladder_cache.remove(&request.video.id);
+                    state.stream_ladder_cache.remove(request.video.clean_id());
+                    "Direct stream rejected — retrying via yt-dlp"
+                }
+                Retry::Renderer(RenderProfile::ShaderFree) => {
+                    "Renderer failed — retrying without shaders"
+                }
+                Retry::Renderer(_) => {
+                    state.recovered_profile = None;
+                    recovery::cache::clear();
+                    "Renderer failed again — switching video output"
+                }
+            };
+            if request.attempts.retries == 0 {
+                state.show_toast(note);
+            }
+            request.attempts.advance(&mut request.opts, retry);
+            services::diagnostics::record_playback_fallback(session_id, &format!("{retry:?}"));
+            launch_attempt(request, state, pool, tx, client).await;
+        }
+        AppMessage::PlaybackRecovered { session_id, key } => {
+            if state.active_session_id == session_id && !state.playback_observation.cancelled() {
+                recovery::cache::record(&key, now_unix());
+                state.recovered_profile = Some(key);
             }
         }
-        AppMessage::WaylandSurfaceCrashFallback {
-            video,
-            start_pos,
-            force_from_start,
+        AppMessage::PlaybackFailure {
             session_id,
-            next_tier,
-            hard_protocol_error,
+            message,
+            reset_recovery,
         } => {
-            // If playback was visibly running for >= 3s and there was no hard Wayland protocol
-            // error, treat the exit as a normal user quit rather than re-opening the window.
-            let played_smoothly = !hard_protocol_error
-                && state.active_playback_pos >= 3.0
-                && start_pos.is_none_or(|sp| state.active_playback_pos >= sp + 3.0);
-            if state.active_session_id == session_id
-                && next_tier > state.wayland_compat_tier
-                && !played_smoothly
-            {
-                let prev_tier = state.wayland_compat_tier;
-                state.wayland_compat_tier = next_tier;
-                let transition = format!("{}->{}", prev_tier.label(), next_tier.label());
-                services::diagnostics::record_playback_fallback(&transition);
-                services::diagnostics::log_warn(
-                    "MPV",
-                    &format!(
-                        "Wayland color-surface conflict detected — escalating session tier {} -> {}",
-                        prev_tier.label(),
-                        next_tier.label()
-                    ),
-                );
-                let toast_msg = match next_tier {
-                    api::player::WaylandCompatTier::SafeColorSurface => {
-                        "Wayland color-surface conflict — retrying with safe window & colorspace mode"
-                    }
-                    api::player::WaylandCompatTier::OpenGlFallback => {
-                        "Wayland Vulkan surface lost — retrying with OpenGL backend"
-                    }
-                    api::player::WaylandCompatTier::Standard => {
-                        "Wayland color-surface conflict — retrying with safe mode"
-                    }
-                };
-                state.show_toast(toast_msg);
-                start_nonblocking_playback_with_live_opts(
-                    &video,
-                    start_pos,
-                    force_from_start,
-                    false,
-                    false,
-                    state,
-                    pool,
-                    tx,
-                    client,
-                )
-                .await;
+            if state.active_session_id == session_id && !state.playback_observation.cancelled() {
+                if reset_recovery {
+                    state.recovered_profile = None;
+                    recovery::cache::clear();
+                }
+                state.show_toast(message);
             }
         }
         AppMessage::PlaybackStarted {
@@ -3760,10 +3753,14 @@ async fn handle_app_message(
             }
         }
         AppMessage::PlaybackProgressUpdated {
+            session_id,
             video_id,
             pos,
             duration,
         } => {
+            if session_id != state.active_session_id {
+                return;
+            }
             state.active_playback_pos = pos;
             state.active_playback_dur = duration;
             state.active_playback_synced_at = Some(Instant::now());
@@ -4195,58 +4192,7 @@ async fn handle_app_message(
             state.show_toast("Marked watched (85%) + synced to YouTube");
         }
         AppMessage::PlaybackDone(sess) => {
-            refresh_continue_watching_state(state, pool).await;
-            if state.music.active_audio_session_id == Some(sess) {
-                state.music.active_audio_session_id = None;
-            }
-            if sess == state.active_session_id {
-                let finished_vid = state.active_playback_video_id.take();
-                let finished_pos = state.active_playback_pos;
-                let finished_dur = state.active_playback_dur;
-                state.active_playback_title = None;
-                state.active_playback_pos = 0.0;
-                state.active_playback_dur = 0.0;
-                state.active_playback_synced_at = None;
-                state.reset_live_playback();
-                maybe_stop_unused_live_chat(state);
-                if state.terminal_video.active && state.terminal_video.session_id == sess {
-                    state.terminal_video.stop_session();
-                }
-
-                // Restore any fullscreen/maximized terminal that yielded so mpv could appear in front
-                if let Some((yield_addr, yield_mode)) = state.yielded_fullscreen_window.take() {
-                    tokio::spawn(async move {
-                        services::pip::restore_yielded_fullscreen(&yield_addr, yield_mode).await;
-                    });
-                }
-
-                if let Some(vid) = finished_vid {
-                    if finished_pos > 3.0 && state.auth_vault.active_account().is_none() {
-                        let cpath = state.config.cookies_path().ok();
-                        let c_sync = client.clone();
-                        tokio::spawn(async move {
-                            let _ = report_youtube_watch_progress(
-                                &c_sync,
-                                None,
-                                cpath.as_deref(),
-                                &vid,
-                                0.0,
-                                finished_pos,
-                                (finished_dur > 0.0).then_some(finished_dur),
-                                false,
-                            )
-                            .await;
-                        });
-                    }
-                }
-
-                if let Some(ref handle) = state.remote_handle {
-                    *handle.active_sock.write().await = None;
-                    let mut rst = handle.state.write().await;
-                    rst.is_playing = false;
-                }
-                sync_mpris_state(state);
-            }
+            finish_playback(sess, state, pool, client).await;
         }
         AppMessage::PipToggleFromPlayer {
             enabled,
@@ -6450,26 +6396,64 @@ async fn handle_overlay_post_comment(
     });
 }
 
-async fn read_pipe_ring<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
-    let mut ring: Vec<u8> = Vec::with_capacity(8192);
-    let Some(mut r) = pipe else {
-        return ring;
-    };
-    let mut buf = [0u8; 4096];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                ring.extend_from_slice(&buf[..n]);
-                if ring.len() > 16384 {
-                    let drop_n = ring.len() - 12288;
-                    ring.drain(..drop_n);
-                }
+async fn finish_playback(
+    sess: u64,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+) {
+    refresh_continue_watching_state(state, pool).await;
+    if state.music.active_audio_session_id == Some(sess) {
+        state.music.active_audio_session_id = None;
+    }
+    if sess == state.active_session_id {
+        let finished_vid = state.active_playback_video_id.take();
+        let finished_pos = state.active_playback_pos;
+        let finished_dur = state.active_playback_dur;
+        state.active_playback_title = None;
+        state.active_playback_pos = 0.0;
+        state.active_playback_dur = 0.0;
+        state.active_playback_synced_at = None;
+        state.reset_live_playback();
+        maybe_stop_unused_live_chat(state);
+        if state.terminal_video.active && state.terminal_video.session_id == sess {
+            state.terminal_video.stop_session();
+        }
+
+        // Restore any fullscreen/maximized terminal that yielded so mpv could appear in front
+        if let Some((yield_addr, yield_mode)) = state.yielded_fullscreen_window.take() {
+            tokio::spawn(async move {
+                services::pip::restore_yielded_fullscreen(&yield_addr, yield_mode).await;
+            });
+        }
+
+        if let Some(vid) = finished_vid {
+            if finished_pos > 3.0 && state.auth_vault.active_account().is_none() {
+                let cpath = state.config.cookies_path().ok();
+                let c_sync = client.clone();
+                tokio::spawn(async move {
+                    let _ = report_youtube_watch_progress(
+                        &c_sync,
+                        None,
+                        cpath.as_deref(),
+                        &vid,
+                        0.0,
+                        finished_pos,
+                        (finished_dur > 0.0).then_some(finished_dur),
+                        false,
+                    )
+                    .await;
+                });
             }
         }
+
+        if let Some(ref handle) = state.remote_handle {
+            *handle.active_sock.write().await = None;
+            let mut rst = handle.state.write().await;
+            rst.is_playing = false;
+        }
+        sync_mpris_state(state);
     }
-    ring
 }
 
 fn can_use_kitty_shm() -> bool {
@@ -6689,7 +6673,6 @@ async fn start_nonblocking_playback_with_live_opts(
         quality
     };
     let session_id = state.active_session_id.wrapping_add(1).max(1);
-    let sock_path = ipc_socket_path(video.clean_id(), session_id);
     let start_pos = if is_live {
         None
     } else {
@@ -6790,10 +6773,6 @@ async fn start_nonblocking_playback_with_live_opts(
         });
     }
 
-    let is_local = local_file.is_some();
-    let stream_hint = direct_stream
-        .as_ref()
-        .map(|d| (d.height, d.fps, d.tbr_kbps));
 
     let picker_is_kitty = state
         .picker
@@ -6951,7 +6930,7 @@ async fn start_nonblocking_playback_with_live_opts(
             .is_none(),
         terminal_box: terminal_box_vo,
         start_pos,
-        ipc_socket: Some(sock_path.clone()),
+        ipc_socket: None,
         subtitles_enabled: state.config.subtitles_enabled,
         sub_lang: Some(state.config.default_sub_lang.clone()),
         sub_url,
@@ -7026,7 +7005,7 @@ async fn start_nonblocking_playback_with_live_opts(
         } else {
             None
         },
-        log_file: Config::mpv_last_log_path().ok(),
+        log_file: None,
         debug_logging: state.debug_mode,
         suppress_external_mpv_scripts: state.mpris_handle.is_some()
             && (force_audio_headless || api::player::detect_mpv_mpris_script()),
@@ -7077,6 +7056,103 @@ async fn start_nonblocking_playback_with_live_opts(
         .categories
         .get(state.active_category)
         .is_some_and(|(c, _)| *c == Category::Music);
+    let request = Box::new(PlaybackRequest {
+        opts,
+        video: video.clone(),
+        force_audio_radio,
+        is_music_category,
+        audio_only: eff_quality == Quality::AudioOnly,
+        terminal_box_badge,
+        term_rect,
+        font_size,
+        attempts: Attempts {
+            request_id: session_id,
+            ..Default::default()
+        },
+        tracking_session: Default::default(),
+    });
+    launch_attempt(request, state, pool, tx, client).await;
+}
+
+// The request contains media URLs, proxy options and account tracking state.
+// Keep it out of the message bus's derived debug output.
+impl std::fmt::Debug for PlaybackRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaybackRequest")
+            .field("attempts", &self.attempts)
+            .finish_non_exhaustive()
+    }
+}
+
+struct PlaybackRequest {
+    opts: PlayOptions,
+    video: VideoItem,
+    force_audio_radio: bool,
+    is_music_category: bool,
+    audio_only: bool,
+    terminal_box_badge: &'static str,
+    term_rect: ratatui::layout::Rect,
+    font_size: (u16, u16),
+    attempts: Attempts,
+    tracking_session:
+        std::sync::Arc<tokio::sync::OnceCell<Option<api::innertube::YouTubeWatchSession>>>,
+}
+
+async fn launch_attempt(
+    mut request: Box<PlaybackRequest>,
+    state: &mut AppState,
+    pool: &SqlitePool,
+    tx: &mpsc::Sender<AppMessage>,
+    client: &reqwest::Client,
+) {
+    let video = &request.video;
+    let opts = &mut request.opts;
+    let force_audio_radio = request.force_audio_radio;
+    let force_audio_headless = opts.audio_headless;
+    let is_music_category = request.is_music_category;
+    let terminal_box_badge = request.terminal_box_badge;
+    let term_rect = request.term_rect;
+    let font_size = request.font_size;
+    let is_live = opts.is_live;
+    let start_pos = opts.start_pos;
+    let is_local = opts.local_file.is_some();
+    let stream_hint = opts
+        .direct_stream
+        .as_ref()
+        .map(|d| (d.height, d.fps, d.tbr_kbps));
+    let session_id = state.active_session_id.wrapping_add(1).max(1);
+    let sock_path = ipc_socket_path(video.clean_id(), session_id);
+    opts.ipc_socket = Some(sock_path.clone());
+    let wayland = cfg!(target_os = "linux")
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland")));
+    let caps = services::platform::detect_player_capabilities();
+    let mut policy = Policy::new(
+        opts,
+        caps,
+        wayland,
+        is_music_category || force_audio_radio || request.audio_only,
+    );
+    let first = request.attempts.retries == 0;
+    let key = if policy.renderer {
+        ProfileKey::new(opts)
+    } else {
+        None
+    };
+    if first
+        && key.as_ref().is_some_and(|k| {
+            state.recovered_profile.as_ref() == Some(k) || recovery::cache::confirmed(k, now_unix())
+        })
+    {
+        request.attempts.profile = RenderProfile::ShaderFree;
+    }
+    let profile = request.attempts.profile;
+    let last = Config::mpv_last_log_path().ok();
+    let child_log = last
+        .as_deref()
+        .filter(|_| wayland)
+        .and_then(|path| recovery::ChildLog::create(path).ok());
+    opts.log_file = child_log.as_ref().map(|l| l.path().to_owned()).or(last);
     let is_terminal_box = opts.terminal_box.is_active();
     let track_owned_lifetime =
         force_audio_headless || force_audio_radio || is_music_category || is_terminal_box;
@@ -7087,10 +7163,11 @@ async fn start_nonblocking_playback_with_live_opts(
         terminate_owned_player_processes();
     }
 
-    match spawn_player(&opts) {
-        Ok(Some(mut child)) => {
+    let launched_args = api::player::build_profile_args(opts, profile);
+    let launch_started = Instant::now();
+    match spawn_player(opts, &launched_args) {
+        Ok(mut child) => {
             let player_pid = child.id();
-            let launched_args = api::player::build_mpv_args(&opts);
             let source_kind = if opts.audio_headless {
                 "Audio Headless"
             } else if opts.local_file.is_some() {
@@ -7104,12 +7181,17 @@ async fn start_nonblocking_playback_with_live_opts(
             } else {
                 "YouTube VOD (ytdl_hook)"
             };
-            let caps = services::platform::detect_player_capabilities();
             let dev = services::platform::detect_device_profile();
             let eff_gpu_api = launched_args
                 .iter()
                 .find_map(|a| a.strip_prefix("--gpu-api="))
-                .unwrap_or_else(|| caps.effective_gpu_api(dev));
+                .unwrap_or_else(|| {
+                    if matches!(profile, RenderProfile::Independent(_)) {
+                        "none"
+                    } else {
+                        caps.effective_gpu_api(dev)
+                    }
+                });
             let eff_vo = launched_args
                 .iter()
                 .find_map(|a| a.strip_prefix("--vo="))
@@ -7118,8 +7200,16 @@ async fn start_nonblocking_playback_with_live_opts(
                 .iter()
                 .find_map(|a| a.strip_prefix("--hwdec="))
                 .unwrap_or("auto");
+            if policy.next_surface == Some(api::player::WaylandCompatTier::OpenGlFallback)
+                && (!caps.has_opengl || eff_gpu_api == "opengl")
+            {
+                policy.next_surface = None;
+            }
             services::diagnostics::record_playback_launch(
+                request.attempts.request_id,
                 session_id,
+                profile,
+                stream_hint.map(|(h, _, _)| h),
                 source_kind,
                 opts.performance_mode.label(),
                 eff_vo,
@@ -7159,8 +7249,9 @@ async fn start_nonblocking_playback_with_live_opts(
             }
             let tx_watch = tx.clone();
             let stdout_pipe = child.stdout.take();
-            let stderr_pipe = child.stderr.take();
-            let watch_pid = player_pid;
+            let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+            let observation = std::sync::Arc::new(recovery::Observation::default());
+            state.playback_observation = observation.clone();
 
             // In Terminal Box / GPU Split Overlay mode, initialize the isolated session FIRST
             // so a closing previous session can NEVER poison or prematurely close this video box.
@@ -7253,179 +7344,169 @@ async fn start_nonblocking_playback_with_live_opts(
                 })
                 .await;
 
-            let is_wayland_session = cfg!(target_os = "linux")
-                && (std::env::var_os("WAYLAND_DISPLAY").is_some()
-                    || std::env::var("XDG_SESSION_TYPE")
-                        .is_ok_and(|v| v.eq_ignore_ascii_case("wayland")));
-            let used_direct_stream = opts.direct_stream.is_some();
-            let current_wayland_tier = opts.wayland_compat_tier;
-            let next_wayland_tier = if is_wayland_session
-                && !opts.audio_headless
-                && !opts.terminal_box.is_piped_terminal()
-            {
-                current_wayland_tier.next_fallback_for(opts.gpu_backend)
-            } else {
-                None
-            };
-            let watch_log_file = opts.log_file.clone();
-            let retry_video = video.clone();
-            let retry_start = start_pos;
-            let retry_force_from_start = force_from_start;
-            let launch_started = std::time::Instant::now();
+            let current_video = request.video.clone();
+            let video = &current_video;
+            let cookies_path = opts.cookies_path.clone();
+            let tracking_session = request.tracking_session.clone();
+            let learn = request.attempts.recovered_hook;
+            let observation_watch = observation.clone();
             tokio::spawn(async move {
-                let (out_ring, err_ring) =
-                    tokio::join!(read_pipe_ring(watch_stdout), read_pipe_ring(stderr_pipe));
-                if let Ok(status) = child.wait().await {
-                    let elapsed_ms = launch_started.elapsed().as_millis() as u64;
-                    if let Some(pid) = watch_pid {
-                        unregister_owned_player_process(pid);
+                let mut pending = Some(request);
+                let wait = recovery::wait_for_exit(child, watch_stdout, child_log, launch_started);
+                tokio::pin!(wait);
+                // Release the launch options (including expiring URLs) once recovery closes.
+                let result = tokio::select! {
+                    result = &mut wait => result,
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        pending = None;
+                        wait.await
                     }
-                    let mut combined = String::new();
-                    if !out_ring.is_empty() {
-                        combined.push_str(&String::from_utf8_lossy(&out_ring));
-                    }
-                    if !err_ring.is_empty() {
-                        if !combined.is_empty() && !combined.ends_with('\n') {
-                            combined.push('\n');
-                        }
-                        combined.push_str(&String::from_utf8_lossy(&err_ring));
-                    }
-                    // On early exits (< 15s), also inspect mpv-last.log so libplacebo/Vulkan
-                    // errors logged to file are never missed by crash classification or recovery.
-                    if elapsed_ms < 15_000 {
-                        if let Some(ref lp) = watch_log_file {
-                            let tail = services::diagnostics::read_log_tail(lp, 60);
-                            if !tail.is_empty() {
-                                if !combined.is_empty() && !combined.ends_with('\n') {
-                                    combined.push('\n');
-                                }
-                                combined.push_str(&tail.join("\n"));
-                            }
-                        }
-                    }
-                    services::diagnostics::record_playback_exit(
-                        session_id,
-                        status.code(),
-                        elapsed_ms,
-                        &combined,
-                    );
-                    let exit_reason = services::diagnostics::extract_mpv_exit_reason(&combined)
-                        .unwrap_or_else(|| "none".to_string());
-                    services::diagnostics::log_info(
-                        "MPV",
-                        &format!(
-                            "mpv exited (code={:?}, lifetime={:.2}s, tier={}, reason={})",
-                            status.code(),
-                            elapsed_ms as f64 / 1000.0,
-                            current_wayland_tier.label(),
-                            exit_reason
-                        ),
-                    );
-                    if let Some(next_tier) = next_wayland_tier {
-                        if elapsed_ms < 15_000
-                            && api::player::is_wayland_color_surface_crash_with_elapsed(
-                                &combined,
-                                Some(elapsed_ms),
-                            )
+                };
+                if let Some(pid) = player_pid {
+                    unregister_owned_player_process(pid);
+                }
+                let Ok(exit) = result else { return };
+                services::diagnostics::record_playback_exit(session_id, &exit);
+                services::diagnostics::log_info(
+                    "MPV",
+                    &format!(
+                        "mpv exit code={:?} signal={:?} lifetime={}ms profile={profile:?} cause={}",
+                        exit.code,
+                        exit.signal,
+                        exit.ms,
+                        exit.cause()
+                    ),
+                );
+                if let Some(request) = pending {
+                    if policy
+                        .decide(request.attempts, &observation_watch, &exit)
+                        .is_some()
+                    {
+                        // Consume any final IPC quit/EOF event already in flight.
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            observation_watch.disconnected.notified(),
+                        )
+                        .await;
+                        if let Some(retry) =
+                            policy.decide(request.attempts, &observation_watch, &exit)
                         {
-                            let hard_protocol_error =
-                                api::player::is_hard_wayland_protocol_error(&combined);
+                            let _ = retry_tx.send(true);
                             let _ = tx_watch
-                                .send(AppMessage::WaylandSurfaceCrashFallback {
-                                    video: retry_video,
-                                    start_pos: retry_start,
-                                    force_from_start: retry_force_from_start,
+                                .send(AppMessage::PlaybackRetry {
                                     session_id,
-                                    next_tier,
-                                    hard_protocol_error,
+                                    request,
+                                    retry,
                                 })
                                 .await;
                             return;
                         }
                     }
-                    if used_direct_stream && status.code() == Some(2) && elapsed_ms < 12_000 {
-                        let _ = tx_watch
-                            .send(AppMessage::DirectStreamPlaybackFailed {
-                                video: retry_video,
-                                start_pos: retry_start,
-                                session_id,
-                            })
-                            .await;
-                    } else if let Some(msg) = classify_player_crash_stderr(&combined, status.code()) {
-                        services::diagnostics::log_error("MPV", &msg);
-                        let _ = tx_watch.send(AppMessage::ShowToast(msg)).await;
-                    }
+                }
+                let _ = retry_tx.send(false);
+                if observation_watch.cancelled() {
+                    return;
+                }
+                let message = if policy.renderer && exit.renderer_failure() {
+                    Some(
+                        "Video output failed. See mpv-last.log in the Phaenna logs folder."
+                            .to_string(),
+                    )
+                } else {
+                    classify_player_crash_stderr(&exit.output, exit.code)
+                };
+                if let Some(message) = message {
+                    services::diagnostics::log_error("MPV", &message);
+                    let _ = tx_watch
+                        .send(AppMessage::PlaybackFailure {
+                            session_id,
+                            message,
+                            reset_recovery: profile == RenderProfile::ShaderFree
+                                && exit.renderer_failure(),
+                        })
+                        .await;
                 }
             });
-            let ts = now_unix();
-            let _ = touch_watch_history(pool, Some(video), &video.id, ts).await;
-            state.mark_video_watched(video);
-            if video.is_live_stream() {
-                if state.live_chat.active && state.live_chat.is_for_video(&video.id) {
-                    push_overlay_live_chat_state_to_mpv(state);
-                } else {
-                    start_live_chat_for_video(&video.id, state.live_chat.mode, state, tx, client);
-                }
-            } else {
-                maybe_stop_unused_live_chat(state);
-            }
-
-            if let Some((_, hist_list)) = state
-                .categories
-                .iter()
-                .find(|(c, _)| *c == Category::History)
-            {
-                let _ = batch_upsert_feed(pool, HISTORY, hist_list, ts).await;
-            }
-            let rec_len = if let Some((_, rec_list)) = state
-                .categories
-                .iter()
-                .find(|(c, _)| *c == Category::Recommended)
-            {
-                let _ = batch_upsert_feed(pool, RECOMMENDED, rec_list, ts).await;
-                rec_list.len()
-            } else {
-                usize::MAX
-            };
-            if rec_len < 12 && !state.is_fetching_more && !state.config.network_mode.is_congested() {
-                maybe_trigger_infinite_scroll_for(
-                    Category::Recommended,
-                    state,
-                    pool,
-                    tx,
-                    client,
-                    false,
-                );
-            }
-
             let sess_sync = state.auth_vault.active_account().cloned();
-            if sess_sync.is_none() {
-                let vid_sync = video.id.clone();
-                let dur_sync = video.duration.map(|d| d as f64);
-                let start_sync = start_pos.unwrap_or(0.0);
-                let c_sync = client.clone();
-                let cpath_sync = cookies_path.clone();
-                tokio::spawn(async move {
-                    let _ = report_youtube_watch_progress(
-                        &c_sync,
-                        None,
-                        cpath_sync.as_deref(),
-                        &vid_sync,
-                        start_sync,
-                        start_sync,
-                        dur_sync,
-                        true,
-                    )
-                    .await;
-                });
-            }
+            if first {
+                let ts = now_unix();
+                let _ = touch_watch_history(pool, Some(video), &video.id, ts).await;
+                state.mark_video_watched(video);
+                if video.is_live_stream() {
+                    if state.live_chat.active && state.live_chat.is_for_video(&video.id) {
+                        push_overlay_live_chat_state_to_mpv(state);
+                    } else {
+                        start_live_chat_for_video(
+                            &video.id,
+                            state.live_chat.mode,
+                            state,
+                            tx,
+                            client,
+                        );
+                    }
+                } else {
+                    maybe_stop_unused_live_chat(state);
+                }
 
-            if force_audio_headless {
-                state.show_toast(format!("▸ Playing: {}", video.title));
-            } else if force_audio_radio {
-                state.show_toast("Live Radio (Audio-Only)");
-            }
+                if let Some((_, hist_list)) = state
+                    .categories
+                    .iter()
+                    .find(|(c, _)| *c == Category::History)
+                {
+                    let _ = batch_upsert_feed(pool, HISTORY, hist_list, ts).await;
+                }
+                let rec_len = if let Some((_, rec_list)) = state
+                    .categories
+                    .iter()
+                    .find(|(c, _)| *c == Category::Recommended)
+                {
+                    let _ = batch_upsert_feed(pool, RECOMMENDED, rec_list, ts).await;
+                    rec_list.len()
+                } else {
+                    usize::MAX
+                };
+                if rec_len < 12
+                    && !state.is_fetching_more
+                    && !state.config.network_mode.is_congested()
+                {
+                    maybe_trigger_infinite_scroll_for(
+                        Category::Recommended,
+                        state,
+                        pool,
+                        tx,
+                        client,
+                        false,
+                    );
+                }
 
+                if sess_sync.is_none() {
+                    let vid_sync = video.id.clone();
+                    let dur_sync = video.duration.map(|d| d as f64);
+                    let start_sync = start_pos.unwrap_or(0.0);
+                    let c_sync = client.clone();
+                    let cpath_sync = cookies_path.clone();
+                    tokio::spawn(async move {
+                        let _ = report_youtube_watch_progress(
+                            &c_sync,
+                            None,
+                            cpath_sync.as_deref(),
+                            &vid_sync,
+                            start_sync,
+                            start_sync,
+                            dur_sync,
+                            true,
+                        )
+                        .await;
+                    });
+                }
+
+                if force_audio_headless {
+                    state.show_toast(format!("▸ Playing: {}", video.title));
+                } else if force_audio_radio {
+                    state.show_toast("Live Radio (Audio-Only)");
+                }
+
+            }
             {
                 let has_detail_sb = !is_live
                     && !state.detail_sponsor_segments.is_empty()
@@ -7458,27 +7539,38 @@ async fn start_nonblocking_playback_with_live_opts(
                     None
                 };
 
-                spawn_mpv_ipc_monitor(IpcMonitorConfig {
-                    session_id,
-                    video_id: video.id.clone(),
-                    channel_id: video.channel_id.clone(),
-                    channel_name: video.display_uploader().to_string(),
-                    duration_hint_secs: video.duration.unwrap_or(0) as f64,
-                    initial_pos_secs: start_pos.unwrap_or(0.0),
-                    is_live,
-                    sock_path,
-                    pool: pool.clone(),
-                    tx: tx.clone(),
-                    skip_segments: sb_segs,
-                    sponsorblock_fetch,
-                    sponsor_osd_toast: state.config.sponsorblock_osd_toast,
-                    youtube_tracking: sess_sync.map(|s| (client.clone(), s)),
-                    mpv_pid: player_pid,
-                });
+                spawn_mpv_ipc_monitor(
+                    IpcMonitorConfig {
+                        observation,
+                        startup_deadline: (policy.renderer || policy.next_surface.is_some())
+                            .then(|| (launch_started + Duration::from_secs(16)).into()),
+                        profile,
+                        recovery_key: if learn { key } else { None },
+                        tracking_session,
+                        session_id,
+                        video_id: video.id.clone(),
+                        channel_id: video.channel_id.clone(),
+                        channel_name: video.display_uploader().to_string(),
+                        duration_hint_secs: video.duration.unwrap_or(0) as f64,
+                        initial_pos_secs: start_pos.unwrap_or(0.0),
+                        is_live,
+                        sock_path,
+                        pool: pool.clone(),
+                        tx: tx.clone(),
+                        skip_segments: sb_segs,
+                        sponsorblock_fetch,
+                        sponsor_osd_toast: state.config.sponsorblock_osd_toast,
+                        youtube_tracking: sess_sync.map(|s| (client.clone(), s)),
+                        mpv_pid: player_pid,
+                    },
+                    retry_rx,
+                );
             }
         }
-        Ok(None) => {}
         Err(e) => {
+            if !first {
+                finish_playback(state.active_session_id, state, pool, client).await;
+            }
             state.show_toast(format!("[!] {}", e));
         }
     }

@@ -2,6 +2,7 @@
 //! and one-click GitHub Issue bug report export.
 
 use crate::config::Config;
+use crate::services::playback_recovery::{Exit, RenderProfile};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,7 +44,11 @@ pub struct LastPlaybackSnapshot {
     pub lifetime_ms: Option<u64>,
     pub exit_reason: Option<String>,
     pub fallback_transitions: Vec<String>,
-    pub pending_fallback_retry: bool,
+    pub request_id: u64,
+    pub profile: RenderProfile,
+    pub height: Option<u16>,
+    pub signal: Option<i32>,
+    pub cause: &'static str,
 }
 
 /// Sanitize a single `mpv` CLI argument for diagnostic capture (strips media titles, URLs,
@@ -63,6 +68,12 @@ pub fn sanitize_mpv_arg_for_diagnostics(arg: &str, is_target: bool) -> String {
     }
     if arg.starts_with("--http-proxy=") {
         return "--http-proxy=<redacted-proxy>".to_string();
+    }
+    if arg.starts_with("--audio-file=") {
+        return "--audio-file=<redacted>".to_string();
+    }
+    if arg.starts_with("--user-agent=") || arg.starts_with("--http-header-fields=") {
+        return "<redacted-headers>".to_string();
     }
     if arg.starts_with("--sub-file=") {
         return "--sub-file=<redacted-sub-path>".to_string();
@@ -126,11 +137,13 @@ pub fn extract_mpv_exit_reason(text: &str) -> Option<String> {
 }
 
 /// Record a freshly launched `mpv` session's redacted arguments and playback profile.
-/// Automatically preserves `fallback_transitions` across a pending Wayland fallback retry
-/// while clearing stale transitions on fresh user-initiated launches.
+/// Keep fallback history only for children of the same logical playback request.
 #[allow(clippy::too_many_arguments)]
 pub fn record_playback_launch(
+    request_id: u64,
     session_id: u64,
+    profile: RenderProfile,
+    height: Option<u16>,
     source_kind: &str,
     mode: &str,
     vo: &str,
@@ -152,7 +165,7 @@ pub fn record_playback_launch(
     if let Ok(mut guard) = lock.lock() {
         let prev_transitions = guard
             .as_ref()
-            .filter(|p| p.pending_fallback_retry)
+            .filter(|p| p.request_id == request_id)
             .map(|p| p.fallback_transitions.clone())
             .unwrap_or_default();
         *guard = Some(LastPlaybackSnapshot {
@@ -172,45 +185,78 @@ pub fn record_playback_launch(
             lifetime_ms: None,
             exit_reason: None,
             fallback_transitions: prev_transitions,
-            pending_fallback_retry: false,
+            request_id,
+            profile,
+            height,
+            signal: None,
+            cause: "",
         });
     }
 }
 
-/// Record a Wayland auto-recovery fallback transition for inclusion in bug reports.
-pub fn record_playback_fallback(transition: &str) {
+/// Preserve the failed child's effective settings and cause through subsequent launches.
+pub fn record_playback_fallback(session_id: u64, transition: &str) {
     let lock = LAST_PLAYBACK.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut snap) = *guard {
-            if snap.fallback_transitions.len() < 8 {
-                snap.fallback_transitions.push(transition.to_string());
+            if snap.session_id == session_id && snap.fallback_transitions.len() < 3 {
+                let detail = if snap.exited {
+                    format!(
+                        "{:?} {}/{}/{} {} {}ms {} -> ",
+                        snap.profile,
+                        snap.vo,
+                        snap.gpu_api,
+                        snap.hwdec,
+                        snap.status(),
+                        snap.lifetime_ms.unwrap_or(0),
+                        snap.cause
+                    )
+                } else {
+                    String::new()
+                };
+                snap.fallback_transitions
+                    .push(format!("{detail}{transition}"));
             }
-            snap.pending_fallback_retry = true;
         }
     }
 }
 
 /// Record exit code, lifetime, and `Exiting... (...)` reason when `mpv` terminates,
 /// ignoring stale exits from superseded playback sessions.
-pub fn record_playback_exit(
-    session_id: u64,
-    exit_code: Option<i32>,
-    lifetime_ms: u64,
-    combined_output: &str,
-) {
-    let reason = extract_mpv_exit_reason(combined_output);
+pub fn record_playback_exit(session_id: u64, exit: &Exit) {
+    let reason = extract_mpv_exit_reason(&exit.output).map(|s| scrub_sensitive_text(&s));
     let lock = LAST_PLAYBACK.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut snap) = *guard {
             if snap.session_id == session_id {
                 snap.exited = true;
-                snap.exit_code = exit_code;
-                snap.lifetime_ms = Some(lifetime_ms);
+                snap.exit_code = exit.code;
+                snap.signal = exit.signal;
+                snap.cause = exit.cause();
+                snap.lifetime_ms = Some(exit.ms);
                 if reason.is_some() {
                     snap.exit_reason = reason;
                 }
             }
         }
+    }
+}
+
+impl LastPlaybackSnapshot {
+    fn status(&self) -> String {
+        match (self.exit_code, self.signal) {
+            (Some(code), _) => code.to_string(),
+            (_, Some(signal)) => format!("signal {signal}"),
+            _ => "unknown".into(),
+        }
+    }
+
+    fn renderer(&self) -> String {
+        let resolution = self.height.map(|h| format!(" {h}p")).unwrap_or_default();
+        format!(
+            "{:?}{resolution} {} {} {} {}",
+            self.profile, self.vo, self.gpu_api, self.hwdec, self.cause
+        )
     }
 }
 
@@ -1063,10 +1109,7 @@ fn build_bug_report_from_paths(
                 .lifetime_ms
                 .map(|ms| format!("{:.2}s", ms as f64 / 1000.0))
                 .unwrap_or_else(|| "unknown".to_string());
-            let code = snap
-                .exit_code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal/none".to_string());
+            let code = snap.status();
             let reason = snap.exit_reason.as_deref().unwrap_or("none");
             let _ = writeln!(
                 report,
@@ -1075,6 +1118,7 @@ fn build_bug_report_from_paths(
         } else {
             let _ = writeln!(report, "Exit Status  : still running or no exit recorded yet");
         }
+        let _ = writeln!(report, "Renderer     : {}", snap.renderer());
         if !snap.fallback_transitions.is_empty() {
             let _ = writeln!(
                 report,
@@ -1216,10 +1260,7 @@ fn build_bug_report_from_paths(
                 .lifetime_ms
                 .map(|ms| format!("{:.2}s", ms as f64 / 1000.0))
                 .unwrap_or_else(|| "unknown".to_string());
-            let code = snap
-                .exit_code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal/none".to_string());
+            let code = snap.status();
             let reason = snap.exit_reason.as_deref().unwrap_or("none");
             let _ = writeln!(
                 summary_head,
@@ -1228,6 +1269,7 @@ fn build_bug_report_from_paths(
         } else {
             let _ = writeln!(summary_head, "Status   : Active / Running");
         }
+        let _ = writeln!(summary_head, "Renderer : {}", snap.renderer());
         let fb = if snap.fallback_transitions.is_empty() {
             "none".to_string()
         } else {
@@ -1615,6 +1657,9 @@ local bridge http://127.0.0.1:8080 connected from peer 203.0.113.9
         ];
         record_playback_launch(
             42,
+            42,
+            RenderProfile::Normal,
+            None,
             "YouTube VOD (ytdl_hook)",
             "Balanced",
             "gpu-next",
@@ -1624,10 +1669,13 @@ local bridge http://127.0.0.1:8080 connected from peer 203.0.113.9
             "Auto",
             &args,
         );
-        record_playback_fallback("Standard->SafeColorSurface");
+        record_playback_fallback(42, "Standard->SafeColorSurface");
         // Retried launch immediately after fallback preserves transition history
         record_playback_launch(
+            42,
             43,
+            RenderProfile::Normal,
+            None,
             "YouTube VOD (ytdl_hook)",
             "Balanced",
             "gpu-next",
@@ -1638,11 +1686,27 @@ local bridge http://127.0.0.1:8080 connected from peer 203.0.113.9
             &args,
         );
         // Stale exit from an older session must NOT clobber session 43
-        record_playback_exit(42, Some(1), 500, "Exiting... (Fatal error)\n");
+        record_playback_exit(
+            42,
+            &Exit {
+                code: Some(1),
+                signal: None,
+                ms: 500,
+                output: "Exiting... (Fatal error)\n".into(),
+            },
+        );
         let mid_snap = snapshot_last_playback().expect("snapshot recorded");
         assert!(!mid_snap.exited);
 
-        record_playback_exit(43, Some(0), 1_640, "line\nExiting... (Quit)\n");
+        record_playback_exit(
+            43,
+            &Exit {
+                code: Some(0),
+                signal: None,
+                ms: 1_640,
+                output: "line\nExiting... (Quit)\n".into(),
+            },
+        );
         let snap = snapshot_last_playback().expect("snapshot recorded");
         assert!(snap.exited);
         assert_eq!(snap.exit_code, Some(0));
@@ -1672,6 +1736,9 @@ local bridge http://127.0.0.1:8080 connected from peer 203.0.113.9
         // Fresh user-initiated launch clears previous fallback history
         record_playback_launch(
             44,
+            44,
+            RenderProfile::Normal,
+            None,
             "YouTube VOD (ytdl_hook)",
             "Balanced",
             "gpu-next",

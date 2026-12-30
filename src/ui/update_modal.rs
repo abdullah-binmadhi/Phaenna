@@ -1384,11 +1384,12 @@ mod tests {
         assert!(shout_scrolled.contains("Ba77yogurt"));
         assert!(shout_scrolled.contains("Budget_Confection498"));
 
-        // Verify fresh v2.9.2 notes render cleanly alongside the 3-slide interactive preview gallery.
+        // Verify the v2.9.3 fix and previous notes render cleanly alongside the 3-slide interactive preview gallery.
         st.update_modal_tab = 0;
-        st.open_post_update_welcome("v2.9.2".to_string(), default_current_release_notes());
+        st.open_post_update_welcome("v2.9.3".to_string(), default_current_release_notes());
         term.draw(|f| render_update_modal(f, &mut st)).unwrap();
         let fresh_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(fresh_text.contains("[FIXED] v2.9.3"));
         assert!(fresh_text.contains("Copy Link & Share QR Code"));
         assert!(fresh_text.contains("YouTube Music & Karaoke Sharing"));
         assert!(fresh_text.contains("Preview 1/3"));

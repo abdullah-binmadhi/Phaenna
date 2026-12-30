@@ -9,6 +9,7 @@ pub mod loading_art;
 pub mod mpris;
 pub mod pip;
 pub mod platform;
+pub mod playback_recovery;
 pub mod proxy;
 pub mod remote;
 pub mod shaders;

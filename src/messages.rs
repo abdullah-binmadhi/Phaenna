@@ -195,18 +195,19 @@ pub enum AppMessage {
         is_local: bool,
         player_pid: Option<u32>,
     },
-    DirectStreamPlaybackFailed {
-        video: VideoItem,
-        start_pos: Option<f64>,
+    PlaybackRetry {
         session_id: u64,
+        request: Box<crate::PlaybackRequest>,
+        retry: crate::services::playback_recovery::Retry,
     },
-    WaylandSurfaceCrashFallback {
-        video: VideoItem,
-        start_pos: Option<f64>,
-        force_from_start: bool,
+    PlaybackRecovered {
         session_id: u64,
-        next_tier: crate::api::player::WaylandCompatTier,
-        hard_protocol_error: bool,
+        key: crate::services::playback_recovery::ProfileKey,
+    },
+    PlaybackFailure {
+        session_id: u64,
+        reset_recovery: bool,
+        message: String,
     },
     PipToggleFromPlayer {
         enabled: bool,
@@ -245,6 +246,7 @@ pub enum AppMessage {
         event: LiveIpcEvent,
     },
     PlaybackProgressUpdated {
+        session_id: u64,
         video_id: String,
         pos: f64,
         duration: f64,
